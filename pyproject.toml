@@ -1,6 +1,6 @@
 [project]
 name = "SRT-H"
-version = "0.0.25"
+version = "0.0.26"
 description = "SRT-H"
 authors = [
     { name = "Phil Wang", email = "lucidrains@gmail.com" }
@@ -44,7 +44,13 @@ dependencies = [
 Homepage = "https://pypi.org/project/SRT-H/"
 Repository = "https://codeberg.org/lucidrains/SRT-H"
 
+[project.scripts]
+srt-dagger = "SRT_H.dagger.__main__:main"
+
 [project.optional-dependencies]
+dagger = [
+    "gymnasium",
+]
 examples = []
 test = [
     "pytest"

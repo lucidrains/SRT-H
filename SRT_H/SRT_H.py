@@ -352,13 +352,37 @@ class FlowActionDecoder(Module):
         encoded,
         mask,
         noise = None,
-        steps = 16
+        steps = 16,
+        return_noise = False,
+        use_steering = True
     ):
-        if not exists(noise) and exists(self.steering_net):
+        if not exists(noise) and use_steering and exists(self.steering_net):
             noise = self.steering_net(encoded, mask = mask)
 
         batch_size = size(encoded, '[b] ...')
-        return self.flow_wrapper.sample(batch_size = batch_size, noise = noise, steps = steps, context = encoded, context_mask = mask)
+        return self.flow_wrapper.sample(batch_size = batch_size, noise = noise, steps = steps, return_noise = return_noise, context = encoded, context_mask = mask)
+
+    def _integrate_forward(
+        self,
+        encoded,
+        mask,
+        noise,
+        steps = 16,
+        eps = 1e-5
+    ):
+        batch_size, device = size(encoded, '[b] ...'), encoded.device
+        times = torch.linspace(0., 1., steps + 1, device = device)[:-1]
+        delta = 1. / steps
+        state = noise
+        time_kwarg_name = self.flow_wrapper.times_cond_kwarg
+
+        for t in times:
+            t_exp = t.expand(batch_size)
+            time_kwarg = {time_kwarg_name: t_exp} if exists(time_kwarg_name) else dict()
+            vel = self.flow_wrapper.predict_flow(state, t_exp, eps = eps, context = encoded, context_mask = mask, **time_kwarg)
+            state = state + delta * vel
+
+        return self.flow_wrapper.unnormalize_data_fn(state)
 
     def action_to_noise_latents(
         self,
@@ -366,28 +390,69 @@ class FlowActionDecoder(Module):
         actions,
         mask,
         steps = 16,
-        reverse_fixed_point_steps = 5
+        reverse_fixed_point_steps = 5,
+        refine_steps = 0,
+        refine_lr = 5e-2,
+        prior_weight = 1e-3
     ):
         # reverse flow ode - action at t=1 back to noise at t=0
 
         assert not self.flow_wrapper.predict_clean, 'reverse flow ode requires velocity prediction (`predict_clean = False`)'
 
         batch_size = size(encoded, '[b] ...')
-        return self.flow_wrapper.sample(batch_size = batch_size, image = actions, reverse = True, steps = steps, reverse_fixed_point_steps = reverse_fixed_point_steps, context = encoded, context_mask = mask)
+        latents = self.flow_wrapper.sample(
+            batch_size = batch_size,
+            image = actions,
+            reverse = True,
+            steps = steps,
+            reverse_fixed_point_steps = reverse_fixed_point_steps,
+            context = encoded,
+            context_mask = mask
+        )
+
+        if refine_steps <= 0:
+            return latents
+
+        # optional local latent refinement through the frozen forward flow ode
+
+        enc_det = encoded.detach()
+        act_det = actions.detach()
+        w = latents.detach().clone().requires_grad_(True)
+
+        with torch.enable_grad():
+            opt = torch.optim.Adam([w], lr = refine_lr)
+            for _ in range(refine_steps):
+                pred = self._integrate_forward(enc_det, mask, w, steps = steps)
+                loss = F.mse_loss(pred, act_det) + prior_weight * w.pow(2).mean()
+                grad, = torch.autograd.grad(loss, w)
+                w.grad = grad
+                opt.step()
+
+        return w.detach()
 
     def steering_loss(
         self,
         encoded,
-        actions,
-        mask,
-        steps = 16
+        actions = None,
+        mask = None,
+        *,
+        noise_targets = None,
+        steps = 16,
+        reverse_fixed_point_steps = 5,
+        prior_weight = 0.
     ):
         assert exists(self.steering_net), '`steering_net` must be passed in to compute `steering_loss`'
+        assert exists(actions) ^ exists(noise_targets), 'pass either `actions` or pre-inverted `noise_targets`'
 
-        targets = self.action_to_noise_latents(encoded, actions, mask, steps = steps)
+        targets = noise_targets if exists(noise_targets) else self.action_to_noise_latents(encoded, actions, mask, steps = steps, reverse_fixed_point_steps = reverse_fixed_point_steps)
 
-        pred = self.steering_net(encoded, mask = mask)
-        return F.mse_loss(pred, targets)
+        pred = self.steering_net(encoded.detach(), mask = mask)
+        loss = F.mse_loss(pred, targets.detach())
+
+        if prior_weight > 0.:
+            loss = loss + prior_weight * pred.pow(2).mean()
+
+        return loss
 
     def forward(
         self,
@@ -440,12 +505,14 @@ class ACT(Module):
         super().__init__()
 
         self.dim = dim
+        self.dim_action = dim_action
         self.action_chunk_len = action_chunk_len
 
         self.use_freq_aware_fm = use_freq_aware_fm
         self.freq_aware_fm_freq_coeff_cutoff = default(freq_aware_fm_freq_coeff_cutoff, max(1, action_chunk_len // 3))
 
         decoder_action_chunk_len = (self.freq_aware_fm_freq_coeff_cutoff + 1) if use_freq_aware_fm else action_chunk_len
+        self.decoder_action_chunk_len = decoder_action_chunk_len
 
         if use_freq_aware_fm:
             freq_aware_fm_loss = freq_aware_fm_loss_fn(action_chunk_len, weight_vel = freq_aware_fm_weight_vel)
@@ -573,21 +640,51 @@ class ACT(Module):
 
         self.register_buffer('action_norm_stats', action_norm_stats)
 
-    def forward(
+    def _to_decoder_actions(self, actions):
+        if exists(self.action_norm_stats):
+            action_mean, action_std = self.action_norm_stats
+            actions = (actions - action_mean) / action_std.clamp(min = 1e-6)
+
+        if self.use_freq_aware_fm:
+            actions = freq_aware_fm_forward_transform(actions, self.freq_aware_fm_freq_coeff_cutoff)
+
+        return actions
+
+    def _from_decoder_actions(self, actions):
+        if self.use_freq_aware_fm:
+            actions = freq_aware_fm_inverse_transform(actions, self.action_chunk_len)
+
+        if exists(self.action_norm_stats):
+            action_mean, action_std = self.action_norm_stats
+            actions = (actions * action_std) + action_mean
+
+        return actions
+
+    def attach_steering_net(self, dim_hidden = 256, depth = 2):
+        assert isinstance(self.decoder_wrapper, FlowActionDecoder), 'steering network requires `flow_policy = True`'
+        device = next(self.parameters()).device
+        self.decoder_wrapper.steering_net = SteeringNetwork(
+            dim = self.dim,
+            dim_action = self.dim_action,
+            action_chunk_len = self.decoder_action_chunk_len,
+            dim_hidden = dim_hidden,
+            depth = depth
+        ).to(device)
+        return self.decoder_wrapper.steering_net
+
+    def encode(
         self,
         *,
-        joint_state,                 # (d)
+        joint_state,                 # (b d)
         video = None,                # (b c t h w)
         state_tokens = None,         # (b n d)
         tactile_input = None,        # (b nt dt)
         tactile_tokens = None,       # (b nt d)
-        actions = None,              # (b na da)
         style_vector = None,         # (d) | (b d)
         lang_condition = None,       # (b d)
         feedback: list[str] | None = None,
-        loss_reduction = 'mean',
-        return_loss_breakdown = False,
-        **kwargs
+        num_candidates = 1,
+        randn_style = False
     ):
         # take care of video -> image tokens
 
@@ -647,31 +744,24 @@ class ACT(Module):
 
         batch, device = size(state_tokens, '[b] ...'), state_tokens.device
 
-        is_training = exists(actions)
-
         # joint token
 
         joint_tokens = self.joint_to_token(joint_state)
         joint_tokens = rearrange(joint_tokens, 'b d -> b 1 d')
 
         # handle style vector and explorative modeling (XM)
-        # in Gladstone's explorative modeling: during training without an explicit style vector,
-        # draw K candidate style vectors from prior N(0, I) and select the winner (min loss)
-
-        num_candidates = self.xm_candidates if (is_training and not exists(style_vector)) else 1
-        has_multiple_candidates = num_candidates > 1
 
         if not exists(style_vector):
-            randn_or_zeros = torch.randn if is_training else torch.zeros
+            randn_or_zeros = torch.randn if randn_style else torch.zeros
             style_vector = randn_or_zeros((batch * num_candidates, self.dim_style_vector), device = device)
         elif style_vector.ndim == 1:
             style_vector = repeat(style_vector, 'd -> b d', b = batch)
 
         style_vector, _ = pack([style_vector], 'b * d')
 
-        if has_multiple_candidates:
+        if num_candidates > 1:
             repeat_k = lambda t: repeat(t, 'b ... -> (b k) ...', k = num_candidates) if exists(t) else None
-            state_tokens, joint_tokens, actions, state_mask = map(repeat_k, (state_tokens, joint_tokens, actions, state_mask))
+            state_tokens, joint_tokens, state_mask = map(repeat_k, (state_tokens, joint_tokens, state_mask))
 
         style_token = self.style_vector_to_token(style_vector)
 
@@ -684,35 +774,133 @@ class ACT(Module):
 
         encoder_input = cat((style_token, state_tokens, joint_tokens), dim = 1)
 
-        encoded = self.encoder(encoder_input, mask = mask)
+        return self.encoder(encoder_input, mask = mask), mask
 
-        # action needs norm or inverse norm
+    @torch.no_grad()
+    def action_to_noise_latents(
+        self,
+        actions,
+        *,
+        steps = 16,
+        reverse_fixed_point_steps = 5,
+        refine_steps = 0,
+        refine_lr = 5e-2,
+        prior_weight = 1e-3,
+        return_recon = False,
+        encoded = None,
+        mask = None,
+        **obs_kwargs
+    ):
+        assert isinstance(self.decoder_wrapper, FlowActionDecoder), '`action_to_noise_latents` requires `flow_policy = True`'
 
-        action_needs_norm = exists(self.action_norm_stats)
+        if not exists(encoded):
+            encoded, mask = self.encode(**obs_kwargs)
 
-        if action_needs_norm:
-            action_mean, action_std = self.action_norm_stats
+        decoder_actions = self._to_decoder_actions(actions)
+        latents = self.decoder_wrapper.action_to_noise_latents(
+            encoded,
+            decoder_actions,
+            mask,
+            steps = steps,
+            reverse_fixed_point_steps = reverse_fixed_point_steps,
+            refine_steps = refine_steps,
+            refine_lr = refine_lr,
+            prior_weight = prior_weight
+        )
+
+        if not return_recon:
+            return latents
+
+        recon = self._from_decoder_actions(self.decoder_wrapper.sample(encoded, mask, noise = latents, steps = steps))
+        return latents, recon
+
+    def steering_loss(
+        self,
+        actions = None,
+        *,
+        noise_targets = None,
+        steps = 16,
+        reverse_fixed_point_steps = 5,
+        prior_weight = 0.,
+        encoded = None,
+        mask = None,
+        **obs_kwargs
+    ):
+        assert isinstance(self.decoder_wrapper, FlowActionDecoder), '`steering_loss` requires `flow_policy = True`'
+
+        if not exists(encoded):
+            with torch.no_grad():
+                encoded, mask = self.encode(**obs_kwargs)
+
+        if exists(actions):
+            actions = self._to_decoder_actions(actions)
+
+        return self.decoder_wrapper.steering_loss(
+            encoded,
+            actions,
+            mask,
+            noise_targets = noise_targets,
+            steps = steps,
+            reverse_fixed_point_steps = reverse_fixed_point_steps,
+            prior_weight = prior_weight
+        )
+
+    def forward(
+        self,
+        *,
+        joint_state,                 # (d)
+        video = None,                # (b c t h w)
+        state_tokens = None,         # (b n d)
+        tactile_input = None,        # (b nt dt)
+        tactile_tokens = None,       # (b nt d)
+        actions = None,              # (b na da)
+        style_vector = None,         # (d) | (b d)
+        lang_condition = None,       # (b d)
+        feedback: list[str] | None = None,
+        loss_reduction = 'mean',
+        return_loss_breakdown = False,
+        noise = None,
+        return_noise = False,
+        flow_steps = 16,
+        use_steering = True,
+        **kwargs
+    ):
+        is_training = exists(actions)
+        num_candidates = self.xm_candidates if (is_training and not exists(style_vector)) else 1
+        has_multiple_candidates = num_candidates > 1
+
+        encoded, mask = self.encode(
+            joint_state = joint_state,
+            video = video,
+            state_tokens = state_tokens,
+            tactile_input = tactile_input,
+            tactile_tokens = tactile_tokens,
+            style_vector = style_vector,
+            lang_condition = lang_condition,
+            feedback = feedback,
+            num_candidates = num_candidates,
+            randn_style = is_training
+        )
 
         # if actions not passed in, assume inference and sample actions, whether from DETR or flow matching
 
         if not is_training:
-            sampled_actions = self.decoder_wrapper.sample(encoded, mask)
+            if isinstance(self.decoder_wrapper, FlowActionDecoder):
+                out = self.decoder_wrapper.sample(encoded, mask, noise = noise, steps = flow_steps, return_noise = return_noise, use_steering = use_steering)
+                sampled_actions, sampled_noise = out if return_noise else (out, None)
+            else:
+                sampled_actions, sampled_noise = self.decoder_wrapper.sample(encoded, mask), None
 
-            if self.use_freq_aware_fm:
-                sampled_actions = freq_aware_fm_inverse_transform(sampled_actions, self.action_chunk_len)
+            sampled_actions = self._from_decoder_actions(sampled_actions)
 
-            if action_needs_norm:
-                sampled_actions = (sampled_actions * action_std) + action_mean
+            return (sampled_actions, sampled_noise) if return_noise else sampled_actions
 
-            return sampled_actions
+        batch = size(joint_state, '[b] ...')
 
-        # take care of action norm
+        if has_multiple_candidates:
+            actions = repeat(actions, 'b ... -> (b k) ...', k = num_candidates)
 
-        if action_needs_norm:
-            actions = (actions - action_mean) / action_std.clamp(min = 1e-6)
-
-        if self.use_freq_aware_fm:
-            actions = freq_aware_fm_forward_transform(actions, self.freq_aware_fm_freq_coeff_cutoff)
+        actions = self._to_decoder_actions(actions)
 
         # take care of training loss
         # if XM candidates > 1, evaluate candidate losses and pick winner (min loss)

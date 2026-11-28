@@ -4,6 +4,18 @@
 
 Implementation of the model architecture for [SRT-H](https://h-surgical-robot-transformer.github.io/) out of Stanford / Johns Hopkins
 
+## FlowDAgger UI
+
+```bash
+$ srt-dagger
+```
+
+Or with any Gymnasium environment:
+
+```bash
+$ srt-dagger --env LunarLanderContinuous-v3
+```
+
 ## Appreciation
 
 - [Pranoy](https://github.com/pranoyr) for catching an issue with the L1 loss weighting for the task loss!

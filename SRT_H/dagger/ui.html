@@ -1,0 +1,1967 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FlowDAgger</title>
+<style>
+:root {
+  --bg: #070a0f; --s1: #0d121b; --s2: #151d2b; --s3: #1e293d;
+  --bd: rgba(255,255,255,.08); --bd2: rgba(255,255,255,.17);
+  --tx: #f1f5f9; --mut: #8b9bb4; --dim: #5b6b82;
+  --cyan: #38bdf8; --amber: #f59e0b; --grn: #34d399; --red: #fb7185;
+}
+* { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', sans-serif; -webkit-font-smoothing: antialiased; }
+html, body { height: 100%; background: var(--bg); color: var(--tx); font-size: 12.5px; overflow: hidden; }
+body { display: flex; flex-direction: column; }
+
+header {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  padding: 7px 13px; background: var(--s1); border-bottom: 1px solid var(--bd); flex-shrink: 0;
+}
+.grp { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.brand { display: flex; align-items: center; gap: 8px; font-size: 13.5px; font-weight: 700; letter-spacing: -.2px; }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--cyan); box-shadow: 0 0 8px var(--cyan); flex-shrink: 0; transition: all .15s; }
+.dot.live { background: var(--cyan); box-shadow: 0 0 12px var(--cyan); animation: pulse 1.1s infinite; }
+.dot.fly { background: var(--amber); box-shadow: 0 0 14px var(--amber); animation: pulse .7s infinite; }
+.dot.win { background: var(--grn); box-shadow: 0 0 10px var(--grn); }
+@keyframes pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: .45; transform: scale(1.25); } }
+
+.lvl-pill {
+  font-size: 10.5px; font-weight: 700; letter-spacing: .25px; padding: 2.5px 8px; border-radius: 99px;
+  background: rgba(56,189,248,.12); color: #7dd3fc; border: 1px solid rgba(56,189,248,.3);
+}
+.lvl-pill.up { background: rgba(52,211,153,.16); color: #6ee7b7; border-color: rgba(52,211,153,.38); }
+
+/* 3-Step Foolproof Workflow Strip */
+.flow-steps { display: flex; align-items: center; gap: 5px; font-size: 11px; color: var(--dim); }
+.fstep {
+  padding: 3px 9px; border-radius: 99px; border: 1px solid var(--bd); background: var(--bg);
+  font-weight: 600; transition: all .15s; white-space: nowrap;
+}
+.fstep.now { border-color: rgba(56,189,248,.48); color: #bae6fd; background: rgba(56,189,248,.12); }
+.fstep.human { border-color: rgba(245,158,11,.6); color: #fde68a; background: rgba(245,158,11,.15); }
+.fstep.ready { border-color: rgba(52,211,153,.55); color: #a7f3d0; background: rgba(52,211,153,.14); }
+.fsep { color: var(--dim); font-size: 10px; }
+@media (max-width: 520px) { .flow-steps { display: none; } }
+
+button, select {
+  background: var(--s2); color: var(--tx); border: 1px solid var(--bd); border-radius: 8px;
+  padding: 5.5px 11px; font-size: 12px; font-weight: 600; cursor: pointer; transition: all .12s ease; white-space: nowrap;
+}
+select { font-weight: 500; padding: 4px 8px; font-size: 11px; }
+button:hover:not(:disabled) { background: var(--s3); border-color: var(--bd2); }
+button:disabled { opacity: .35; cursor: not-allowed; }
+button.ghost { background: transparent; border-color: transparent; color: var(--mut); font-weight: 500; padding: 5px 8px; }
+button.ghost:hover:not(:disabled) { background: var(--s2); color: var(--tx); }
+button.primary { background: linear-gradient(180deg, #0ea5e9, #0284c7); border-color: #7dd3fc; color: #fff; padding: 6px 12px; }
+button.primary:hover:not(:disabled) { filter: brightness(1.08); }
+button.train { background: linear-gradient(180deg, #10b981, #059669); border-color: #34d399; color: #fff; padding: 6px 13px; }
+button.train.ready { box-shadow: 0 0 18px rgba(52,211,153,.45); animation: glow 1.8s ease-in-out infinite; }
+@keyframes glow { 0%, 100% { box-shadow: 0 0 10px rgba(52,211,153,.35); } 50% { box-shadow: 0 0 22px rgba(52,211,153,.7); } }
+button.takeover { background: linear-gradient(180deg, #f59e0b, #d97706); border-color: #fde68a; color: #0b0f16; font-weight: 700; padding: 6px 13px; }
+button.takeover:hover:not(:disabled) { filter: brightness(1.08); }
+button.takeover.flying { background: linear-gradient(180deg, #38bdf8, #0284c7); border-color: #bae6fd; color: #fff; }
+button.good-btn { background: linear-gradient(180deg, #10b981, #059669); border-color: #6ee7b7; color: #fff; font-weight: 700; padding: 6px 14px; }
+button.bad-btn { background: linear-gradient(180deg, #f43f5e, #be123c); border-color: #fda4af; color: #fff; font-weight: 700; padding: 6px 14px; }
+button.good-btn:hover:not(:disabled), button.bad-btn:hover:not(:disabled) { filter: brightness(1.1); }
+
+.seg { display: inline-flex; background: var(--bg); border: 1px solid var(--bd); border-radius: 7px; padding: 2px; gap: 1px; flex-shrink: 0; }
+.seg button { background: transparent; border: none; padding: 2px 6px; font-size: 10.5px; font-weight: 600; color: var(--mut); border-radius: 5px; }
+.seg button.active { background: var(--s3); color: var(--tx); }
+
+main {
+  flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(320px, 1.34fr) minmax(265px, 1fr);
+  gap: 10px; padding: 10px 12px; overflow-y: auto;
+}
+@media (max-width: 650px) {
+  main { display: flex; flex-direction: column; }
+  .stage-card { flex: 0 0 auto; }
+  .vp-wrap { height: 290px; flex: 0 0 auto; }
+  .rail { flex: 0 0 auto; }
+}
+
+.card {
+  background: var(--s1); border: 1px solid var(--bd); border-radius: 12px;
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.04);
+  display: flex; flex-direction: column; overflow: hidden; flex-shrink: 0;
+}
+.card-hd {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap;
+  padding: 6px 10px; border-bottom: 1px solid var(--bd); flex-shrink: 0;
+}
+.card-hd .ttl {
+  font-size: 10.5px; font-weight: 700; color: var(--mut); text-transform: uppercase;
+  letter-spacing: .55px; display: flex; align-items: center; gap: 6px; white-space: nowrap;
+}
+
+/* Stage */
+.stage-card { flex: 1; min-height: 380px; flex-shrink: 1; transition: border-color .15s, box-shadow .15s; }
+.stage-card.live-ai { border-color: rgba(56,189,248,.65); box-shadow: 0 0 0 2px rgba(56,189,248,.22); }
+.stage-card.flying { border-color: var(--amber); box-shadow: 0 0 0 2px rgba(245,158,11,.38), 0 0 28px rgba(245,158,11,.18); }
+.stage-card.win-flash { border-color: var(--grn); box-shadow: 0 0 0 2px rgba(52,211,153,.35); }
+
+.vp-wrap { position: relative; flex: 1; min-height: 240px; background: #030508; overflow: hidden; cursor: crosshair; }
+.vp-wrap canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
+
+.hud-top { position: absolute; top: 10px; left: 10px; right: 10px; display: flex; justify-content: space-between; align-items: center; pointer-events: none; gap: 8px; z-index: 3; }
+.pill {
+  background: rgba(7,10,15,.82); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+  border: 1px solid rgba(255,255,255,.13); border-radius: 99px; padding: 4px 11px;
+  font-size: 11.5px; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--tx);
+  display: inline-flex; align-items: center; gap: 6px;
+}
+.pill.ai { border-color: rgba(56,189,248,.45); color: #bae6fd; }
+.pill.live-ai { background: rgba(2,132,199,.88); border-color: #7dd3fc; color: #fff; }
+.pill.fly { background: rgba(217,119,6,.92); border-color: #fde68a; color: #fff; box-shadow: 0 0 18px rgba(245,158,11,.45); }
+.pill.ok { background: rgba(5,150,105,.88); border-color: #6ee7b7; color: #fff; }
+.pill.miss { background: rgba(159,18,57,.85); border-color: #fda4af; color: #fff; }
+.pill.gp { border-color: rgba(52,211,153,.45); color: #a7f3d0; font-size: 10.5px; }
+
+.crit-flash {
+  position: absolute; top: 46px; left: 50%; transform: translateX(-50%); z-index: 4; pointer-events: none;
+  padding: 4px 13px; border-radius: 99px; font-size: 12px; font-weight: 800; letter-spacing: .3px;
+  opacity: 0; transition: opacity .18s;
+}
+.crit-flash.show { opacity: 1; }
+.crit-flash.g { background: rgba(16,185,129,.92); color: #fff; }
+.crit-flash.b { background: rgba(244,63,94,.92); color: #fff; }
+
+.prompt-overlay {
+  position: absolute; bottom: 12px; left: 50%; transform: translateX(-50%); z-index: 3;
+  background: rgba(7,10,15,.84); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+  border: 1px solid rgba(255,255,255,.15); border-radius: 99px; padding: 5px 14px;
+  font-size: 11.5px; color: #e2e8f0; white-space: nowrap; pointer-events: none; transition: opacity .2s;
+}
+.prompt-overlay b { color: #fde68a; }
+
+.banner {
+  position: absolute; bottom: 12px; left: 12px; right: 12px; z-index: 4;
+  background: rgba(11,16,25,.94); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+  border: 1px solid rgba(255,255,255,.18); border-radius: 11px; padding: 9px 12px;
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  box-shadow: 0 10px 30px rgba(0,0,0,.55); animation: slideUp .18s ease-out;
+}
+.banner.good { border-color: rgba(52,211,153,.55); background: rgba(6,36,28,.93); }
+.banner.warn { border-color: rgba(245,158,11,.55); background: rgba(45,28,7,.93); }
+.banner.bad { border-color: rgba(251,113,133,.55); background: rgba(46,12,24,.93); }
+.banner-txt { flex: 1; min-width: 170px; font-size: 12px; line-height: 1.35; }
+.banner-txt strong { font-size: 12.5px; display: block; margin-bottom: 1px; }
+@keyframes slideUp { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
+
+.stage-foot {
+  padding: 9px 11px; border-top: 1px solid var(--bd); background: rgba(7,10,15,.72);
+  display: flex; flex-direction: column; gap: 8px; flex-shrink: 0;
+}
+.timeline-row { display: flex; align-items: center; gap: 8px; }
+.track-wrap { position: relative; flex: 1; height: 28px; display: flex; align-items: center; cursor: pointer; }
+.track-wrap canvas { width: 100%; height: 28px; display: block; }
+.foot-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+
+/* Right Rail */
+.rail { display: flex; flex-direction: column; gap: 10px; min-height: 0; overflow-y: auto; }
+
+.score-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding: 8px 11px 4px; flex-wrap: wrap; }
+.score-big { display: flex; align-items: baseline; gap: 8px; font-variant-numeric: tabular-nums; }
+.score-big strong { font-size: 22px; font-weight: 800; letter-spacing: -.5px; line-height: 1; }
+.delta { font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 99px; }
+.delta.up { background: rgba(52,211,153,.18); color: #6ee7b7; }
+.delta.dn { background: rgba(251,113,133,.18); color: #fda4af; }
+.delta.flat { background: rgba(148,163,184,.12); color: var(--mut); }
+.score-sub { font-size: 10.5px; color: var(--mut); font-variant-numeric: tabular-nums; }
+
+.missions { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; padding: 4px 10px 8px; }
+.mcard {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  padding: 6px 9px; border-radius: 8px; border: 1px solid var(--bd); background: var(--bg);
+  cursor: pointer; transition: all .12s; text-align: left;
+}
+.mcard:hover { border-color: var(--bd2); background: #101724; }
+.mcard.pass { border-color: rgba(52,211,153,.32); background: rgba(52,211,153,.06); }
+.mcard.active { border-color: var(--cyan); box-shadow: 0 0 0 1px rgba(56,189,248,.4); background: rgba(56,189,248,.1); }
+.mcard .ml { display: flex; align-items: center; gap: 6px; font-size: 11.5px; font-weight: 700; color: var(--tx); }
+.mcard .ms { font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--mut); }
+.mcard.pass .ms { color: #6ee7b7; }
+.mcard .badge { font-size: 11px; font-weight: 800; }
+.mcard.pass .badge { color: var(--grn); }
+.mcard:not(.pass) .badge { color: var(--red); }
+
+.chart-wrap { height: 74px; padding: 0 9px 6px; }
+.chart-wrap canvas { width: 100%; height: 100%; display: block; }
+
+/* Trajectories */
+.traj-wrap { max-height: 118px; overflow-y: auto; scrollbar-width: thin; }
+.traj-tbl { width: 100%; border-collapse: collapse; font-size: 10.5px; font-variant-numeric: tabular-nums; }
+.traj-tbl th {
+  position: sticky; top: 0; background: var(--s1); color: var(--dim); font-weight: 600;
+  text-transform: uppercase; font-size: 9px; letter-spacing: .35px;
+  padding: 4px 5px; text-align: left; border-bottom: 1px solid var(--bd);
+}
+.traj-tbl th.num, .traj-tbl td.num { text-align: right; }
+.traj-tbl td { padding: 4px 5px; border-bottom: 1px solid rgba(255,255,255,.04); color: var(--mut); white-space: nowrap; }
+.traj-tbl tbody tr { cursor: pointer; transition: background .1s; }
+.traj-tbl tbody tr:hover { background: rgba(255,255,255,.04); }
+.traj-tbl tbody tr.active { background: rgba(56,189,248,.11); }
+.traj-tbl tbody tr.active td { color: var(--tx); }
+.t-mode { font-weight: 600; color: var(--tx); }
+.t-mode.steered { color: #6ee7b7; }
+.t-mode.takeover { color: #fcd34d; }
+.t-st { font-weight: 700; font-size: 10px; text-transform: uppercase; letter-spacing: .3px; }
+.t-st.ok { color: var(--grn); }
+.t-st.fail { color: var(--red); }
+
+/* Controls & Inspector */
+.ctrl-card { flex: 1; min-height: 220px; }
+.ctrl-body { flex: 1; min-height: 180px; padding: 8px 9px; display: flex; flex-direction: column; gap: 7px; overflow-y: auto; }
+.crit-btns { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.crit-btns button { padding: 10px 8px; font-size: 13px; border-radius: 10px; }
+.step-strip { display: flex; flex-wrap: wrap; gap: 5px; overflow-y: auto; align-content: flex-start; flex: 1; padding: 2px 0; }
+.stpill {
+  display: inline-flex; align-items: center; gap: 4px; padding: 4px 8px; border-radius: 7px;
+  font-size: 11px; font-weight: 700; font-variant-numeric: tabular-nums;
+  border: 1px solid var(--bd); background: var(--bg); color: var(--mut); cursor: pointer;
+}
+.stpill:hover { border-color: var(--bd2); color: var(--tx); }
+.stpill.now { border-color: var(--cyan); color: #fff; background: rgba(56,189,248,.16); }
+.stpill.g { border-color: rgba(52,211,153,.6); background: rgba(52,211,153,.18); color: #a7f3d0; }
+.stpill.b { border-color: rgba(251,113,133,.65); background: rgba(251,113,133,.2); color: #fecdd3; }
+.crit-note { font-size: 10.5px; color: var(--dim); line-height: 1.35; }
+
+.stick-grid { display: grid; grid-template-columns: 1fr 48px; gap: 7px; height: 148px; flex: 0 0 148px; }
+.stick-grid.no-depth { grid-template-columns: 1fr; }
+.stick-surf {
+  position: relative; border-radius: 10px; overflow: hidden; border: 1px solid rgba(255,255,255,.12);
+  background: radial-gradient(circle at 50% 50%, #142236 0%, #080c13 100%); cursor: crosshair;
+}
+.stick-surf.flying { border-color: var(--amber); box-shadow: 0 0 0 2px rgba(245,158,11,.35), inset 0 0 26px rgba(245,158,11,.14); }
+.stick-surf canvas { width: 100%; height: 100%; display: block; touch-action: none; }
+.stick-tip { font-size: 10.5px; color: var(--dim); text-align: center; }
+.aux-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 8px; align-items: center; font-size: 11px; color: var(--mut); }
+.aux-strip label { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.aux-strip input[type=range] { flex: 1; min-width: 0; width: 100%; accent-color: var(--cyan); }
+.cmd-row { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--mut); }
+.cmd-row select { flex: 1; min-width: 0; }
+
+.box-cv { position: relative; flex: 1; min-height: 135px; border-radius: 9px; overflow: hidden; border: 1px solid var(--bd); background: #080c12; }
+.box-cv canvas { width: 100%; height: 100%; display: block; touch-action: none; }
+.presets { position: absolute; top: 7px; right: 7px; display: flex; gap: 3px; z-index: 2; }
+.presets button { padding: 2px 6px; font-size: 10px; background: rgba(7,10,15,.82); }
+.ch-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); gap: 6px; overflow-y: auto; flex: 1; }
+.ch-card { background: #090d14; border: 1px solid var(--bd); border-radius: 7px; padding: 5px 7px; }
+.ch-hd { display: flex; justify-content: space-between; font-size: 10.5px; color: var(--mut); margin-bottom: 3px; }
+.ch-hd b { color: var(--tx); }
+.ch-card canvas { width: 100%; height: 62px; display: block; touch-action: none; cursor: crosshair; }
+.disc-grid { display: flex; flex-direction: column; gap: 5px; flex: 1; justify-content: center; }
+.disc-row { display: flex; gap: 3px; align-items: center; }
+.disc-cell {
+  flex: 1; height: 26px; border-radius: 4px; border: 1px solid var(--bd); background: #0d131d;
+  cursor: pointer; font-size: 10px; font-weight: 600; color: var(--dim);
+  display: flex; align-items: center; justify-content: center;
+}
+.disc-cell.on { color: #fff; border-color: rgba(255,255,255,.35); }
+.curves-foot { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; font-size: 11px; color: var(--mut); }
+
+kbd { background: rgba(255,255,255,.09); border: 1px solid rgba(255,255,255,.18); border-radius: 4px; padding: 0 4.5px; font-size: 10px; color: #f8fafc; font-weight: 600; }
+.hidden { display: none !important; }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="grp">
+    <div class="brand">
+      <span class="dot" id="statusDot"></span>
+      <span id="appTitle">FlowDAgger</span>
+      <span class="lvl-pill" id="lvlPill">Round 0 · Base</span>
+    </div>
+  </div>
+
+  <div class="flow-steps" id="flowSteps">
+    <span class="fstep now" id="fs1">1. Run &amp; Intervene</span>
+    <span class="fsep">→</span>
+    <span class="fstep" id="fs2">2. Gate (0)</span>
+    <span class="fsep">→</span>
+    <span class="fstep" id="fs3">3. Train &amp; Verify</span>
+  </div>
+
+  <div class="grp">
+    <button id="btnTrain" class="train" disabled>Train</button>
+    <button id="btnRevert" class="ghost hidden" title="Roll back last SteeringNetwork training step">Revert</button>
+    <button id="btnChallenge" class="ghost" title="Roll out policy on a new unseen seed">New Seed</button>
+    <button id="btnExport" class="ghost" title="Save SteeringNetwork weights and dataset">Export</button>
+  </div>
+</header>
+
+<main>
+  <section class="card stage-card" id="stageCard">
+    <div class="vp-wrap" id="vpWrap">
+      <canvas id="envCanvas"></canvas>
+
+      <div class="hud-top">
+        <div class="grp">
+          <span class="pill ai" id="modePill">Policy</span>
+          <span class="pill gp hidden" id="gpPill">Gamepad</span>
+        </div>
+        <span class="pill" id="scorePill">Score 0</span>
+      </div>
+
+      <div class="crit-flash" id="critFlash"></div>
+
+      <div class="prompt-overlay" id="promptTip">
+        Click <b>Run Live</b> or hold the <b>Control Pad</b> to intervene in-place
+      </div>
+
+      <div class="banner hidden" id="banner">
+        <div class="banner-txt" id="bannerTxt"></div>
+        <div class="grp" id="bannerBtns"></div>
+      </div>
+    </div>
+
+    <div class="stage-foot">
+      <div class="timeline-row">
+        <button id="btnPlay" style="padding:4px 9px;min-width:48px" title="Play / Pause replay">Pause</button>
+        <div class="track-wrap" id="trackWrap" title="Click or drag to scrub"><canvas id="trackCanvas"></canvas></div>
+        <span id="stepLbl" style="font-size:11px;color:var(--dim);font-variant-numeric:tabular-nums;min-width:52px;text-align:right">0 / 0</span>
+      </div>
+      <div class="foot-actions">
+        <div class="grp" id="footCritGrp" style="display:none">
+          <button id="btnFootGood" class="good-btn">Good <kbd>G</kbd></button>
+          <button id="btnFootBad" class="bad-btn">Bad <kbd>B</kbd></button>
+          <button id="btnFootLive" class="ghost">Run Live</button>
+        </div>
+        <div class="grp" id="footTakeGrp">
+          <button id="btnLive" class="primary" title="Run policy live and interrupt in-place anytime">Run Live</button>
+          <button id="btnTakeover" class="takeover" title="Toggle latched takeover (Space)">Take Over <kbd>Space</kbd></button>
+          <button id="btnStepOnce" class="train hidden" title="Advance one step (N)">+1 Step <kbd>N</kbd></button>
+          <div class="seg" id="speedTabs" title="Live pacing (Step = manual 1-step-at-a-time)">
+            <button data-s="0">Step</button>
+            <button data-s="0.25">0.25x</button>
+            <button data-s="0.5" class="active">0.5x</button>
+            <button data-s="1">1x</button>
+          </div>
+          <button id="btnRetry" class="ghost" title="Restart seed (R)">Retry</button>
+        </div>
+        <span id="footMeta" style="font-size:11px;color:var(--dim);font-variant-numeric:tabular-nums">Base frozen · π<sub>w</sub> steering</span>
+      </div>
+    </div>
+  </section>
+
+  <div class="rail">
+    <section class="card">
+      <div class="card-hd">
+        <div class="ttl">Evaluation Progress</div>
+        <div class="seg" id="metricTabs">
+          <button data-m="reward" class="active">Return</button>
+          <button data-m="success">Success</button>
+        </div>
+      </div>
+      <div class="score-head">
+        <div class="score-big">
+          <strong id="heroVal">—</strong>
+          <span class="delta flat" id="heroDelta">Base</span>
+        </div>
+        <span class="score-sub" id="heroSub">0 feedback · base frozen</span>
+      </div>
+      <div class="missions" id="missionGrid"></div>
+      <div class="chart-wrap"><canvas id="progressCanvas"></canvas></div>
+    </section>
+
+    <section class="card">
+      <div class="card-hd">
+        <div class="ttl" id="trajCountLbl">Trajectories</div>
+        <span id="trajStatsLbl" style="font-size:10.5px;color:var(--dim);font-variant-numeric:tabular-nums"></span>
+      </div>
+      <div class="traj-wrap">
+        <table class="traj-tbl">
+          <thead>
+            <tr><th>Run</th><th>Seed</th><th class="num">Return</th><th class="num">Steps</th><th class="num">Int</th><th class="num">Status</th></tr>
+          </thead>
+          <tbody id="trajBody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card ctrl-card">
+      <div class="card-hd">
+        <div class="ttl" id="ctrlTitle">Control Pad</div>
+        <div class="seg" id="ctrlTabs">
+          <button data-t="critique" id="tabCrit">Critique</button>
+          <button data-t="stick" id="tabStick" class="active">Control</button>
+          <button data-t="spatial" id="tabSpatial">Path</button>
+          <button data-t="curves" id="tabCurves">Curves</button>
+        </div>
+      </div>
+
+      <div class="ctrl-body">
+        <div id="paneCritique" class="hidden" style="display:flex;flex-direction:column;gap:8px;flex:1;min-height:0">
+          <div class="crit-btns">
+            <button id="btnCritGood" class="good-btn">Good <kbd>G</kbd></button>
+            <button id="btnCritBad" class="bad-btn">Bad <kbd>B</kbd></button>
+          </div>
+          <div class="step-strip" id="stepStrip"></div>
+          <div class="crit-note" id="critNote">Label steps with <b>G</b> (Good) or <b>B</b> (Bad), then click <b>Train</b>.</div>
+        </div>
+
+        <div id="paneStick" style="display:flex;flex-direction:column;gap:6px;flex:1">
+          <div class="stick-grid" id="stickGrid">
+            <div class="stick-surf" id="padWrap"><canvas id="padCanvas"></canvas></div>
+            <div class="stick-surf hidden" id="depthWrap"><canvas id="depthCanvas"></canvas></div>
+          </div>
+          <div class="aux-strip hidden" id="auxStrip"></div>
+          <div class="cmd-row hidden" id="cmdRow">
+            <span>Command</span>
+            <select id="cmdSelect"></select>
+          </div>
+          <div class="stick-tip" id="stickTip">Hold &amp; drag pad to take over in-place · release to hand back</div>
+        </div>
+
+        <div class="box-cv hidden" id="v3dWrap">
+          <canvas id="view3d"></canvas>
+          <div class="presets">
+            <button data-p="iso">Iso</button>
+            <button data-p="cam">Camera</button>
+            <button data-p="top">Top</button>
+          </div>
+        </div>
+        <div class="box-cv hidden" id="s2dWrap"><canvas id="state2dCanvas"></canvas></div>
+
+        <div id="paneCurves" class="hidden" style="display:flex;flex-direction:column;gap:6px;flex:1;min-height:0">
+          <div class="ch-grid hidden" id="curvesWrap"></div>
+          <div class="disc-grid hidden" id="discWrap"></div>
+          <div class="curves-foot">
+            <span id="curveMeta">Chunk 0</span>
+            <div class="grp">
+              <button id="btnOracle" class="ghost hidden" style="padding:3px 7px;font-size:11px">Oracle Fix</button>
+              <button id="btnSaveChunk" class="takeover hidden" style="padding:3px 8px;font-size:11px">Save Chunk</button>
+              <button id="btnUndo" class="ghost hidden" style="padding:3px 6px;font-size:11px">Undo</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+</main>
+
+<script>
+// --- Session & UI State ---
+let S = null, T = null;
+let curTraj = 0, curChunk = 0, curStep = 0, imgVer = 0;
+let ctrlTab = null, metricMode = 'reward';
+let playing = false, playTimer = null, playPausedAtEnd = 0, flashTimer = null;
+let dirty = false, undoStack = [], invTimer = null, simTimer = null;
+let training = false, lastFinished = null;
+let cam3 = { yaw: 0.72, pitch: 0.52, zoom: 1.05 }, hover3d = null;
+
+// Unified in-place live episode state
+let epActive = false, epStarting = false, epStepping = false;
+let epHumanLatch = false, padHeld = false, pendingQuickRelease = false, branchedFromHold = false;
+let epCurStep = 0, epSpans = [], epReqId = 0, takeoverSpeed = 0.5;
+let livePad = [0, 0], liveDepth = 0, liveAux = {};
+let keysDown = new Set(), gpConnected = false;
+let envImg = new Image(), envImgSrc = '', envImgBusy = false, lastBitmap = null;
+
+const $ = id => document.getElementById(id);
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+const dot3 = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const ch = () => T && T.chunks[curChunk];
+const clone2d = a => a.map(r => r.slice());
+const argmax = v => v.reduce((best, x, i) => (x > v[best] ? i : best), 0);
+const oneHot = k => {
+  const v = Array(S.action_dim).fill(-1);
+  v[clamp(k, 0, S.action_dim - 1)] = 1;
+  return v;
+};
+
+const DISC_COLS = ['#475569', '#38bdf8', '#f59e0b', '#34d399', '#e879f9', '#fb7185'];
+const DIR_ARROWS = { up: '↑', right: '→', down: '↓', left: '←', noop: '·', main: '↑', push_left: '←', push_right: '→' };
+const STEER_KEYS = new Set(['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'KeyW', 'KeyA', 'KeyS', 'KeyD']);
+
+function readGamepad() {
+  const pads = navigator.getGamepads ? navigator.getGamepads() : [];
+  const gp = Array.from(pads).find(p => p && p.connected);
+  if (!!gp !== gpConnected) {
+    gpConnected = !!gp;
+    $('gpPill').classList.toggle('hidden', !gpConnected);
+  }
+  if (!gp) return null;
+  const dz = v => (Math.abs(v) > 0.2 ? v : 0);
+  const lx = dz(gp.axes[0] || 0), ly = dz(-(gp.axes[1] || 0));
+  const rz = dz(-(gp.axes[3] || 0));
+  const trig = gp.buttons[7]?.value || (gp.buttons[0]?.pressed ? 1 : 0);
+  const active = Math.hypot(lx, ly) > 0.22 || Math.abs(rz) > 0.22 || (gp.buttons[5]?.pressed || gp.buttons[4]?.pressed);
+  return { lx, ly, rz, trig, active };
+}
+window.addEventListener('gamepadconnected', readGamepad);
+window.addEventListener('gamepaddisconnected', readGamepad);
+
+function isHumanSteering() {
+  if (epHumanLatch || padHeld || [...keysDown].some(k => STEER_KEYS.has(k))) return true;
+  const gp = readGamepad();
+  return !!(gp && gp.active);
+}
+
+function steerXYZ() {
+  const gp = readGamepad();
+  if (gp && gp.active) return [gp.lx, gp.ly, gp.rz];
+  const kx = (keysDown.has('ArrowRight') || keysDown.has('KeyD') ? 1 : 0) - (keysDown.has('ArrowLeft') || keysDown.has('KeyA') ? 1 : 0);
+  const ky = (keysDown.has('ArrowUp') || keysDown.has('KeyW') ? 1 : 0) - (keysDown.has('ArrowDown') || keysDown.has('KeyS') ? 1 : 0);
+  return [kx !== 0 ? kx : livePad[0], ky !== 0 ? ky : livePad[1], liveDepth];
+}
+
+function drawPoly(ctx, pts, projFn, col, lw, dash = [], glow = 0) {
+  ctx.save();
+  ctx.strokeStyle = col; ctx.lineWidth = lw; ctx.setLineDash(dash); ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  if (glow) { ctx.shadowColor = col; ctx.shadowBlur = glow; }
+  ctx.beginPath();
+  let ok = false;
+  pts.forEach(p => {
+    const q = projFn(p);
+    if (!q) return;
+    ok ? ctx.lineTo(q[0], q[1]) : ctx.moveTo(q[0], q[1]);
+    ok = true;
+  });
+  ctx.stroke();
+  ctx.restore();
+}
+
+function hiDpi(cv, fw = 300, fh = 180) {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = cv.clientWidth || fw, h = cv.clientHeight || fh;
+  if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) {
+    cv.width = Math.round(w * dpr);
+    cv.height = Math.round(h * dpr);
+  }
+  const ctx = cv.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return { ctx, W: w, H: h };
+}
+
+async function api(url, body) {
+  const opts = body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : undefined;
+  const resp = await fetch(url, opts);
+  const data = await resp.json();
+  if (!resp.ok) throw new Error(data.error || resp.status);
+  return data;
+}
+
+const seedIdx = seed => { const i = (S?.eval_seeds || []).indexOf(seed); return i >= 0 ? i + 1 : null; };
+const totalFeedback = () => (S ? S.num_interventions + (S.num_critiques || 0) : 0);
+const curRound = () => Math.max(0, (S?.eval_history?.length || 1) - 1);
+const selectedCmd = () => ($('cmdSelect')?.value || '');
+
+function pendingFeedback() {
+  if (!S) return 0;
+  const eh = S.eval_history || [];
+  const last = eh.length > 1 ? eh[eh.length - 1] : null;
+  const lastTrained = last ? (last.num_feedback ?? last.num_interventions ?? 0) : 0;
+  return Math.max(0, totalFeedback() - lastTrained);
+}
+
+function activeCritChunk() {
+  if (!T || !T.chunks.length) return 0;
+  if (S?.action_chunk_len === 1) return clamp(curStep > 0 ? curStep - 1 : 0, 0, T.chunks.length - 1);
+  return clamp(curChunk, 0, T.chunks.length - 1);
+}
+
+function chunkLabel(c, idx) {
+  if (S?.is_discrete && S.action_chunk_len === 1) {
+    const nm = S.action_names[argmax(c.edited_actions[0])] || '';
+    return `${idx + 1} ${DIR_ARROWS[nm] || nm}`;
+  }
+  return `S${idx + 1}`;
+}
+
+function syncWorkflowStrip() {
+  const pend = pendingFeedback();
+  const human = epActive && isHumanSteering();
+  $('fs1').className = 'fstep' + (human ? ' human' : (epActive || pend === 0 ? ' now' : ''));
+  $('fs1').textContent = human ? '1. Takeover Active' : (epActive ? '1. Live Policy' : '1. Run & Intervene');
+  $('fs2').className = 'fstep' + (pend > 0 ? ' ready' : '');
+  $('fs2').textContent = `2. Gate (${pend} ready)`;
+  $('fs3').className = 'fstep' + (training ? ' now' : (pend > 0 && !epActive ? ' ready' : ''));
+  $('fs3').textContent = training ? '3. Training…' : '3. Train & Verify';
+}
+
+// --- Action-Free Critique ---
+function flashCrit(score, idx) {
+  const el = $('critFlash');
+  clearTimeout(flashTimer);
+  if (score === 0) { el.className = 'crit-flash'; return; }
+  el.className = 'crit-flash show ' + (score > 0 ? 'g' : 'b');
+  el.textContent = (score > 0 ? 'GOOD' : 'BAD') + ` · step ${idx + 1}`;
+  flashTimer = setTimeout(() => el.classList.remove('show'), 650);
+}
+
+async function stampCritique(score) {
+  if (!T || !T.chunks.length || epActive) return;
+  const ci = activeCritChunk();
+  const nextScore = T.chunks[ci].critique === score ? 0 : score;
+  const r = await api('/api/critique', { traj_id: T.id, chunk_idx: ci, score: nextScore });
+  T.chunks[ci].critique = r.critique;
+  S.num_critiques = r.num_critiques; S.num_good = r.num_good; S.num_bad = r.num_bad;
+  flashCrit(r.critique, ci);
+  drawTrackBar(); renderStepStrip(); updateTopAndScoreboard();
+
+  if (!playing && S.action_chunk_len === 1 && curStep + 1 < T.num_frames) {
+    curStep++;
+    curChunk = Math.min(T.chunks.length - 1, Math.floor(curStep / Math.max(1, S.action_chunk_len)));
+    updateRecordedFrame(); renderStepStrip();
+  }
+}
+
+function renderStepStrip() {
+  const el = $('stepStrip');
+  if (!el || !T) return;
+  el.innerHTML = '';
+  const activeCi = activeCritChunk();
+
+  T.chunks.forEach((c, i) => {
+    const b = document.createElement('button');
+    b.className = 'stpill' + (i === activeCi ? ' now' : '') + (c.critique > 0 ? ' g' : (c.critique < 0 ? ' b' : ''));
+    b.textContent = chunkLabel(c, i) + (c.critique > 0 ? ' +' : (c.critique < 0 ? ' -' : ''));
+    b.title = `Jump to step ${i + 1} (G = Good, B = Bad)`;
+    b.onclick = () => {
+      stopPlayback(); hideBanner();
+      curChunk = i;
+      curStep = S.action_chunk_len === 1 ? Math.min(T.num_frames - 1, i + 1) : Math.min(T.num_frames - 1, c.start);
+      updateRecordedFrame(); renderStepStrip();
+    };
+    el.appendChild(b);
+  });
+
+  $('critNote').innerHTML = `<b>${S?.num_good || 0} good</b> · <b>${S?.num_bad || 0} bad</b> labeled — press <kbd>G</kbd>/<kbd>B</kbd>, then <b>Train</b>.`;
+}
+
+// --- Banner Notifications ---
+function showBanner(kind, title, sub, buttons = []) {
+  const el = $('banner');
+  el.className = 'banner ' + (kind || '');
+  $('bannerTxt').innerHTML = `<strong>${title}</strong>${sub || ''}`;
+  const bWrap = $('bannerBtns');
+  bWrap.innerHTML = '';
+  buttons.forEach(({ label, cls, onClick }) => {
+    const b = document.createElement('button');
+    b.className = cls || '';
+    b.textContent = label;
+    b.onclick = () => { hideBanner(); onClick(); };
+    bWrap.appendChild(b);
+  });
+  el.classList.remove('hidden');
+  $('promptTip').classList.add('hidden');
+}
+
+function hideBanner() {
+  $('banner').classList.add('hidden');
+  if (!epActive) $('promptTip').classList.remove('hidden');
+}
+
+// --- Scoreboard, Seeds, Chart & Trajectories Table ---
+function updateTopAndScoreboard() {
+  if (!S) return;
+  const eh = S.eval_history || [], base = eh[0], cur = eh[eh.length - 1];
+  const rnd = curRound(), pend = pendingFeedback();
+
+  const lvl = $('lvlPill');
+  lvl.textContent = rnd === 0 ? 'Round 0 · Base' : `Round ${rnd} · Steered`;
+  lvl.classList.toggle('up', rnd > 0);
+
+  const btnT = $('btnTrain');
+  btnT.disabled = training || epActive || !S.has_policy || totalFeedback() === 0;
+  btnT.textContent = training ? 'Training…' : (pend > 0 ? `Train (+${pend})` : 'Train');
+  btnT.classList.toggle('ready', !training && !epActive && pend > 0);
+
+  $('btnRevert').classList.toggle('hidden', !S.can_revert);
+  $('btnRevert').disabled = training || epActive;
+
+  if (cur && base) {
+    const nPass = cur.per_seed.filter(p => p.success).length;
+    const nTot = cur.per_seed.length;
+    const isSucc = metricMode === 'success';
+    const vCur = isSucc ? cur.success_rate * 100 : cur.mean_reward;
+    const vBase = isSucc ? base.success_rate * 100 : base.mean_reward;
+    const dv = vCur - vBase;
+
+    $('heroVal').textContent = isSucc ? `${nPass}/${nTot} (${vCur.toFixed(0)}%)` : `${vCur >= 0 ? '+' : ''}${vCur.toFixed(0)}`;
+    const dEl = $('heroDelta');
+    if (eh.length === 1) {
+      dEl.textContent = `${nPass}/${nTot} solved`;
+      dEl.className = 'delta ' + (nPass === nTot ? 'up' : 'flat');
+    } else {
+      dEl.textContent = `${dv >= 0 ? '+' : ''}${isSucc ? dv.toFixed(0) + '%' : dv.toFixed(0)} ${dv > 0.1 ? '↑' : (dv < -0.1 ? '↓' : '=')}`;
+      dEl.className = 'delta ' + (dv > 0.1 ? 'up' : (dv < -0.1 ? 'dn' : 'flat'));
+    }
+
+    const fbTxt = S.num_critiques ? `${S.num_good || 0} good / ${S.num_bad || 0} bad` : `${S.num_interventions} chunks`;
+    $('heroSub').textContent = `${nPass}/${nTot} solved · ${fbTxt} · base frozen`;
+    $('statusDot').className = 'dot' + (epActive ? (isHumanSteering() ? ' fly' : ' live') : (nPass === nTot ? ' win' : ''));
+
+    const mg = $('missionGrid');
+    mg.innerHTML = '';
+    cur.per_seed.forEach((p, idx) => {
+      const b = document.createElement('button');
+      b.className = 'mcard' + (p.success ? ' pass' : '') + (T && T.seed === p.seed ? ' active' : '');
+      b.innerHTML = `<span class="ml"><span class="badge">${p.success ? '✓' : '✗'}</span>S${idx + 1}</span><span class="ms">${p.reward >= 0 ? '+' : ''}${p.reward.toFixed(0)}</span>`;
+      b.title = `Seed ${p.seed} — click to inspect or run live`;
+      b.onclick = () => openSeed(p.seed);
+      mg.appendChild(b);
+    });
+  }
+
+  syncWorkflowStrip();
+  drawProgressChart();
+  renderTrajTable();
+}
+
+function renderTrajTable() {
+  const tb = $('trajBody'), list = S?.trajectories || [];
+  if (!tb) return;
+  $('trajCountLbl').textContent = `Trajectories (${list.length})`;
+  if (!list.length) { $('trajStatsLbl').textContent = ''; tb.innerHTML = ''; return; }
+
+  const nOk = list.filter(t => t.success).length;
+  const meanR = list.reduce((a, t) => a + t.total_reward, 0) / list.length;
+  const meanS = list.reduce((a, t) => a + t.steps, 0) / list.length;
+  $('trajStatsLbl').textContent = `${nOk}/${list.length} pass · avg ${meanR >= 0 ? '+' : ''}${meanR.toFixed(1)} · ${meanS.toFixed(0)} st`;
+
+  tb.innerHTML = '';
+  list.slice().reverse().forEach(t => {
+    const tr = document.createElement('tr');
+    if (t.id === curTraj) tr.className = 'active';
+    const modeLbl = t.mode === 'steered' ? 'Steered' : (t.mode === 'takeover' ? 'Takeover' : 'Base');
+    const intTxt = t.num_committed ? `${t.num_committed}` : (t.num_staged ? `${t.num_staged}*` : '—');
+    const intCol = t.num_committed ? '#fcd34d' : (t.num_staged ? '#94a3b8' : 'var(--dim)');
+    tr.innerHTML =
+      `<td><span class="t-mode ${t.mode}">#${t.id} ${modeLbl}</span></td>` +
+      `<td>${t.seed ?? '—'}</td>` +
+      `<td class="num" style="color:${t.total_reward >= 0 ? '#a7f3d0' : 'var(--mut)'}">${t.total_reward >= 0 ? '+' : ''}${t.total_reward.toFixed(1)}</td>` +
+      `<td class="num">${t.steps}</td>` +
+      `<td class="num" style="color:${intCol}" title="${t.num_staged ? 'Staged (uncommitted)' : 'Committed chunks'}">${intTxt}</td>` +
+      `<td class="num"><span class="t-st ${t.success ? 'ok' : 'fail'}">${t.success ? 'Pass' : 'Fail'}</span></td>`;
+    tr.onclick = () => { if (!epActive) loadTraj(t.id, false); };
+    tb.appendChild(tr);
+  });
+}
+
+function drawProgressChart() {
+  const eh = S?.eval_history || [];
+  const { ctx, W, H } = hiDpi($('progressCanvas'), 260, 74);
+  ctx.clearRect(0, 0, W, H);
+  if (!eh.length) return;
+
+  const isSucc = metricMode === 'success';
+  const vals = eh.map(e => (isSucc ? e.success_rate * 100 : e.mean_reward));
+  const padL = 34, padR = 12, padT = 12, padB = 18;
+  const pw = W - padL - padR, ph = H - padT - padB;
+
+  let lo = isSucc ? 0 : Math.min(...vals, -50);
+  let hi = isSucc ? 100 : Math.max(...vals, S?.is_discrete ? 95 : 220);
+  if (!isSucc) { const m = (hi - lo) * 0.15 || 30; lo -= m; hi += m; }
+
+  const tx = i => padL + (eh.length > 1 ? i / (eh.length - 1) : 0.15) * pw;
+  const ty = v => padT + (1 - (v - lo) / Math.max(hi - lo, 1e-5)) * ph;
+
+  ctx.strokeStyle = 'rgba(148,163,184,.08)'; ctx.lineWidth = 1; ctx.fillStyle = '#5b6b82'; ctx.font = '9.5px monospace'; ctx.textAlign = 'right';
+  [lo, hi].forEach(v => {
+    const y = ty(v);
+    ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(W - padR, y); ctx.stroke();
+    ctx.fillText(isSucc ? `${v.toFixed(0)}%` : v.toFixed(0), padL - 5, y + 3);
+  });
+
+  const yb = ty(vals[0]);
+  ctx.save(); ctx.strokeStyle = 'rgba(56,189,248,.6)'; ctx.lineWidth = 1.4; ctx.setLineDash([4, 4]);
+  ctx.beginPath(); ctx.moveTo(padL, yb); ctx.lineTo(W - padR, yb); ctx.stroke(); ctx.restore();
+  ctx.fillStyle = '#38bdf8'; ctx.font = '600 9px sans-serif'; ctx.textAlign = 'right';
+  ctx.fillText('Base', W - padR, Math.max(9, yb - 3));
+
+  if (eh.length > 1) {
+    const grad = ctx.createLinearGradient(0, padT, 0, H - padB);
+    grad.addColorStop(0, 'rgba(52,211,153,.24)'); grad.addColorStop(1, 'rgba(52,211,153,.01)');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    vals.forEach((v, i) => (i ? ctx.lineTo(tx(i), ty(v)) : ctx.moveTo(tx(i), ty(v))));
+    ctx.lineTo(tx(vals.length - 1), H - padB); ctx.lineTo(tx(0), H - padB); ctx.closePath(); ctx.fill();
+
+    ctx.save(); ctx.strokeStyle = '#34d399'; ctx.lineWidth = 2.3; ctx.shadowColor = '#34d399'; ctx.shadowBlur = 7;
+    ctx.beginPath(); vals.forEach((v, i) => (i ? ctx.lineTo(tx(i), ty(v)) : ctx.moveTo(tx(i), ty(v)))); ctx.stroke(); ctx.restore();
+  }
+
+  vals.forEach((v, i) => {
+    const x = tx(i), y = ty(v);
+    ctx.fillStyle = i === 0 ? '#38bdf8' : '#34d399';
+    ctx.beginPath(); ctx.arc(x, y, i === 0 ? 3.6 : 4.2, 0, 6.29); ctx.fill();
+    ctx.strokeStyle = '#070a0f'; ctx.lineWidth = 1.4; ctx.stroke();
+    ctx.fillStyle = '#8b9bb4'; ctx.font = '600 9px sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText(i === 0 ? 'Base' : `R${i}`, x, H - 4);
+  });
+}
+
+async function openSeed(seed, forceNew = false) {
+  if (epActive || epStarting) return;
+  hideBanner();
+  const wantSteer = curRound() > 0;
+  if (!forceNew) {
+    const matches = S.trajectories.filter(t => t.seed === seed && (wantSteer ? t.mode === 'steered' : t.mode === 'base'));
+    if (matches.length) { await loadTraj(matches[matches.length - 1].id, true); return; }
+  }
+  const r = await api('/api/rollout', { use_steering: wantSteer && S.is_flow_dagger, seed });
+  imgVer++;
+  await refreshState(r.trajectory.id, true);
+}
+
+// --- Viewport & AR Overlay ---
+function drawViewportFrame(srcImg) {
+  const cv = $('envCanvas'), { ctx, W, H } = hiDpi(cv, 540, 380);
+  ctx.fillStyle = '#030508'; ctx.fillRect(0, 0, W, H);
+  if (srcImg && (srcImg.width || srcImg.naturalWidth)) {
+    const iw = srcImg.naturalWidth || srcImg.width, ih = srcImg.naturalHeight || srcImg.height, ar = iw / ih;
+    let rw = W, rh = W / ar;
+    if (rh > H) { rh = H; rw = H * ar; }
+    const ox = (W - rw) / 2, oy = (H - rh) / 2;
+    ctx.drawImage(srcImg, ox, oy, rw, rh);
+    cv._rect = { ox, oy, rw, rh };
+  } else {
+    cv._rect = { ox: 0, oy: 0, rw: W, rh: H };
+  }
+  if (!epActive) drawAROverlay(ctx, cv._rect);
+}
+
+function projCam(p) {
+  const M = S?.camera?.view_proj;
+  if (!M) return null;
+  const [x, y, z] = p;
+  const cx = M[0][0] * x + M[0][1] * y + M[0][2] * z + M[0][3];
+  const cy = M[1][0] * x + M[1][1] * y + M[1][2] * z + M[1][3];
+  const cw = M[3][0] * x + M[3][1] * y + M[3][2] * z + M[3][3];
+  return Math.abs(cw) < 1e-6 ? null : [(cx / cw + 1) * 0.5, (1 - cy / cw) * 0.5];
+}
+
+function integrate(acts, p0) {
+  const pts = [p0 ? p0.slice() : [0, 0, 0]];
+  acts.forEach(r => {
+    const p = pts[pts.length - 1].slice();
+    S.spatial_dims.forEach((d, k) => { if (k < 3) p[k] += r[d] * S.spatial_scale; });
+    pts.push(p);
+  });
+  return pts;
+}
+
+function drawAROverlay(ctx, rect) {
+  if (!T || !T.positions || !S?.camera?.view_proj || S.spatial_mode !== '3d_delta') return;
+  const { ox, oy, rw, rh } = rect;
+  const c = ch(), p0 = T.positions[Math.min(c.start, T.positions.length - 1)];
+  const toPx = p => { const uv = projCam(p); return uv ? [ox + uv[0] * rw, oy + uv[1] * rh] : null; };
+
+  drawPoly(ctx, T.positions, toPx, 'rgba(226,232,240,.35)', 1.8);
+  drawPoly(ctx, integrate(c.base_actions, p0), toPx, '#38bdf8', 2.2, [5, 4]);
+  if (c.steered_actions) drawPoly(ctx, integrate(c.steered_actions, p0), toPx, '#34d399', 2.4, [], 6);
+  const ePts = integrate(c.edited_actions, p0);
+  drawPoly(ctx, ePts, toPx, '#f59e0b', 3, [], 10);
+
+  const endPx = toPx(ePts[ePts.length - 1]);
+  if (endPx) { ctx.fillStyle = '#fbbf24'; ctx.beginPath(); ctx.arc(endPx[0], endPx[1], 5.5, 0, 6.29); ctx.fill(); }
+}
+
+// --- Trajectory Bar (Multi-Takeover Spans + Durations + Inversion Quality) ---
+function getTakeoverSpans() {
+  if (epActive) return epSpans;
+  const spans = [];
+  if (T && T.chunks) {
+    const total = Math.max(T.steps || 0, (T.num_frames || 1) - 1);
+    T.chunks.forEach((c, i) => {
+      if (!c.committed && !c.is_takeover) return;
+      const s = c.start;
+      const nextS = i + 1 < T.chunks.length ? T.chunks[i + 1].start : total;
+      const e = Math.max(s + 1, Math.min(total, Math.max(nextS, s + 1)));
+      const staged = !c.committed;
+      if (spans.length && spans[spans.length - 1].staged === staged && s <= spans[spans.length - 1].end + 1) {
+        spans[spans.length - 1].end = Math.max(spans[spans.length - 1].end, e);
+        spans[spans.length - 1].dur = spans[spans.length - 1].end - spans[spans.length - 1].start;
+      } else {
+        spans.push({ start: s, end: e, dur: e - s, live: false, staged });
+      }
+    });
+  }
+  return spans;
+}
+
+function drawTrackBar() {
+  const { ctx, W, H } = hiDpi($('trackCanvas'), 320, 28);
+  ctx.clearRect(0, 0, W, H);
+  const maxF = Math.max(1, epActive ? Math.max(epCurStep, (T?.num_frames || 20) - 1) : (T?.num_frames || 1) - 1);
+  const cy = H - 8, padX = 5, uw = Math.max(1, W - padX * 2);
+  const sx = s => padX + clamp(s / maxF, 0, 1) * uw;
+
+  ctx.fillStyle = '#131b29';
+  ctx.beginPath(); ctx.roundRect(padX, cy - 3, uw, 6, 3); ctx.fill();
+
+  const cur = epActive ? epCurStep : curStep;
+  const px = sx(cur);
+  const human = epActive && isHumanSteering();
+  ctx.fillStyle = human ? 'rgba(245,158,11,.35)' : (epActive ? 'rgba(56,189,248,.6)' : (T?.success ? 'rgba(52,211,153,.55)' : 'rgba(56,189,248,.5)'));
+  ctx.beginPath(); ctx.roundRect(padX, cy - 3, Math.max(0, px - padX), 6, 3); ctx.fill();
+
+  const spans = getTakeoverSpans();
+  spans.forEach(sp => {
+    const x0 = sx(sp.start), x1 = Math.max(x0 + 5, sx(sp.end)), xm = (x0 + x1) / 2;
+    ctx.save();
+    ctx.fillStyle = sp.staged ? 'rgba(245,158,11,.38)' : (sp.live ? '#fbbf24' : '#f59e0b');
+    if (!sp.staged) { ctx.shadowColor = '#f59e0b'; ctx.shadowBlur = sp.live ? 10 : 5; }
+    ctx.beginPath(); ctx.roundRect(x0, cy - 4.5, x1 - x0, 9, 3); ctx.fill();
+    ctx.restore();
+
+    ctx.fillStyle = sp.staged ? '#cbd5e1' : '#fef3c7';
+    ctx.fillRect(x0 - 0.75, cy - 6.5, 1.8, 13);
+    ctx.fillRect(x1 - 0.75, cy - 6.5, 1.8, 13);
+
+    const tag = sp.staged ? 'STAGED' : 'YOU';
+    const lbl = sp.live ? `YOU +${sp.dur}st` : ((x1 - x0) > 68 ? `${tag} ${sp.start}–${sp.end} (${sp.dur}st)` : `${sp.dur}st`);
+    ctx.font = '700 9.5px -apple-system,sans-serif';
+    const tw = ctx.measureText(lbl).width;
+    ctx.fillStyle = sp.staged ? '#cbd5e1' : '#fde68a';
+    ctx.textAlign = 'center';
+    ctx.fillText(lbl, clamp(xm, tw / 2 + 4, W - tw / 2 - 4), 10);
+  });
+
+  if (!epActive) {
+    if (spans.length) {
+      const totDur = spans.reduce((a, b) => a + b.dur, 0);
+      const pct = Math.round(100 * totDur / Math.max(1, maxF));
+      const parts = spans.map(sp => `${sp.start}–${sp.end}`).join(', ');
+      const mseTxt = T?.mean_recon_mse != null ? ` · MSE ${T.mean_recon_mse.toFixed(4)}` : '';
+      const normTxt = T?.mean_noise_norm != null ? ` · ‖w*‖ ${T.mean_noise_norm.toFixed(1)}` : '';
+      $('footMeta').innerHTML = `<span style="color:#fcd34d;font-weight:600">Takeover ${parts}</span> (${pct}%)${mseTxt}${normTxt}`;
+    } else {
+      $('footMeta').innerHTML = 'Base frozen · π<sub>w</sub> steering';
+    }
+  }
+
+  if (!epActive && T && T.chunks) {
+    T.chunks.forEach(c => {
+      if (c.critique === 0) return;
+      const cx = sx(c.start + (S.action_chunk_len === 1 ? 1 : 0));
+      ctx.fillStyle = c.critique > 0 ? '#34d399' : '#fb7185';
+      ctx.beginPath(); ctx.arc(cx, cy, 4.3, 0, 6.29); ctx.fill();
+      ctx.strokeStyle = '#070a0f'; ctx.lineWidth = 1.2; ctx.stroke();
+    });
+  }
+
+  ctx.fillStyle = '#fff';
+  ctx.beginPath(); ctx.arc(px, cy, 5.2, 0, 6.29); ctx.fill();
+  ctx.strokeStyle = '#070a0f'; ctx.lineWidth = 1.6; ctx.stroke();
+}
+
+(function bindTrack() {
+  const w = $('trackWrap');
+  let down = false;
+  const seek = e => {
+    if (!T || epActive) return;
+    stopPlayback(); hideBanner();
+    const r = w.getBoundingClientRect();
+    const f = clamp((e.clientX - r.left) / Math.max(1, r.width), 0, 1);
+    curStep = Math.round(f * Math.max(0, T.num_frames - 1));
+    curChunk = Math.min(T.chunks.length - 1, Math.floor(curStep / Math.max(1, S.action_chunk_len)));
+    updateRecordedFrame(); drawTrackBar();
+    if (ctrlTab === 'critique') renderStepStrip();
+    else if (ctrlTab !== 'stick') drawInspector();
+  };
+  w.onpointerdown = e => { down = true; w.setPointerCapture(e.pointerId); seek(e); };
+  w.onpointermove = e => { if (down) seek(e); };
+  w.onpointerup = () => { down = false; };
+})();
+
+function updateRecordedFrame() {
+  if (!T || !T.num_frames) { drawViewportFrame(null); $('stepLbl').textContent = '0 / 0'; return; }
+  $('stepLbl').textContent = `${curStep} / ${T.num_frames - 1}`;
+  const sNum = seedIdx(T.seed);
+  const seedLbl = sNum ? `Seed ${T.seed} (S${sNum})` : `Seed ${T.seed ?? '-'}`;
+  const atEnd = curStep >= T.num_frames - 1;
+
+  if (atEnd) {
+    $('modePill').className = 'pill ' + (T.success ? 'ok' : 'miss');
+    $('modePill').textContent = (T.success ? 'Passed · ' : 'Failed · ') + seedLbl;
+  } else {
+    $('modePill').className = 'pill ai';
+    $('modePill').textContent = (T.mode === 'takeover' ? 'Replay · ' : 'Policy · ') + seedLbl;
+  }
+  $('scorePill').textContent = `Score ${T.total_reward >= 0 ? '+' : ''}${T.total_reward.toFixed(0)}`;
+  drawTrackBar();
+
+  const url = `/api/traj/${T.id}/frame/${curStep}?v=${imgVer}`;
+  if (envImgSrc !== url) {
+    envImgSrc = url; envImgBusy = true;
+    envImg.onload = () => { envImgBusy = false; if (!epActive && envImgSrc === url) drawViewportFrame(envImg); };
+    envImg.onerror = () => { envImgBusy = false; };
+    envImg.src = url;
+  } else if (envImg.complete) {
+    drawViewportFrame(envImg);
+  }
+}
+
+// --- Unified In-Place Live Episode & Takeover Engine ---
+async function fetchLiveBinary(url, payload) {
+  const r = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'image/jpeg' },
+    body: JSON.stringify(payload),
+  });
+  if (!r.ok) throw new Error((await r.text()) || r.status);
+  return { st: JSON.parse(r.headers.get('X-State') || '{}'), blob: await r.blob() };
+}
+
+async function paintBlob(blob) {
+  const bmp = await createImageBitmap(blob);
+  if (lastBitmap) lastBitmap.close();
+  lastBitmap = bmp;
+  drawViewportFrame(bmp);
+}
+
+function computeLiveAction() {
+  const a = S.neutral_action.slice();
+  Object.entries(liveAux).forEach(([d, v]) => { a[+d] = clamp(v, S.action_low[+d], S.action_high[+d]); });
+  const gp = readGamepad();
+  if (gp && S.gripper_dim != null && gp.trig > 0.05) {
+    a[S.gripper_dim] = S.action_low[S.gripper_dim] + gp.trig * (S.action_high[S.gripper_dim] - S.action_low[S.gripper_dim]);
+  }
+  const [px, py, pz] = steerXYZ();
+
+  if (S.pad_mode === 'discrete') {
+    const dp = S.discrete_pad;
+    let k = dp.center;
+    if (Math.hypot(px, py) > 0.28) {
+      k = Math.abs(px) > Math.abs(py) ? (px < 0 ? dp.left : dp.right) : (py > 0 ? dp.up : dp.down);
+    }
+    return oneHot(k);
+  }
+  if (S.pad_mode === 'camera_3d') {
+    const R = S.camera.cam_right, U = S.camera.cam_up, F = S.camera.cam_fwd;
+    S.spatial_dims.forEach((d, k) => {
+      if (k < 3) a[d] = clamp(R[k] * px + U[k] * py + F[k] * pz, S.action_low[d], S.action_high[d]);
+    });
+    return a;
+  }
+  const mapAxis = (spec, val) => {
+    if (!spec) return;
+    const d = spec.dim;
+    const mid = (S.action_low[d] + S.action_high[d]) / 2;
+    const half = (S.action_high[d] - S.action_low[d]) / 2;
+    a[d] = clamp(mid + val * half * (spec.scale || 1), S.action_low[d], S.action_high[d]);
+  };
+  mapAxis(S.pad_axes[0], px);
+  mapAxis(S.pad_axes[1], py);
+  mapAxis(S.pad_axes[2], pz);
+  return a;
+}
+
+function syncLiveChrome() {
+  const human = epActive && isHumanSteering();
+  const isStep = epActive && takeoverSpeed === 0;
+  $('btnStepOnce').classList.toggle('hidden', !isStep);
+  $('stageCard').classList.toggle('flying', human);
+  $('stageCard').classList.toggle('live-ai', epActive && !human);
+  $('padWrap').classList.toggle('flying', human);
+  $('btnLive').textContent = epActive ? 'End Episode' : 'Run Live';
+  $('btnLive').classList.toggle('primary', !epActive);
+
+  if (!epActive) {
+    $('btnTakeover').innerHTML = 'Take Over <kbd>Space</kbd>';
+    $('btnTakeover').classList.remove('flying');
+    $('stickTip').innerHTML = 'Hold &amp; drag pad to take over in-place · release to hand back';
+    syncWorkflowStrip();
+    return;
+  }
+
+  $('statusDot').className = 'dot ' + (human ? 'fly' : 'live');
+  $('modePill').className = 'pill ' + (human ? 'fly' : 'live-ai');
+  $('modePill').textContent = human
+    ? (padHeld ? 'LIVE · YOU (Release to Hand Back)' : (isStep ? 'LIVE · YOU (Step Mode)' : 'LIVE · YOU'))
+    : (isStep ? 'LIVE · POLICY (Step Mode)' : 'LIVE · POLICY (Hold Pad to Intervene)');
+
+  $('btnTakeover').textContent = epHumanLatch ? 'Hand Back (Space)' : 'Take Over (Space)';
+  $('btnTakeover').classList.toggle('flying', epHumanLatch);
+  $('stickTip').innerHTML = human
+    ? (padHeld ? 'Steering in-place · release mouse to hand back to policy' : (isStep ? 'Aim pad/depth, press <kbd>N</kbd> for +1 step · <kbd>Space</kbd> to hand back' : 'Steering in-place · press <kbd>Space</kbd> to hand back'))
+    : (isStep ? 'Press <kbd>N</kbd> to step policy, or hold pad to steer' : 'Policy running live · hold pad or press <kbd>Space</kbd> to intervene');
+  syncWorkflowStrip();
+}
+
+async function executeEpisodeStep(myId) {
+  if (!epActive || epStepping || myId !== epReqId) return false;
+  epStepping = true;
+  const human = isHumanSteering();
+  const payload = human ? { action: computeLiveAction(), label: selectedCmd() } : { action: null };
+  syncLiveChrome();
+  drawPad(); drawDepth();
+  try {
+    const { st, blob } = await fetchLiveBinary('/api/episode/step', payload);
+    if (!epActive || myId !== epReqId) return false;
+    epCurStep = st.step;
+    epSpans = st.spans || [];
+    $('scorePill').textContent = `Score ${st.total_reward >= 0 ? '+' : ''}${st.total_reward.toFixed(0)}` + (st.human_chunks ? ` · +${st.human_chunks}` : '');
+    $('stepLbl').textContent = `${st.step} live`;
+    if (epSpans.length) {
+      const tot = epSpans.reduce((a, b) => a + b.dur, 0);
+      $('footMeta').innerHTML = `<span style="color:#fcd34d;font-weight:600">${epSpans.length} takeover${epSpans.length > 1 ? 's' : ''}</span> · ${tot} st`;
+    } else {
+      $('footMeta').innerHTML = 'Policy running live · hold pad to intervene';
+    }
+    drawTrackBar();
+    await paintBlob(blob);
+    if (st.done) { await endEpisode(false); return false; }
+    return true;
+  } catch (e) {
+    if (epActive) await endEpisode(false);
+    return false;
+  } finally {
+    epStepping = false;
+  }
+}
+
+async function startLiveEpisode({ seed = null, trajId = null, step = null, latchHuman = false, fromHold = false, initPad = null } = {}) {
+  if (epActive || epStarting || !S?.has_env) return;
+  epStarting = true;
+  padHeld = fromHold;
+  branchedFromHold = fromHold && trajId != null;
+  epHumanLatch = latchHuman;
+  pendingQuickRelease = false;
+  stopPlayback(); hideBanner(); setDirty(false);
+
+  const myId = ++epReqId;
+  const payload = trajId != null
+    ? { traj_id: trajId, step: step ?? 0, use_steering: curRound() > 0 }
+    : { seed: seed ?? T?.seed ?? S.eval_seeds?.[0], use_steering: curRound() > 0 };
+
+  try {
+    const { st, blob } = await fetchLiveBinary('/api/episode/start', payload);
+    if (myId !== epReqId) return;
+
+    epActive = true;
+    epCurStep = st.step || 0;
+    epSpans = st.spans || [];
+    if (initPad) livePad = initPad.slice();
+    else if (!fromHold) livePad = [0, S.pad_mode === 'axes' ? -0.15 : 0];
+    if (!fromHold) liveDepth = 0;
+
+    $('footCritGrp').style.display = 'none';
+    $('footTakeGrp').style.display = 'flex';
+    $('scorePill').textContent = `Score ${st.total_reward >= 0 ? '+' : ''}${st.total_reward.toFixed(0)}`;
+    $('promptTip').classList.add('hidden');
+    syncLiveChrome();
+    drawPad(); drawDepth(); drawTrackBar();
+    await paintBlob(blob);
+    epStarting = false;
+
+    if (pendingQuickRelease) {
+      pendingQuickRelease = false;
+      padHeld = true;
+      await executeEpisodeStep(myId);
+      padHeld = false;
+      if (epActive) {
+        if (branchedFromHold) await endEpisode(true);
+        else if (takeoverSpeed > 0) liveLoop(myId);
+      }
+      return;
+    }
+    if (takeoverSpeed > 0) liveLoop(myId);
+  } finally {
+    epStarting = false;
+  }
+}
+
+async function liveLoop(myId) {
+  while (epActive && myId === epReqId && takeoverSpeed > 0) {
+    const t0 = performance.now();
+    const ok = await executeEpisodeStep(myId);
+    if (!ok || takeoverSpeed <= 0) break;
+    const effFps = Math.max(1.5, (S.takeover_fps || 12) * takeoverSpeed);
+    const wait = Math.round(1000 / effFps) - (performance.now() - t0);
+    if (wait > 1) await new Promise(r => setTimeout(r, wait));
+  }
+}
+
+async function endEpisode(handBack = false) {
+  if (!epActive) return;
+  epActive = false;
+  epHumanLatch = false; padHeld = false; pendingQuickRelease = false; branchedFromHold = false;
+  epReqId++;
+  syncLiveChrome();
+  $('modePill').className = 'pill ai';
+  $('modePill').textContent = 'Inverting interventions…';
+
+  const res = await api('/api/episode/finish', { hand_back: handBack, use_steering: curRound() > 0, auto_commit: 'gate' });
+  lastFinished = res;
+  imgVer++;
+  const tr = res.trajectory;
+  await refreshState(tr.id, false);
+  curStep = Math.max(0, T.num_frames - 1);
+  updateRecordedFrame();
+
+  const diag = [
+    res.mean_recon_mse != null ? `MSE ${res.mean_recon_mse.toFixed(4)}` : null,
+    res.mean_noise_norm != null ? `‖w*‖ ${res.mean_noise_norm.toFixed(1)}` : null,
+  ].filter(Boolean).join(' · ');
+
+  if (res.auto_committed) {
+    if (tr.success) {
+      $('stageCard').classList.add('win-flash');
+      setTimeout(() => $('stageCard').classList.remove('win-flash'), 1200);
+    }
+    showBanner(
+      'good',
+      `${tr.success ? 'Passed' : 'Improved'} · Return ${tr.total_reward >= 0 ? '+' : ''}${tr.total_reward.toFixed(0)} · +${res.added_chunks} chunks committed`,
+      `Inverted to latent targets (a* → w*)${diag ? ' · ' + diag : ''}. Ready to train π_w.`,
+      [
+        { label: `Train (+${pendingFeedback()})`, cls: 'train ready', onClick: runTrain },
+        { label: 'Discard', cls: 'ghost', onClick: discardLast },
+      ],
+    );
+  } else if (res.staged_chunks > 0) {
+    showBanner(
+      'warn',
+      `Held out of D_int (${tr.success ? 'Passed' : 'Failed'}, Return ${tr.total_reward.toFixed(0)})`,
+      `${res.staged_chunks} chunks staged safely so bad runs never corrupt D_int${diag ? ' · ' + diag : ''}.`,
+      [
+        { label: 'Retry Live', cls: 'primary', onClick: () => startLiveEpisode({ seed: tr.seed }) },
+        { label: 'Keep Anyway', cls: 'takeover', onClick: () => keepStaged(tr.id) },
+      ],
+    );
+  } else {
+    showBanner(
+      tr.success ? 'good' : '',
+      `Live rollout ${tr.success ? 'passed' : 'finished'} (Return ${tr.total_reward >= 0 ? '+' : ''}${tr.total_reward.toFixed(0)})`,
+      tr.success ? 'Autonomous rollout anchored to D_auto.' : 'No takeover recorded — click Run Live and hold the Control Pad when it drifts.',
+      [{ label: 'Run Live Again', cls: 'primary', onClick: () => startLiveEpisode({ seed: tr.seed }) }, { label: 'Dismiss', cls: 'ghost', onClick: hideBanner }],
+    );
+  }
+}
+
+async function keepStaged(trajId) {
+  await api('/api/commit_traj', { traj_id: trajId });
+  await refreshState(trajId, false);
+  showBanner('good', 'Staged chunks committed to D_int', 'Ready to train π_w.', [{ label: `Train (+${pendingFeedback()})`, cls: 'train ready', onClick: runTrain }]);
+}
+
+async function discardLast() {
+  if (epActive) return;
+  const seed = T?.seed;
+  if (lastFinished?.trajectory) {
+    await api('/api/discard', { traj_id: lastFinished.trajectory.id });
+    lastFinished = null;
+  }
+  hideBanner();
+  await refreshState(null, false);
+  if (seed != null) await openSeed(seed);
+}
+
+$('speedTabs').querySelectorAll('button').forEach(b => {
+  b.onclick = () => {
+    takeoverSpeed = parseFloat(b.dataset.s);
+    $('speedTabs').querySelectorAll('button').forEach(x => x.classList.toggle('active', x === b));
+    syncLiveChrome();
+    if (epActive && takeoverSpeed > 0) liveLoop(++epReqId);
+  };
+});
+$('btnStepOnce').onclick = () => { if (epActive) executeEpisodeStep(epReqId); };
+
+$('btnLive').onclick = () => {
+  if (epActive) endEpisode(false);
+  else startLiveEpisode({ seed: T?.seed ?? S.eval_seeds?.[0] });
+};
+$('btnFootLive').onclick = () => {
+  if (epActive) endEpisode(false);
+  else startLiveEpisode({ seed: T?.seed ?? S.eval_seeds?.[0] });
+};
+$('btnTakeover').onclick = () => {
+  if (epActive) {
+    epHumanLatch = !epHumanLatch;
+    syncLiveChrome();
+    drawPad(); drawDepth();
+  } else if (T) {
+    const st = curStep >= Math.max(1, T.num_frames - 4) ? 0 : curStep;
+    startLiveEpisode({ trajId: T.id, step: st, latchHuman: true });
+  }
+};
+$('btnFootGood').onclick = () => stampCritique(1);
+$('btnFootBad').onclick = () => stampCritique(-1);
+$('btnCritGood').onclick = () => stampCritique(1);
+$('btnCritBad').onclick = () => stampCritique(-1);
+$('btnRetry').onclick = async () => {
+  if (epActive) { await endEpisode(false); return; }
+  hideBanner();
+  if (T?.seed != null) await startLiveEpisode({ seed: T.seed });
+  else startPlayback(0);
+};
+
+// --- Train & Safe Rollback ---
+async function runTrain() {
+  if (training || epActive || totalFeedback() === 0) return;
+  training = true; hideBanner(); updateTopAndScoreboard();
+  $('modePill').className = 'pill ai'; $('modePill').textContent = 'Training π_w & evaluating…';
+  try {
+    const prev = S.eval_history[S.eval_history.length - 1];
+    const r = await api('/api/adapt', { steps: 240, evaluate: true, rollout_next: true });
+    lastFinished = null; imgVer++;
+    await refreshState(r.next_trajectory ? r.next_trajectory.id : T.id, true);
+
+    const ev = r.eval, base = r.base_eval, dR = r.delta_reward;
+    const nPass = ev.per_seed.filter(p => p.success).length, nTot = ev.per_seed.length;
+    const prevPass = prev?.per_seed?.filter(p => p.success).length || 0;
+    const improved = r.improved || nPass > prevPass;
+    const regressed = ev.mean_reward < (prev?.mean_reward ?? base.mean_reward) - 1e-3 && nPass <= prevPass;
+
+    if (nPass === nTot) {
+      $('stageCard').classList.add('win-flash');
+      setTimeout(() => $('stageCard').classList.remove('win-flash'), 1600);
+      showBanner('good', `All ${nTot}/${nTot} seeds solved (Round ${ev.round})`,
+        `Mean return ${base.mean_reward.toFixed(0)} → +${ev.mean_reward.toFixed(0)} (${dR >= 0 ? '+' : ''}${dR.toFixed(0)} ↑), base frozen.`,
+        [{ label: 'New Seed', cls: 'train', onClick: () => $('btnChallenge').click() }, { label: 'Close', cls: 'ghost', onClick: hideBanner }]);
+    } else if (improved && !regressed) {
+      showBanner('good', `Round ${ev.round} improved · ${nPass}/${nTot} solved (${dR >= 0 ? '+' : ''}${dR.toFixed(0)} ↑)`,
+        `Loaded seed ${r.next_seed} — click Run Live to intervene on remaining errors.`,
+        [{ label: 'Run Live', cls: 'primary', onClick: () => startLiveEpisode({ seed: r.next_seed }) }, { label: 'Dismiss', cls: 'ghost', onClick: hideBanner }]);
+    } else {
+      showBanner('bad', `Round ${ev.round} regressed (${prev ? prev.mean_reward.toFixed(0) : base.mean_reward.toFixed(0)} → ${ev.mean_reward.toFixed(0)})`,
+        'You can safely revert to the previous SteeringNetwork weights in one click.',
+        [{ label: 'Revert Weights', cls: 'takeover', onClick: revertWeights }, { label: 'Run Live', cls: 'ghost', onClick: () => startLiveEpisode({ seed: r.next_seed }) }]);
+    }
+  } finally {
+    training = false; updateTopAndScoreboard();
+  }
+}
+
+async function revertWeights() {
+  if (training || epActive) return;
+  await api('/api/revert', {});
+  await refreshState(T?.id ?? null, false);
+  showBanner('good', 'Reverted SteeringNetwork weights', 'Restored previous round cleanly.', [{ label: 'OK', cls: 'ghost', onClick: hideBanner }]);
+}
+$('btnTrain').onclick = runTrain;
+$('btnRevert').onclick = revertWeights;
+
+// --- Replay Playback ---
+function stopPlayback() { playing = false; $('btnPlay').textContent = 'Play'; clearInterval(playTimer); }
+function startPlayback(fromStep = null) {
+  stopPlayback();
+  if (!T || T.num_frames <= 1 || epActive) return;
+  if (fromStep !== null) curStep = fromStep;
+  playing = true; $('btnPlay').textContent = 'Pause'; playPausedAtEnd = 0;
+
+  const fps = Math.max(2, S?.playback_fps || 22), dt = Math.round(1000 / fps), endHold = Math.max(4, Math.round(fps * 1.4));
+  playTimer = setInterval(() => {
+    if (!T || epActive) { stopPlayback(); return; }
+    if (envImgBusy) return;
+    if (curStep + 1 >= T.num_frames) {
+      if (++playPausedAtEnd < endHold) return;
+      playPausedAtEnd = 0; curStep = 0;
+    } else curStep++;
+    curChunk = Math.min(T.chunks.length - 1, Math.floor(curStep / Math.max(1, S.action_chunk_len)));
+    updateRecordedFrame();
+    if (ctrlTab === 'critique') renderStepStrip();
+    else if (ctrlTab !== 'stick') drawInspector();
+  }, dt);
+}
+$('btnPlay').onclick = () => (playing ? stopPlayback() : startPlayback());
+
+// --- State & Trajectory Loading ---
+async function refreshState(sel = null, autoPlay = false) {
+  S = await api('/api/state');
+  document.title = `${S.title} · FlowDAgger`;
+  $('appTitle').textContent = S.title;
+  $('btnLive').disabled = !S.has_env;
+  $('btnTakeover').disabled = !S.has_env || !S.trajectories.length;
+  $('btnChallenge').disabled = !S.has_env;
+  $('btnOracle').classList.toggle('hidden', !S.has_oracle);
+
+  const hasDepth = S.pad_mode === 'camera_3d' || !!S.pad_axes[2];
+  $('depthWrap').classList.toggle('hidden', !hasDepth);
+  $('stickGrid').classList.toggle('no-depth', !hasDepth);
+
+  const hasSpatial = S.spatial_mode === '3d_delta' || S.spatial_mode === '2d_state';
+  $('tabSpatial').classList.toggle('hidden', !hasSpatial);
+  $('tabSpatial').textContent = S.spatial_mode === '3d_delta' ? '3D' : 'Path';
+  $('tabCurves').textContent = S.is_discrete ? 'Actions' : 'Curves';
+
+  const hasCmds = (S.corrective_commands || []).length > 0;
+  $('cmdRow').classList.toggle('hidden', !hasCmds);
+  if (hasCmds && !$('cmdSelect').childElementCount) {
+    $('cmdSelect').innerHTML = '<option value="">(optional corrective command)</option>' +
+      S.corrective_commands.map(c => `<option value="${c}">${c}</option>`).join('');
+  }
+
+  const isCritDef = S.default_feedback === 'critique';
+  $('footCritGrp').style.display = isCritDef ? 'flex' : 'none';
+  $('footTakeGrp').style.display = isCritDef ? 'none' : 'flex';
+  if (isCritDef) $('promptTip').innerHTML = 'Press <kbd>G</kbd> (Good) or <kbd>B</kbd> (Bad) on any step, then click <b>Train</b>';
+  if (!ctrlTab) setCtrlTab(isCritDef ? 'critique' : 'stick');
+
+  buildAuxStrip();
+  updateTopAndScoreboard();
+
+  if (S.trajectories.length) {
+    let targetId = sel;
+    if (targetId === null) {
+      const fail = S.trajectories.find(t => !t.success);
+      targetId = fail ? fail.id : S.trajectories[S.trajectories.length - 1].id;
+    }
+    await loadTraj(targetId, autoPlay);
+  }
+}
+
+async function loadTraj(id, autoPlay = true) {
+  stopPlayback(); setDirty(false); undoStack = [];
+  curTraj = id; T = await api(`/api/traj/${id}`);
+  curChunk = 0; curStep = 0;
+
+  updateTopAndScoreboard(); updateRecordedFrame(); renderStepStrip();
+  drawPad(); drawDepth(); updateAuxStrip();
+  if (ctrlTab !== 'stick' && ctrlTab !== 'critique') drawInspector();
+  if (autoPlay && T.num_frames > 1) startPlayback(0);
+}
+
+// --- Control Tabs & Pad ---
+function setCtrlTab(t) {
+  ctrlTab = t;
+  $('ctrlTabs').querySelectorAll('button').forEach(b => b.classList.toggle('active', b.dataset.t === t));
+  $('paneCritique').classList.toggle('hidden', t !== 'critique');
+  $('paneStick').classList.toggle('hidden', t !== 'stick');
+  $('v3dWrap').classList.toggle('hidden', !(t === 'spatial' && S?.spatial_mode === '3d_delta'));
+  $('s2dWrap').classList.toggle('hidden', !(t === 'spatial' && S?.spatial_mode === '2d_state'));
+  $('paneCurves').classList.toggle('hidden', t !== 'curves');
+  $('curvesWrap').classList.toggle('hidden', !(t === 'curves' && !S?.is_discrete));
+  $('discWrap').classList.toggle('hidden', !(t === 'curves' && S?.is_discrete));
+
+  const titles = { critique: 'Good / Bad Critique', stick: 'Control Pad', spatial: S?.spatial_mode === '3d_delta' ? '3D Orbit' : '2D Path', curves: S?.is_discrete ? 'Discrete Actions' : 'Action Curves' };
+  $('ctrlTitle').textContent = titles[t] || 'Controls';
+
+  if (t === 'critique') renderStepStrip();
+  else if (t === 'stick') { drawPad(); drawDepth(); }
+  else drawInspector();
+}
+
+$('ctrlTabs').querySelectorAll('button').forEach(b => { b.onclick = () => setCtrlTab(b.dataset.t); });
+$('metricTabs').querySelectorAll('button').forEach(b => {
+  b.onclick = () => {
+    metricMode = b.dataset.m;
+    $('metricTabs').querySelectorAll('button').forEach(x => x.classList.toggle('active', x.dataset.m === metricMode));
+    updateTopAndScoreboard();
+  };
+});
+
+function setDirty(v) { dirty = v; $('btnSaveChunk').classList.toggle('hidden', !v); $('btnUndo').classList.toggle('hidden', !v); }
+function pushUndo() { const c = ch(); if (!c) return; undoStack.push(clone2d(c.edited_actions)); if (undoStack.length > 20) undoStack.shift(); }
+function doUndo() { const c = ch(); if (!c || !undoStack.length) return; c.edited_actions = undoStack.pop(); setDirty(true); drawInspector(); schedulePreview(); }
+
+function applyWorldDelta(wVec, shape = 'ramp') {
+  const c = ch();
+  if (!c || !S.spatial_dims.length) return;
+  const N = c.edited_actions.length;
+  for (let h = 0; h < N; h++) {
+    const g = shape === 'ramp' ? (0.6 + 0.8 * h / Math.max(1, N - 1)) : 1;
+    S.spatial_dims.forEach((d, k) => { if (k < 3) c.edited_actions[h][d] = clamp(c.edited_actions[h][d] + wVec[k] * g, S.action_low[d], S.action_high[d]); });
+  }
+  setDirty(true); drawViewportFrame(envImg); drawPad(); drawDepth();
+  if (ctrlTab !== 'stick') drawInspector();
+}
+function applyCamDelta(dR, dU, dF, shape = 'ramp') {
+  const R = S.camera.cam_right, U = S.camera.cam_up, F = S.camera.cam_fwd;
+  applyWorldDelta([R[0] * dR + U[0] * dU + F[0] * dF, R[1] * dR + U[1] * dU + F[1] * dF, R[2] * dR + U[2] * dU + F[2] * dF], shape);
+}
+function applyDimDelta(d, delta, abs = false) {
+  const c = ch();
+  if (!c || d == null) return;
+  c.edited_actions.forEach(r => { r[d] = clamp(abs ? delta : r[d] + delta, S.action_low[d], S.action_high[d]); });
+  setDirty(true); drawPad(); if (ctrlTab !== 'stick') drawInspector(); updateAuxStrip();
+}
+
+function padXY() {
+  if (epActive) return steerXYZ();
+  const c = ch();
+  if (!c) return [0, 0, 0];
+  const N = c.edited_actions.length;
+  if (S.pad_mode === 'camera_3d') {
+    const dm = [0, 0, 0];
+    for (let h = 0; h < N; h++) S.spatial_dims.forEach((d, k) => { if (k < 3) dm[k] += (c.edited_actions[h][d] - c.base_actions[h][d]) / N; });
+    return [dot3(dm, S.camera.cam_right), dot3(dm, S.camera.cam_up), dot3(dm, S.camera.cam_fwd)];
+  }
+  if (S.pad_mode === 'discrete') {
+    const k = argmax(c.edited_actions[0]), dp = S.discrete_pad;
+    if (k === dp.left) return [-0.75, 0, 0];
+    if (k === dp.right) return [0.75, 0, 0];
+    if (k === dp.up) return [0, 0.75, 0];
+    return [0, 0, 0];
+  }
+  const normAxis = sp => {
+    if (!sp) return 0;
+    const d = sp.dim, mu = c.edited_actions.reduce((s, r) => s + r[d], 0) / N;
+    const mid = (S.action_low[d] + S.action_high[d]) / 2, half = Math.max((S.action_high[d] - S.action_low[d]) / 2, 1e-6);
+    return clamp((mu - mid) / half * (sp.scale || 1), -1, 1);
+  };
+  return [normAxis(S.pad_axes[0]), normAxis(S.pad_axes[1]), normAxis(S.pad_axes[2])];
+}
+
+function drawPad() {
+  const { ctx, W, H } = hiDpi($('padCanvas'), 250, 128);
+  const cx = W / 2, cy = H / 2, r = Math.min(W, H) * 0.41;
+  const human = epActive && isHumanSteering();
+  ctx.clearRect(0, 0, W, H);
+
+  ctx.strokeStyle = human ? 'rgba(245,158,11,.25)' : 'rgba(148,163,184,.16)'; ctx.lineWidth = 1;
+  [1, 0.58].forEach(k => { ctx.beginPath(); ctx.arc(cx, cy, r * k, 0, 6.29); ctx.stroke(); });
+  ctx.beginPath(); ctx.moveTo(cx - r, cy); ctx.lineTo(cx + r, cy); ctx.moveTo(cx, cy - r); ctx.lineTo(cx, cy + r); ctx.stroke();
+
+  let lL = '← L', lR = 'R →', lU = '↑ UP', lD = '↓ DOWN';
+  if (S?.pad_mode === 'axes') { lL = S.pad_axes[0]?.neg || ''; lR = S.pad_axes[0]?.pos || ''; lU = S.pad_axes[1]?.pos || ''; lD = S.pad_axes[1]?.neg || ''; }
+  else if (S?.pad_mode === 'discrete') { const dp = S.discrete_pad; lL = '← ' + (S.action_names[dp.left] || ''); lR = (S.action_names[dp.right] || '') + ' →'; lU = '↑ ' + (S.action_names[dp.up] || ''); lD = S.action_names[dp.center] || ''; }
+
+  ctx.fillStyle = human ? '#fde68a' : '#8b9bb4'; ctx.font = '700 10px sans-serif'; ctx.textAlign = 'center';
+  ctx.fillText(lU, cx, 13); ctx.fillText(lD, cx, H - 6);
+  ctx.textAlign = 'left'; ctx.fillText(lL, 9, cy + 3.5);
+  ctx.textAlign = 'right'; ctx.fillText(lR, W - 9, cy + 3.5);
+
+  const [pxv, pyv] = padXY(), px = cx + clamp(pxv, -1, 1) * r, py = cy - clamp(pyv, -1, 1) * r;
+  const col = human ? '#fbbf24' : '#38bdf8';
+  ctx.save();
+  if (human) { ctx.shadowColor = '#f59e0b'; ctx.shadowBlur = 12; }
+  ctx.strokeStyle = col; ctx.lineWidth = 3; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(px, py); ctx.stroke();
+  ctx.fillStyle = col; ctx.beginPath(); ctx.arc(px, py, human ? 8.5 : 6, 0, 6.29); ctx.fill();
+  ctx.restore();
+}
+
+function drawDepth() {
+  if ($('depthWrap').classList.contains('hidden')) return;
+  const { ctx, W, H } = hiDpi($('depthCanvas'), 48, 128);
+  const cx = W / 2, pad = 18;
+  ctx.clearRect(0, 0, W, H);
+  ctx.strokeStyle = 'rgba(148,163,184,.2)'; ctx.lineWidth = 3; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(cx, pad); ctx.lineTo(cx, H - pad); ctx.stroke();
+  ctx.fillStyle = '#64748b'; ctx.font = '600 9px sans-serif'; ctx.textAlign = 'center';
+  ctx.fillText('DEEP', cx, 11); ctx.fillText('NEAR', cx, H - 5);
+  const df = padXY()[2], y = H / 2 - clamp(df, -1, 1) * (H / 2 - pad);
+  const col = (epActive && isHumanSteering()) ? '#fbbf24' : '#38bdf8';
+  ctx.strokeStyle = col; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(cx, H / 2); ctx.lineTo(cx, y); ctx.stroke();
+  ctx.fillStyle = col; ctx.beginPath(); ctx.arc(cx, y, 5, 0, 6.29); ctx.fill();
+}
+
+function buildAuxStrip() {
+  const el = $('auxStrip');
+  if (el.childElementCount || !S) return;
+  if (S.is_discrete) {
+    el.classList.remove('hidden');
+    S.action_names.forEach((nm, k) => {
+      const b = document.createElement('button');
+      b.textContent = `[${k + 1}] ${nm}`; b.style.padding = '3px 8px';
+      b.onclick = () => {
+        if (!epActive && T) startLiveEpisode({ trajId: T.id, step: curStep, latchHuman: true });
+      };
+      el.appendChild(b);
+    });
+    return;
+  }
+  const used = new Set(S.pad_mode === 'camera_3d' ? S.spatial_dims : S.pad_axes.filter(Boolean).map(a => a.dim));
+  let added = 0;
+  for (let d = 0; d < S.action_dim; d++) {
+    if (used.has(d)) continue;
+    added++;
+    const w = document.createElement('label');
+    w.innerHTML = `<b>${S.action_names[d]}</b><input id="auxR${d}" type="range" min="${S.action_low[d]}" max="${S.action_high[d]}" step="0.05" value="0">`;
+    el.appendChild(w);
+    const inp = $(`auxR${d}`);
+    inp.onpointerdown = () => { if (!epActive) pushUndo(); };
+    inp.oninput = () => {
+      const v = parseFloat(inp.value);
+      if (epActive) { liveAux[d] = v; return; }
+      applyDimDelta(d, v, true); schedulePreview();
+    };
+  }
+  el.classList.toggle('hidden', !added);
+}
+
+function updateAuxStrip() {
+  const c = ch();
+  if (!c || S.is_discrete) return;
+  const N = c.edited_actions.length;
+  for (let d = 0; d < S.action_dim; d++) {
+    const inp = $(`auxR${d}`);
+    if (inp) inp.value = (c.edited_actions.reduce((s, r) => s + r[d], 0) / N).toFixed(2);
+  }
+}
+
+// Control Pad & Depth Rail: Press-to-Intervene (in-place when live, or branch when in replay), Release-to-Hand-Back!
+(function bindStick() {
+  const el = $('padWrap'), dep = $('depthWrap');
+  const norm = e => {
+    const r = el.getBoundingClientRect();
+    return [
+      clamp(((e.clientX - r.left) / Math.max(1, r.width) - 0.5) * 2, -1, 1),
+      clamp(-((e.clientY - r.top) / Math.max(1, r.height) - 0.5) * 2, -1, 1),
+    ];
+  };
+
+  const releaseHold = async () => {
+    if (!padHeld) return;
+    if (epStarting) { pendingQuickRelease = true; return; }
+    padHeld = false;
+    if (!epActive) return;
+    // If branched from a recorded replay on hold, releasing hands back & finishes cleanly;
+    // If already inside a live episode, releasing hands back IN-PLACE to the live policy!
+    if (branchedFromHold) {
+      branchedFromHold = false;
+      await endEpisode(true);
+    } else {
+      syncLiveChrome(); drawPad(); drawDepth();
+    }
+  };
+
+  el.onpointerdown = e => {
+    const p = norm(e);
+    el.setPointerCapture(e.pointerId);
+    livePad = p;
+    if (!epActive && !epStarting && S?.has_env) {
+      const st = T ? (curStep >= Math.max(1, T.num_frames - 4) ? 0 : curStep) : 0;
+      startLiveEpisode(T ? { trajId: T.id, step: st, fromHold: true, initPad: p } : { fromHold: true, initPad: p });
+      return;
+    }
+    padHeld = true;
+    syncLiveChrome(); drawPad();
+    if (epActive && takeoverSpeed === 0) executeEpisodeStep(epReqId);
+  };
+  el.onpointermove = e => {
+    if (!epActive && !epStarting) return;
+    livePad = norm(e);
+    if (epActive) drawPad();
+  };
+  el.onpointerup = releaseHold;
+  el.onpointercancel = releaseHold;
+  el.addEventListener('wheel', e => {
+    e.preventDefault();
+    if (!epActive && !ch()) return;
+    const k = 0.0045;
+    if (epActive) {
+      if (e.shiftKey) liveDepth = clamp(liveDepth - e.deltaY * k, -1, 1);
+      else livePad = [clamp(livePad[0] - e.deltaX * k, -1, 1), clamp(livePad[1] + e.deltaY * k, -1, 1)];
+      drawPad(); drawDepth(); return;
+    }
+    if (S.pad_mode === 'camera_3d') {
+      e.shiftKey ? applyCamDelta(0, 0, -e.deltaY * k) : applyCamDelta(-e.deltaX * k, e.deltaY * k, 0);
+      schedulePreview();
+    }
+  }, { passive: false });
+
+  const setDep = e => {
+    const r = dep.getBoundingClientRect();
+    liveDepth = clamp(-((e.clientY - r.top) / Math.max(1, r.height) - 0.5) * 2, -1, 1);
+    if (epActive) drawDepth();
+  };
+  dep.onpointerdown = e => {
+    dep.setPointerCapture(e.pointerId); setDep(e);
+    if (!epActive && !epStarting && S?.has_env) {
+      const st = T ? (curStep >= Math.max(1, T.num_frames - 4) ? 0 : curStep) : 0;
+      startLiveEpisode(T ? { trajId: T.id, step: st, fromHold: true } : { fromHold: true });
+      return;
+    }
+    padHeld = true;
+    syncLiveChrome(); drawDepth();
+  };
+  dep.onpointermove = e => { if (epActive || epStarting) setDep(e); };
+  dep.onpointerup = releaseHold;
+  dep.onpointercancel = releaseHold;
+  dep.addEventListener('wheel', e => {
+    e.preventDefault();
+    if (epActive) { liveDepth = clamp(liveDepth - e.deltaY * 0.0045, -1, 1); drawDepth(); }
+  }, { passive: false });
+})();
+
+// --- Inspector Views (2D Path, 3D Orbit, Action Curves) ---
+function drawInspector() {
+  if (!T || !S) return;
+  if (ctrlTab === 'spatial') S.spatial_mode === '3d_delta' ? draw3D() : drawState2D();
+  else if (ctrlTab === 'curves') {
+    const s0 = ch()?.start || 0;
+    $('curveMeta').textContent = `Chunk ${curChunk} · steps ${s0}–${Math.min(T.steps, s0 + S.action_chunk_len)}`;
+    S.is_discrete ? renderDiscrete() : renderChannels();
+  }
+}
+
+function drawState2D() {
+  const { ctx, W, H } = hiDpi($('state2dCanvas'), 250, 150);
+  ctx.clearRect(0, 0, W, H);
+  if (!T || !T.positions || T.positions.length < 2) return;
+  const pts = T.positions, all = T.goal ? [...pts, T.goal] : pts;
+  let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+  all.forEach(p => { x0 = Math.min(x0, p[0]); x1 = Math.max(x1, p[0]); y0 = Math.min(y0, p[1]); y1 = Math.max(y1, p[1]); });
+  const sx = Math.max(x1 - x0, 0.6) * 1.2, sy = Math.max(y1 - y0, 0.6) * 1.2;
+  const xm = (x0 + x1) / 2, ym = (y0 + y1) / 2, sc = Math.min((W - 28) / sx, (H - 28) / sy);
+  const tx = x => W / 2 + (x - xm) * sc, ty = y => H / 2 - (y - ym) * sc;
+  if (T.goal) {
+    const gx = tx(T.goal[0]), gy = ty(T.goal[1]);
+    ctx.strokeStyle = 'rgba(251,113,133,.55)'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(gx - 16, gy); ctx.lineTo(gx + 16, gy); ctx.stroke();
+    ctx.fillStyle = '#fb7185'; ctx.beginPath(); ctx.arc(gx, gy, 4, 0, 6.29); ctx.fill();
+  }
+  drawPoly(ctx, pts, p => [tx(p[0]), ty(p[1])], 'rgba(56,189,248,.65)', 2);
+  const cp = pts[Math.min(curStep, pts.length - 1)];
+  ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(tx(cp[0]), ty(cp[1]), 4, 0, 6.29); ctx.fill();
+}
+
+function cam3Basis() {
+  const cy = Math.cos(cam3.yaw), sy = Math.sin(cam3.yaw), cp = Math.cos(cam3.pitch), sp = Math.sin(cam3.pitch);
+  return { fwd: [-cy * cp, -sy * cp, -sp], right: [-sy, cy, 0], up: [-cy * sp, -sy * sp, cp] };
+}
+
+function draw3D() {
+  const cv = $('view3d'), { ctx, W, H } = hiDpi(cv, 250, 150);
+  ctx.clearRect(0, 0, W, H);
+  if (!T || !T.positions || S.spatial_dims.length < 3) return;
+  const c = ch(), p0 = T.positions[Math.min(c.start, T.positions.length - 1)];
+  const bP = integrate(c.base_actions, p0), eP = integrate(c.edited_actions, p0), sP = c.steered_actions ? integrate(c.steered_actions, p0) : null;
+  const all = [...T.positions, ...bP, ...eP, ...(sP || []), ...(T.goal ? [T.goal] : [])];
+
+  const mn = [Infinity, Infinity, Infinity], mx = [-Infinity, -Infinity, -Infinity];
+  all.forEach(p => { for (let k = 0; k < 3; k++) { mn[k] = Math.min(mn[k], p[k]); mx[k] = Math.max(mx[k], p[k]); } });
+  const ctr = [(mn[0] + mx[0]) / 2, (mn[1] + mx[1]) / 2, (mn[2] + mx[2]) / 2];
+  const span = Math.max(mx[0] - mn[0], mx[1] - mn[1], mx[2] - mn[2], 0.12);
+  const dist = span * 2.5 / cam3.zoom, fov = Math.min(W, H) * 1.38;
+  const { fwd, right, up } = cam3Basis();
+  const eye = [ctr[0] - fwd[0] * dist, ctr[1] - fwd[1] * dist, ctr[2] - fwd[2] * dist];
+
+  const proj = p => {
+    const v = [p[0] - eye[0], p[1] - eye[1], p[2] - eye[2]], z = dot3(v, fwd);
+    return z < 1e-4 ? null : { x: W / 2 + dot3(v, right) * fov / z, y: H / 2 - dot3(v, up) * fov / z, z, pxPerUnit: fov / z };
+  };
+  const proj2 = p => { const q = proj(p); return q ? [q.x, q.y] : null; };
+
+  drawPoly(ctx, T.positions, proj2, 'rgba(148,163,184,.34)', 1.6);
+  drawPoly(ctx, bP, proj2, '#38bdf8', 2, [5, 4]);
+  if (sP) drawPoly(ctx, sP, proj2, '#34d399', 2.2, [], 6);
+  drawPoly(ctx, eP, proj2, '#f59e0b', 3, [], 10);
+
+  const qEnd = proj(eP[eP.length - 1]), qGoal = T.goal ? proj(T.goal) : null;
+  if (qEnd) { ctx.fillStyle = '#fbbf24'; ctx.beginPath(); ctx.arc(qEnd.x, qEnd.y, hover3d === 'end' ? 7.5 : 6, 0, 6.29); ctx.fill(); }
+  if (qGoal) {
+    ctx.fillStyle = '#fb7185'; ctx.beginPath(); ctx.arc(qGoal.x, qGoal.y, hover3d === 'goal' ? 8 : 6.5, 0, 6.29); ctx.fill();
+    ctx.strokeStyle = 'rgba(254,205,211,.7)'; ctx.lineWidth = 1.2; ctx.beginPath(); ctx.arc(qGoal.x, qGoal.y, 10, 0, 6.29); ctx.stroke();
+  }
+  cv._hit = { qEnd, qGoal, right, up, p0 };
+}
+
+(function bind3D() {
+  const cv = $('view3d');
+  let mode = null, prev = null, moved = false;
+  const pt = e => { const r = cv.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
+  cv.onpointermove = e => {
+    const [x, y] = pt(e), hit = cv._hit;
+    if (!mode && hit) {
+      const dE = hit.qEnd ? Math.hypot(x - hit.qEnd.x, y - hit.qEnd.y) : 99;
+      const dG = hit.qGoal ? Math.hypot(x - hit.qGoal.x, y - hit.qGoal.y) : 99;
+      const nh = dE < 18 ? 'end' : (dG < 18 ? 'goal' : null);
+      if (nh !== hover3d) { hover3d = nh; cv.style.cursor = nh === 'end' ? 'grab' : (nh === 'goal' ? 'pointer' : 'move'); draw3D(); }
+      return;
+    }
+    if (!mode || !prev) return;
+    const dx = x - prev[0], dy = y - prev[1];
+    if (Math.hypot(dx, dy) > 2) moved = true;
+    prev = [x, y];
+    if (mode === 'orbit') { cam3.yaw -= dx * 0.008; cam3.pitch = clamp(cam3.pitch + dy * 0.008, -1.45, 1.45); draw3D(); }
+    else if (mode === 'pull' && hit?.qEnd) {
+      const sc = 1 / (hit.qEnd.pxPerUnit * S.spatial_scale * ch().edited_actions.length);
+      const { right, up } = hit, dR = dx * sc, dU = -dy * sc;
+      applyWorldDelta([right[0] * dR + up[0] * dU, right[1] * dR + up[1] * dU, right[2] * dR + up[2] * dU], 'uniform');
+    }
+  };
+  cv.onpointerdown = e => {
+    const [x, y] = pt(e), hit = cv._hit;
+    if (!hit) return;
+    prev = [x, y]; moved = false; cv.setPointerCapture(e.pointerId);
+    const dE = hit.qEnd ? Math.hypot(x - hit.qEnd.x, y - hit.qEnd.y) : 99;
+    const dG = hit.qGoal ? Math.hypot(x - hit.qGoal.x, y - hit.qGoal.y) : 99;
+    if (dE < 18) { pushUndo(); mode = 'pull'; } else if (dG < 18) mode = 'goal'; else mode = 'orbit';
+  };
+  cv.onpointerup = () => {
+    if (mode === 'goal' && !moved && T.goal && ch()) {
+      pushUndo();
+      const c = ch(), p0 = cv._hit.p0, N = c.edited_actions.length;
+      for (let h = 0; h < N; h++) S.spatial_dims.forEach((d, k) => { if (k < 3) c.edited_actions[h][d] = clamp((T.goal[k] - p0[k]) / (S.spatial_scale * N), S.action_low[d], S.action_high[d]); });
+      setDirty(true); draw3D(); schedulePreview();
+    } else if (mode === 'pull') schedulePreview();
+    mode = null; prev = null;
+  };
+  cv.addEventListener('wheel', e => {
+    e.preventDefault();
+    if (e.ctrlKey) cam3.zoom = clamp(cam3.zoom * Math.exp(-e.deltaY * 0.01), 0.45, 3.5);
+    else { cam3.yaw += e.deltaX * 0.006; cam3.pitch = clamp(cam3.pitch + e.deltaY * 0.006, -1.45, 1.45); }
+    draw3D();
+  }, { passive: false });
+  $('v3dWrap').querySelectorAll('.presets button').forEach(b => {
+    b.onclick = () => {
+      const p = b.dataset.p;
+      if (p === 'iso') cam3 = { yaw: 0.72, pitch: 0.52, zoom: 1.05 };
+      else if (p === 'cam') { const f = S.camera.cam_fwd; cam3 = { yaw: Math.atan2(-f[1], -f[0]), pitch: Math.asin(clamp(-f[2], -1, 1)), zoom: 1.1 }; }
+      else if (p === 'top') cam3 = { yaw: 0, pitch: 1.44, zoom: 1.05 };
+      draw3D();
+    };
+  });
+})();
+
+function renderChannels() {
+  const g = $('curvesWrap');
+  if (!ch()) return;
+  if (g.childElementCount !== S.action_dim) {
+    g.innerHTML = '';
+    for (let d = 0; d < S.action_dim; d++) {
+      const el = document.createElement('div');
+      el.className = 'ch-card';
+      el.innerHTML = `<div class="ch-hd"><b>${S.action_names[d]}</b><span id="chVal${d}"></span></div><canvas id="chCv${d}"></canvas>`;
+      g.appendChild(el); bindChannel($(`chCv${d}`), d);
+    }
+  }
+  for (let d = 0; d < S.action_dim; d++) drawChannel($(`chCv${d}`), d);
+}
+
+function drawChannel(cv, d) {
+  const c = ch(), { ctx, W, H } = hiDpi(cv, 150, 62);
+  const pad = 7, lo = S.action_low[d], hi = S.action_high[d], N = c.edited_actions.length;
+  const tx = i => pad + (N > 1 ? i / (N - 1) : 0.5) * (W - 2 * pad);
+  const ty = v => H - pad - ((v - lo) / Math.max(hi - lo, 1e-6)) * (H - 2 * pad);
+  cv._g = { W, H, pad, lo, hi, N };
+  ctx.clearRect(0, 0, W, H);
+  ctx.strokeStyle = 'rgba(148,163,184,.14)'; ctx.beginPath(); ctx.moveTo(0, ty(0)); ctx.lineTo(W, ty(0)); ctx.stroke();
+  const plot = (a, col, lw, dash = []) => {
+    if (!a) return;
+    ctx.save(); ctx.strokeStyle = col; ctx.lineWidth = lw; ctx.setLineDash(dash);
+    ctx.beginPath(); a.forEach((r, i) => (i ? ctx.lineTo(tx(i), ty(r[d])) : ctx.moveTo(tx(i), ty(r[d])))); ctx.stroke(); ctx.restore();
+  };
+  plot(c.base_actions, '#38bdf8', 1.5, [4, 3]); plot(c.steered_actions, '#34d399', 1.7); plot(c.edited_actions, '#f59e0b', 2);
+  $(`chVal${d}`).textContent = `μ=${(c.edited_actions.reduce((s, r) => s + r[d], 0) / N).toFixed(2)}`;
+}
+
+function bindChannel(cv, d) {
+  let down = false;
+  const apply = e => {
+    const c = ch(), g = cv._g;
+    if (!c || !g) return;
+    const r = cv.getBoundingClientRect();
+    const i = Math.round(clamp((e.clientX - r.left - g.pad) / (g.W - 2 * g.pad), 0, 1) * (g.N - 1));
+    const v = clamp(g.lo + (1 - (e.clientY - r.top - g.pad) / (g.H - 2 * g.pad)) * (g.hi - g.lo), g.lo, g.hi);
+    const dv = v - c.edited_actions[i][d];
+    for (let k = 0; k < g.N; k++) {
+      const w = Math.exp(-0.5 * ((k - i) / 1.4) ** 2);
+      if (w > 0.03) c.edited_actions[k][d] = clamp(c.edited_actions[k][d] + dv * w, g.lo, g.hi);
+    }
+    setDirty(true); drawChannel(cv, d);
+  };
+  cv.onpointerdown = e => { stopPlayback(); pushUndo(); down = true; cv.setPointerCapture(e.pointerId); apply(e); };
+  cv.onpointermove = e => { if (down) apply(e); };
+  cv.onpointerup = () => { if (down) { down = false; schedulePreview(); } };
+}
+
+function renderDiscrete() {
+  const el = $('discWrap'), c = ch();
+  if (!c) return;
+  el.innerHTML = '';
+  const paint = (h, k) => { stopPlayback(); pushUndo(); c.edited_actions[h] = oneHot(k); setDirty(true); renderDiscrete(); schedulePreview(); };
+  S.action_names.forEach((nm, k) => {
+    const row = document.createElement('div'); row.className = 'disc-row';
+    const lbl = document.createElement('span'); lbl.style.cssText = 'width:58px;font-size:11px;color:var(--mut);font-weight:600'; lbl.textContent = nm; row.appendChild(lbl);
+    c.edited_actions.forEach((r, h) => {
+      const on = argmax(r) === k, cell = document.createElement('div');
+      cell.className = 'disc-cell' + (on ? ' on' : '');
+      if (on) cell.style.background = DISC_COLS[k % DISC_COLS.length];
+      cell.textContent = on ? h : '';
+      cell.onpointerdown = () => paint(h, k);
+      cell.onpointerenter = e => { if (e.buttons === 1) paint(h, k); };
+      row.appendChild(cell);
+    });
+    el.appendChild(row);
+  });
+}
+
+// --- Chunk Preview, Save, Oracle, Rollout & Export ---
+function schedulePreview() {
+  if (epActive) return;
+  clearTimeout(invTimer); invTimer = setTimeout(() => runPreview(false), 120);
+  clearTimeout(simTimer); simTimer = setTimeout(() => runPreview(true), 420);
+}
+async function runPreview(resim) {
+  const c = ch();
+  if (!c || epActive) return;
+  const res = await api('/api/preview', { traj_id: T.id, chunk_idx: curChunk, edited_actions: c.edited_actions, resimulate: resim });
+  T = res.trajectory;
+  if (resim) imgVer++;
+  updateRecordedFrame(); drawInspector();
+}
+
+$('btnUndo').onclick = doUndo;
+$('btnSaveChunk').onclick = async () => {
+  const c = ch();
+  if (!c) return;
+  await api('/api/commit', { traj_id: T.id, chunk_idx: curChunk, edited_actions: c.edited_actions, label: selectedCmd() });
+  setDirty(false); undoStack = [];
+  await refreshState(T.id, false);
+};
+$('btnOracle').onclick = async () => {
+  if (!T || epActive) return;
+  stopPlayback(); pushUndo();
+  const r = await api('/api/oracle', { traj_id: T.id, chunk_idx: curChunk });
+  ch().edited_actions = r.oracle_actions; setDirty(true); drawInspector(); await runPreview(true);
+};
+$('btnChallenge').onclick = async () => {
+  if (epActive) return;
+  hideBanner();
+  const r = await api('/api/rollout', { use_steering: curRound() > 0 && S.is_flow_dagger });
+  imgVer++; await refreshState(r.trajectory.id, true);
+};
+$('btnExport').onclick = async () => {
+  const r = await api('/api/save', {});
+  showBanner('good', 'Saved FlowDAgger checkpoint', r.path, [{ label: 'OK', cls: 'ghost', onClick: hideBanner }]);
+};
+
+// --- Keyboard Shortcuts ---
+window.addEventListener('keydown', e => {
+  if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
+  if (STEER_KEYS.has(e.code)) {
+    e.preventDefault(); keysDown.add(e.code);
+    if (!epActive && !epStarting && S?.has_env && T) {
+      const st = curStep >= Math.max(1, T.num_frames - 4) ? 0 : curStep;
+      startLiveEpisode({ trajId: T.id, step: st });
+      return;
+    }
+    if (epActive) { syncLiveChrome(); drawPad(); }
+    return;
+  }
+  if (e.code === 'Space') {
+    e.preventDefault();
+    $('btnTakeover').click();
+    return;
+  }
+  if (e.key === 'Escape' && epActive) { e.preventDefault(); endEpisode(false); return; }
+
+  if (epActive) {
+    if (takeoverSpeed === 0 && (e.key.toLowerCase() === 'n' || e.key === 'Enter')) {
+      e.preventDefault();
+      executeEpisodeStep(epReqId);
+    }
+    return;
+  }
+
+  const k = e.key.toLowerCase();
+  if (k === 'g') { e.preventDefault(); stampCritique(1); }
+  else if (k === 'b') { e.preventDefault(); stampCritique(-1); }
+  else if (e.key === 'Enter') { if (dirty) $('btnSaveChunk').click(); else if (!$('btnTrain').disabled) runTrain(); }
+  else if (k === 'r') $('btnRetry').click();
+  else if ((e.metaKey || e.ctrlKey) && k === 'z') { e.preventDefault(); doUndo(); }
+  else if (['1', '2', '3', '4'].includes(e.key) && S?.eval_seeds?.[+e.key - 1] != null) openSeed(S.eval_seeds[+e.key - 1]);
+});
+
+window.addEventListener('keyup', e => {
+  keysDown.delete(e.code);
+  if (epActive) { syncLiveChrome(); drawPad(); }
+});
+window.addEventListener('resize', () => {
+  if (T && !epActive) { updateRecordedFrame(); drawTrackBar(); drawPad(); }
+  if (S) drawProgressChart();
+});
+
+refreshState(null, true);
+</script>
+</body>
+</html>
