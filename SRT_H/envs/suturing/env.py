@@ -1,0 +1,259 @@
+"""Bimanual 20-D surgical suturing & knot-tying Gymnasium environment for SRT-H."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import gymnasium as gym
+import numpy as np
+from gymnasium import spaces
+
+from SRT_H.envs.common import (
+    decode_bimanual_action,
+    encode_bimanual_action,
+    quat_from_axis_angle,
+    quat_mul,
+    quat_normalize,
+    quat_rotate,
+    quat_to_rot6d,
+)
+from SRT_H.envs.suturing.engine import SutureConfig, SutureSim
+from SRT_H.envs.suturing.render import default_multiview_cameras, render_camera
+from SRT_H.envs.suturing.topology import classify_knot, shaft_wrap_count
+
+
+def _resample_polyline(pts: np.ndarray, n_pts: int) -> np.ndarray:
+    s = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(pts, axis = 0), axis = -1))])
+    s_new = np.linspace(0.0, s[-1], n_pts)
+    return np.column_stack([np.interp(s_new, s, pts[:, k]) for k in range(3)])
+
+
+class SuturingEnv(gym.Env):
+    metadata = {'render_modes': ['rgb_array'], 'render_fps': 30}
+
+    def __init__(
+        self,
+        task: str = 'full_suture',
+        target_knot: str = 'overhand',
+        config: SutureConfig | None = None,
+        max_steps: int = 320,
+        render_size: tuple[int, int] = (224, 224),
+        pos_step_scale: float = 0.0035,
+        randomize_scale: float = 0.0025,
+    ):
+        super().__init__()
+        assert task in ('knot_tying', 'needle_drive', 'full_suture')
+        self.task = task
+        self.target_knot = target_knot
+        self.max_steps = max_steps
+        self.render_size = render_size
+        self.pos_step_scale = pos_step_scale
+        self.randomize_scale = randomize_scale
+
+        if config is None and task == 'knot_tying':
+            config = SutureConfig(
+                dt = 1.0 / 60.0, substeps = 32, solver_iters = 4,
+                gravity = (0.0, 0.0, -1.5), suture_radius = 0.00068, suture_total_mass = 0.0006,
+                bend_stiffness = 7.0e-8, twist_stiffness = 6.0e-8, mu_s = 0.45, mu_d = 0.38, floor_z = -0.012,
+            )
+        self.sim = SutureSim(config or SutureConfig())
+        self.rng = np.random.default_rng(0)
+
+        self.joint_dim = 49
+        self.tactile_dim = 18
+        self.action_space = spaces.Box(-1.0, 1.0, shape = (20,), dtype = np.float32)
+        self.observation_space = spaces.Dict({
+            'joint_state': spaces.Box(-np.inf, np.inf, shape = (self.joint_dim,), dtype = np.float32),
+            'tactile': spaces.Box(-np.inf, np.inf, shape = (self.tactile_dim,), dtype = np.float32),
+        })
+
+        self._step_count = 0
+        self._driver_pos = [np.zeros(3), np.zeros(3)]
+        self._driver_quat = [np.array([0.0, 0.0, 0.0, 1.0]), np.array([0.0, 0.0, 0.0, 1.0])]
+        self._driver_jaw = [1.0, 1.0]
+        self._initial_wound_gap = 0.0
+        self._phase_command = f'tie {target_knot}'
+        self._bite_idx, self._tail_idx, self._work_idx = 14, 1, 62
+        self._bite_pinned = self._tail_pinned = False
+        self._scene_offset = np.zeros(3)
+        self._peak_wraps = 0.0
+        self._tail_grasped_once = False
+        self._steps_since_release = 0
+
+    def _reset_scene(self):
+        self.sim.clear()
+        self.sim.apply_config(self.sim.config)
+        self._peak_wraps, self._tail_grasped_once, self._steps_since_release = 0.0, False, 0
+
+        if self.task == 'knot_tying':
+            jitter = self.rng.uniform(-self.randomize_scale, self.randomize_scale, size = 3)
+            jitter[2] *= 0.6
+            self._scene_offset = jitter
+            tail_z_jit = float(self.rng.uniform(-0.6 * self.randomize_scale, 0.6 * self.randomize_scale))
+
+            tail_pts = np.linspace([-0.024, 0.0, 0.020 + tail_z_jit], [-0.006, 0.0, 0.012], 15) + jitter[None, :]
+            work_pts = np.linspace([-0.006, 0.0, 0.012], [+0.114, 0.0, 0.016], 66)[1:] + jitter[None, :]
+            pts = _resample_polyline(np.vstack([tail_pts, work_pts]), 80)
+            self.sim.init_suture(pts)
+
+            self._bite_idx, self._tail_idx, self._work_idx = 14, 1, 62
+            self.sim.set_suture_pinned(self._bite_idx, True)
+            self.sim.set_suture_pinned(self._tail_idx, True)
+            self._bite_pinned = self._tail_pinned = True
+
+            q_right = quat_from_axis_angle([0, 1, 0], -np.pi / 2.0)
+            q_left = quat_from_axis_angle([1, 0, 0], np.pi)
+            r_jit = self.rng.uniform(-0.48 * self.randomize_scale, 0.48 * self.randomize_scale, size = 3)
+            p_right = np.array([-0.002, 0.0, 0.020]) + jitter + r_jit - quat_rotate(q_right, np.array([0.0, 0.0, 0.012]))
+            p_left = pts[self._work_idx] - quat_rotate(q_left, np.array([0.0, 0.0, 0.012]))
+
+            self._set_driver_immediate(0, p_left, q_left, 0.0)
+            self._set_driver_immediate(1, p_right, q_right, 1.0)
+            self.sim.set_driver(0, p_left, q_left, 0.0)
+            self.sim.step(3)
+            self._initial_wound_gap = 0.0
+            self._phase_command = 'position working end beside right driver barrel'
+        else:
+            self.sim.init_wound_tissue(lip_width_x = 0.022, length_y = 0.032, height_z = 0.010, cleft_half_gap = 0.0025, nx = 4, ny = 4, nz = 2)
+            self._initial_wound_gap = self.sim.wound_gap()
+            self._bite_pinned = self._tail_pinned = False
+
+            R_n, ang_n = 0.009, 0.75 * np.pi
+            q_ndl = quat_mul(quat_from_axis_angle([0, 1, 0], np.deg2rad(-68.0) + float(self.rng.uniform(-0.04, 0.04))), quat_from_axis_angle([1, 0, 0], -np.pi / 2.0))
+            com_off = np.array([R_n * np.sin(0.5 * ang_n) / (0.5 * ang_n), 0.0, 0.0])
+            p_ndl = np.array([0.0, float(self.rng.uniform(-0.002, 0.002)), 0.014]) + quat_rotate(q_ndl, com_off)
+
+            self.sim.init_needle(p_ndl, q_ndl, radius = R_n, angle = ang_n, mass = 0.001, swage_to_suture = True)
+            swage = self.sim.needle_arc_points(16)[-1]
+            self.sim.init_suture(np.column_stack([
+                np.linspace(swage[0], swage[0] + 0.095, 56),
+                np.full(56, swage[1]),
+                np.linspace(swage[2], swage[2] + 0.004, 56),
+            ]))
+
+            phi_g = 0.5 * ang_n - 0.7 * ang_n
+            loc_g = np.array([R_n * np.cos(phi_g), R_n * np.sin(phi_g), 0.0]) - com_off
+            p_r = p_ndl + quat_rotate(q_ndl, loc_g) - quat_rotate(q_ndl, np.array([0.0, 0.0, 0.012]))
+            self._set_driver_immediate(1, p_r, q_ndl, 0.0)
+            self.sim.attach_driver_needle(1, 0.7)
+            self._set_driver_immediate(0, np.array([-0.022, -0.006, 0.026]), quat_from_axis_angle([0, 1, 0], np.deg2rad(140)), 1.0)
+            self._phase_command = 'drive curved needle through right wound lip'
+
+    def _set_driver_immediate(self, arm: int, pos: np.ndarray, quat: np.ndarray, jaw: float):
+        self._driver_pos[arm] = np.asarray(pos, dtype = np.float64).copy()
+        self._driver_quat[arm] = quat_normalize(quat)
+        self._driver_jaw[arm] = float(np.clip(jaw, 0.0, 1.0))
+        self.sim.set_driver_instant(arm, self._driver_pos[arm], self._driver_quat[arm], self._driver_jaw[arm])
+
+    def set_driver_world_target(self, arm: int, pos: np.ndarray, quat: np.ndarray, jaw: float):
+        self._driver_pos[arm] = np.asarray(pos, dtype = np.float64).copy()
+        self._driver_quat[arm] = quat_normalize(quat)
+        self._driver_jaw[arm] = float(np.clip(jaw, 0.0, 1.0))
+
+        if self.task == 'knot_tying' and arm == 1 and self._tail_pinned and self._driver_jaw[1] < 0.25:
+            tip_r = self._driver_pos[1] + quat_rotate(self._driver_quat[1], np.array([0.0, 0.0, 0.012]))
+            spts = self.sim.suture_positions()
+            if len(spts) > self._tail_idx and np.linalg.norm(tip_r - spts[self._tail_idx]) < 0.0055:
+                self.sim.set_suture_pinned(self._tail_idx, False)
+                self._tail_pinned = False
+
+        self.sim.set_driver(arm, self._driver_pos[arm], self._driver_quat[arm], self._driver_jaw[arm])
+
+        if self.task == 'knot_tying' and arm == 1 and self._bite_pinned and not self._tail_pinned:
+            if self.sim.telemetry()['right_grasp_type'] == 2:
+                self.sim.set_suture_pinned(self._bite_idx, False)
+                self._bite_pinned = False
+                self._tail_grasped_once = True
+
+    def compute_relative_action(self, left_target, right_target) -> np.ndarray:
+        return encode_bimanual_action(self._driver_pos, self._driver_quat, left_target, right_target, self.pos_step_scale)
+
+    def _get_obs(self) -> dict[str, np.ndarray]:
+        tel = self.sim.telemetry()
+        d0, d1 = self.sim.driver_state(0), self.sim.driver_state(1)
+        spts = self.sim.suture_positions()
+
+        if len(spts) >= 8:
+            keypoints = spts[np.linspace(1, len(spts) - 1, 8, dtype = int)].reshape(-1)
+            tail_rel = spts[min(self._tail_idx, len(spts) - 1)] - d1['tip']
+        else:
+            keypoints, tail_rel = np.zeros(24), np.zeros(3)
+
+        joint = np.concatenate([
+            d0['pos'], quat_to_rot6d(d0['quat']), [self._driver_jaw[0], float(tel['left_grasp_type'] > 0)],
+            d1['pos'], quat_to_rot6d(d1['quat']), [self._driver_jaw[1], float(tel['right_grasp_type'] > 0)],
+            keypoints, tail_rel,
+        ]).astype(np.float32)
+
+        wraps = 0.0
+        if len(spts) >= 4:
+            back_r = d1['pos'] + quat_rotate(d1['quat'], np.array([0.0, 0.0, -0.065]))
+            wraps = shaft_wrap_count(spts, back_r, d1['tip'])
+            if abs(wraps) > abs(self._peak_wraps):
+                self._peak_wraps = wraps
+
+        anc = self.sim.anchors()
+        n_anc = float(np.sum(anc[:, 6] > 0.5)) if len(anc) > 0 else 0.0
+        tactile = np.concatenate([
+            d0['force'], d0['torque'], d1['force'], d1['torque'],
+            [tel['tip_contact_force'], tel['max_tissue_stress'], tel['pinch_force'], self.sim.wound_gap(), wraps, n_anc],
+        ]).astype(np.float32)
+        return {'joint_state': joint, 'tactile': tactile}
+
+    def reset(self, *, seed: int | None = None, options: dict | None = None):
+        super().reset(seed = seed)
+        if seed is not None:
+            self.rng = np.random.default_rng(seed)
+        self._step_count = 0
+        self._reset_scene()
+        return self._get_obs(), {'phase': self._phase_command, 'is_success': False}
+
+    def step(self, action: np.ndarray):
+        targets = decode_bimanual_action(
+            action, self._driver_pos, self._driver_quat, self.pos_step_scale,
+            [-0.12, -0.12, -0.01], [0.12, 0.12, 0.11],
+        )
+        for arm, (new_p, new_q, jaw) in enumerate(targets):
+            self.set_driver_world_target(arm, new_p, new_q, jaw)
+
+        self.sim.step(1)
+        self._step_count += 1
+        obs, tel = self._get_obs(), self.sim.telemetry()
+
+        reward = -0.005 * tel['tear_events'] - 0.001 * max(0.0, tel['max_tissue_stress'] - 1.5)
+        is_success, knot_info = False, None
+
+        if self.task == 'needle_drive':
+            is_success = tel['puncture_events'] >= 2 and tel['exit_events'] >= 2 and tel['tear_events'] == 0
+            reward += 10.0 * float(is_success)
+        elif self.task == 'knot_tying':
+            both_rel = tel['left_grasp_type'] == 0 and tel['right_grasp_type'] == 0 and self._tail_grasped_once
+            self._steps_since_release = self._steps_since_release + 1 if both_rel else 0
+            if (both_rel and self._steps_since_release >= 10 and self._steps_since_release % 4 == 2) or self._step_count >= self.max_steps:
+                knot_info = classify_knot(self.sim.suture_positions())
+                if both_rel and self._steps_since_release >= 10 and knot_info.knot_type == self.target_knot and knot_info.knot_radius < 0.0075:
+                    is_success = True
+                    reward += 10.0
+        else:
+            gap_closed = self._initial_wound_gap - self.sim.wound_gap()
+            reward += 50.0 * max(0.0, gap_closed)
+            if tel['exit_events'] >= 2 and gap_closed > 0.002:
+                is_success = True
+                reward += 10.0
+
+        info: dict[str, Any] = {
+            'is_success': is_success, 'telemetry': tel, 'wound_gap': self.sim.wound_gap(),
+            'peak_wraps': float(self._peak_wraps), 'tail_grasped': bool(self._tail_grasped_once),
+            'phase': self._phase_command,
+        }
+        if knot_info is not None:
+            info['knot'] = knot_info
+        return obs, float(reward), is_success, self._step_count >= self.max_steps, info
+
+    def render(self) -> np.ndarray:
+        cam = default_multiview_cameras(self.sim, width = self.render_size[0], height = self.render_size[1])['endo_left']
+        return render_camera(self.sim, cam)
+
+    def render_multiview(self) -> dict[str, np.ndarray]:
+        cams = default_multiview_cameras(self.sim, width = self.render_size[0], height = self.render_size[1])
+        return {k: render_camera(self.sim, c) for k, c in cams.items()}

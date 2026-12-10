@@ -1,9 +1,14 @@
 from SRT_H.SRT_H import (
     ACT,
     SRT,
+    SRTCommand,
+    SRTLosses,
     HighLevelPolicy,
+    CommandsIndexer,
+    ActionChunkEnsembler,
     FlowActionDecoder,
     SteeringNetwork,
+    compute_action_norm_stats,
 )
 from SRT_H.dagger import (
     EnvAdapter,
@@ -13,3 +18,32 @@ from SRT_H.dagger import (
     launch_dagger_gui,
     register_env_preset,
 )
+_LAZY_ENV_EXPORTS = ('CholecystectomyEnv', 'SuturingEnv', 'make_env')
+
+
+def __getattr__(name: str):
+    if name in _LAZY_ENV_EXPORTS:
+        from SRT_H import envs
+        return getattr(envs, name)
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
+
+
+__all__ = [
+    'ACT',
+    'SRT',
+    'SRTCommand',
+    'SRTLosses',
+    'HighLevelPolicy',
+    'CommandsIndexer',
+    'ActionChunkEnsembler',
+    'FlowActionDecoder',
+    'SteeringNetwork',
+    'compute_action_norm_stats',
+    'EnvAdapter',
+    'FlowDAgger',
+    'FlowDAggerTrainer',
+    'LavaGridEnv',
+    'launch_dagger_gui',
+    'register_env_preset',
+    *_LAZY_ENV_EXPORTS,
+]

@@ -1,6 +1,6 @@
 [project]
 name = "SRT-H"
-version = "0.0.26"
+version = "0.0.27"
 description = "SRT-H"
 authors = [
     { name = "Phil Wang", email = "lucidrains@gmail.com" }
@@ -29,6 +29,7 @@ dependencies = [
     "bidirectional-cross-attention>=0.1.0",
     "einx>=0.3.0",
     "einops>=0.8.0",
+    "nimporter-plus",
     "rectified-flow-pytorch>=0.12.0",
     "requests",
     "timm",
@@ -50,6 +51,14 @@ srt-dagger = "SRT_H.dagger.__main__:main"
 [project.optional-dependencies]
 dagger = [
     "gymnasium",
+]
+envs = [
+    "gymnasium",
+    "imageio",
+    "imageio-ffmpeg",
+    "matplotlib",
+    "nimporter-plus",
+    "pillow",
 ]
 examples = []
 test = [
@@ -86,6 +95,14 @@ allow-direct-references = true
 
 [tool.hatch.build.targets.wheel]
 packages = ["SRT_H"]
+exclude = [
+    "**/__pycache__",
+    "**/*.pyc",
+    "**/*.pyo",
+    "**/*.so",
+    "**/*.dylib",
+    "**/*.hash",
+]
 
 [tool.hatch.build.targets.sdist]
 include = [
@@ -96,7 +113,12 @@ include = [
 ]
 exclude = [
     "/.venv*",
-    "/__pycache__",
+    "**/__pycache__",
+    "**/*.pyc",
+    "**/*.pyo",
+    "**/*.so",
+    "**/*.dylib",
+    "**/*.hash",
     "/.gitignore",
     "dist",
 ]

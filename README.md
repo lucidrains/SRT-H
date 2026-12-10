@@ -20,6 +20,25 @@ $ srt-dagger --env LunarLanderContinuous-v3
 
 - [Pranoy](https://github.com/pranoyr) for catching an issue with the L1 loss weighting for the task loss!
 
+## Deformable Surgical Environments
+
+Nim XPBD deformable surgical environments (compiled automatically on import via `nimporter-plus`) live under `SRT_H/envs/`:
+
+- `SRT_H.envs.cholecystectomy` (default): deformable liver bed & gallbladder, Calot's triangle fascia dissection, titanium clipping, vessel division with arterial hemorrhage / bile-leak & CBD safety physics
+- `SRT_H.envs.suturing`: Cosserat rod suture, curved-needle two-lip Neo-Hookean piercing, Capstan friction, and topological knot verification
+
+```python
+from SRT_H.envs import make_env
+
+env = make_env('cholecystectomy')  # or 'suturing'
+```
+
+<img src="./assets/cholecystectomy_srt.png" width="720px"></img>
+
+<img src="./assets/cholecystectomy_safety.png" width="720px"></img>
+
+<img src="./assets/suturing_knot_srt.png" width="720px"></img>
+
 ## Citations
 
 ```bibtex

@@ -1,0 +1,185 @@
+"""Python wrapper for the Nim XPBD cholecystectomy core (via nimporter_plus)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+
+from SRT_H.envs.common import quat_normalize
+
+TOOL_DISSECTOR = 0
+TOOL_CLIP_APPLIER = 1
+TOOL_SCISSORS = 2
+TOOL_NAMES = {
+    TOOL_DISSECTOR: 'Maryland Dissector',
+    TOOL_CLIP_APPLIER: 'Clip Applier',
+    TOOL_SCISSORS: 'Metzenbaum Scissors',
+}
+
+_CORE = None
+
+
+def _get_core():
+    global _CORE
+    if _CORE is None:
+        import nimporter_plus  # noqa: F401
+        from SRT_H.envs.nim import chole_core
+        _CORE = chole_core
+    return _CORE
+
+
+@dataclass
+class CholeConfig:
+    dt: float = 1.0 / 60.0
+    substeps: int = 12
+    solver_iters: int = 2
+    gravity: tuple[float, float, float] = (0.0, 0.0, -2.5)
+    gb_tear_force: float = 4.5
+
+
+class CholeSim:
+    def __init__(self, config: CholeConfig | None = None):
+        self._core = _get_core()
+        self._handle = self._core.create_sim()
+        self.config = config or CholeConfig()
+        self.apply_config(self.config)
+
+    def __del__(self):
+        handle = getattr(self, '_handle', None)
+        if handle is not None:
+            self._core.destroy_sim(handle)
+            self._handle = None
+
+    def apply_config(self, cfg: CholeConfig):
+        self.config = cfg
+        self._core.set_params(
+            self._handle,
+            cfg.dt, cfg.substeps, cfg.solver_iters,
+            cfg.gravity[0], cfg.gravity[1], cfg.gravity[2],
+            cfg.gb_tear_force,
+        )
+
+    def init_anatomy(
+        self,
+        offset: tuple[float, float, float] = (0.0, 0.0, 0.0),
+        duct_z_jitter: float = 0.0,
+        artery_z_jitter: float = 0.0,
+        gb_scale: float = 1.0,
+    ):
+        self._core.init_anatomy(
+            self._handle,
+            float(offset[0]), float(offset[1]), float(offset[2]),
+            float(duct_z_jitter), float(artery_z_jitter), float(gb_scale),
+        )
+
+    def set_instrument_instant(self, arm: int, pos, quat, jaw: float, tool_mode: int = 0):
+        p = np.asarray(pos, dtype = np.float64)
+        q = quat_normalize(quat)
+        self._core.set_instrument_instant(
+            self._handle, int(arm),
+            float(p[0]), float(p[1]), float(p[2]),
+            float(q[0]), float(q[1]), float(q[2]), float(q[3]),
+            float(jaw), int(tool_mode),
+        )
+
+    def set_instrument_target(self, arm: int, pos, quat, jaw: float, tool_mode: int = 0):
+        p = np.asarray(pos, dtype = np.float64)
+        q = quat_normalize(quat)
+        self._core.set_instrument_target(
+            self._handle, int(arm),
+            float(p[0]), float(p[1]), float(p[2]),
+            float(q[0]), float(q[1]), float(q[2]), float(q[3]),
+            float(jaw), int(tool_mode),
+        )
+
+    def step(self, n_frames: int = 1):
+        self._core.step(self._handle, int(n_frames))
+
+    def tissue_mesh(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        verts, v_org, tris, t_org = self._core.get_tissue_mesh(self._handle)
+        return (
+            np.asarray(verts, dtype = np.float64).reshape(-1, 3),
+            np.asarray(v_org, dtype = np.int32),
+            np.asarray(tris, dtype = np.int32).reshape(-1, 3),
+            np.asarray(t_org, dtype = np.int32),
+        )
+
+    def vessel_state(self, vid: int) -> dict:
+        pts, seg_cut, clipped, radius = self._core.get_vessel(self._handle, int(vid))
+        return {
+            'pos': np.asarray(pts, dtype = np.float64).reshape(-1, 3),
+            'seg_cut': np.asarray(seg_cut, dtype = bool),
+            'clipped': np.asarray(clipped, dtype = bool),
+            'radius': float(radius),
+        }
+
+    def clips(self) -> dict:
+        pos, axis, vid, nidx = self._core.get_clips(self._handle)
+        return {
+            'pos': np.asarray(pos, dtype = np.float64).reshape(-1, 3),
+            'axis': np.asarray(axis, dtype = np.float64).reshape(-1, 3),
+            'vessel_id': np.asarray(vid, dtype = np.int32),
+            'node_idx': np.asarray(nidx, dtype = np.int32),
+        }
+
+    def fibers(self) -> dict:
+        ab, kind, intact = self._core.get_fibers(self._handle)
+        return {
+            'ab': np.asarray(ab, dtype = np.float64).reshape(-1, 2, 3),
+            'kind': np.asarray(kind, dtype = np.int32),
+            'intact': np.asarray(intact, dtype = bool),
+        }
+
+    def droplets(self) -> tuple[np.ndarray, np.ndarray]:
+        pos, kind = self._core.get_droplets(self._handle)
+        return (
+            np.asarray(pos, dtype = np.float64).reshape(-1, 3),
+            np.asarray(kind, dtype = np.int32),
+        )
+
+    def instrument_state(self, arm: int) -> dict:
+        st, tool_mode, has_grasp = self._core.get_instrument(self._handle, int(arm))
+        s = np.asarray(st, dtype = np.float64)
+        return {
+            'pos': s[0:3].copy(),
+            'quat': s[3:7].copy(),
+            'tip': s[7:10].copy(),
+            'back': s[10:13].copy(),
+            'force': s[13:16].copy(),
+            'torque': s[16:19].copy(),
+            'jaw': float(s[19]),
+            'tool_mode': int(tool_mode),
+            'has_grasp': bool(has_grasp),
+        }
+
+    def gb_com_and_neck(self) -> tuple[np.ndarray, np.ndarray]:
+        arr = np.asarray(self._core.get_gb_com(self._handle), dtype = np.float64)
+        return arr[0:3].copy(), arr[3:6].copy()
+
+    def telemetry(self) -> dict:
+        out_f, out_i = self._core.get_telemetry(self._handle)
+        return {
+            'time': float(out_f[0]),
+            'blood_loss_ml': float(out_f[1]),
+            'bile_leak_ml': float(out_f[2]),
+            'max_gb_stress': float(out_f[3]),
+            'gb_retraction_mm': float(out_f[4]),
+            'gb_extraction_mm': float(out_f[5]),
+            'calot_fibers_intact': int(out_i[0]),
+            'calot_fibers_total': int(out_i[1]),
+            'bed_fibers_intact': int(out_i[2]),
+            'bed_fibers_total': int(out_i[3]),
+            'duct_clips': int(out_i[4]),
+            'artery_clips': int(out_i[5]),
+            'duct_cut': bool(out_i[6]),
+            'artery_cut': bool(out_i[7]),
+            'duct_cleanly_divided': bool(out_i[8]),
+            'artery_cleanly_divided': bool(out_i[9]),
+            'cbd_injured': bool(out_i[10]),
+            'tissue_tears': int(out_i[11]),
+            'left_grasping': bool(out_i[12]),
+            'right_tool': int(out_i[13]),
+            'critical_view_achieved': bool(out_i[14]),
+            'procedure_complete': bool(out_i[15]),
+        }

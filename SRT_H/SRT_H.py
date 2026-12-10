@@ -39,6 +39,42 @@ def batcher(arr, batch):
     for i in range(0, len(arr), batch):
         yield arr[i:(i + batch)]
 
+def compute_action_norm_stats(actions: Tensor, eps = 1e-6) -> Tensor:
+    flat = rearrange(actions.float(), '... d -> (...) d')
+    mean = flat.mean(dim = 0)
+    std = flat.std(dim = 0, unbiased = False).clamp(min = eps)
+    return stack((mean, std), dim = 0)
+
+class ActionChunkEnsembler:
+    def __init__(self, k: float | None = 0.01):
+        self.k = k
+        self.reset()
+
+    def reset(self):
+        self._step = 0
+        self._chunks: list[tuple[int, Tensor]] = []
+
+    def step(self, chunk: Tensor | None = None) -> Tensor:
+        t = self._step
+
+        if exists(chunk):
+            self._chunks.append((t, chunk.detach()))
+
+        self._chunks = [(s, ch) for s, ch in self._chunks if s <= t < s + ch.shape[-2]]
+        assert len(self._chunks) > 0, f'no action chunk covers timestep {t}'
+
+        if not exists(self.k):
+            s, ch = self._chunks[-1]
+            action = ch[..., t - s, :]
+        else:
+            preds = stack([ch[..., t - s, :] for s, ch in self._chunks], dim = 0)
+            weights = torch.exp(-self.k * torch.arange(len(self._chunks), device = preds.device, dtype = preds.dtype))
+            weights = weights / weights.sum()
+            action = einsum(preds, weights, 'n ..., n -> ...')
+
+        self._step += 1
+        return action
+
 # frequency-aware flow matching helpers
 # https://arxiv.org/abs/2606.20135
 
@@ -91,55 +127,69 @@ def freq_aware_fm_loss_fn(action_chunk_len, weight_vel = 1.):
 
     return loss_fn
 
-# function uses autofaiss to build the commands embedding with ann index
+# function uses autofaiss (or exact cosine fallback) to build the commands embedding index
 
 class CommandsIndexer(Module):
     def __init__(
         self,
         commands: list[str],
         model = None,
+        command_embeds: Tensor | None = None,
         embed_batch_size = 32,
-        embed_on_device = None
+        embed_on_device = None,
+        use_faiss = True
     ):
         super().__init__()
 
-        if not exists(model):
-            model = DistilBert()
+        self.commands = list(commands)
 
-            if exists(embed_on_device):
-                model = model.to(embed_on_device)
+        if not exists(command_embeds):
+            if not exists(model):
+                model = DistilBert()
 
-        self.commands = commands
+                if exists(embed_on_device):
+                    model = model.to(embed_on_device)
 
-        command_embeds = cat([model(commands_batch).cpu() for commands_batch in batcher(commands, embed_batch_size)])
+            command_embeds = cat([model(commands_batch).cpu() for commands_batch in batcher(self.commands, embed_batch_size)])
+        else:
+            command_embeds = command_embeds.detach().float().cpu()
 
-        indexer, index_info = build_index(command_embeds.numpy(), save_on_disk = False)
+        assert len(self.commands) == command_embeds.shape[0], 'number of commands must match `command_embeds`'
 
-        self.indexer = indexer
-        self.index_info = index_info
+        self.indexer = None
+        self.index_info = None
 
-        self.register_buffer('command_embeds', command_embeds)
+        if use_faiss and len(self.commands) >= 4:
+            self.indexer, self.index_info = build_index(command_embeds.numpy().astype(np.float32), save_on_disk = False)
+
+        self.register_buffer('command_embeds', command_embeds.float())
 
     def forward(
         self,
         embed, # (b d)
-        return_strings = False
+        return_strings = False,
+        return_indices = False
     ):
         device = self.command_embeds.device
 
-        query = embed.cpu().numpy()
-        _, index = self.indexer.search(query, 1)
+        if exists(self.indexer):
+            _, index = self.indexer.search(embed.detach().float().cpu().numpy(), 1)
+            index = rearrange(torch.from_numpy(index), 'b 1 -> b').to(device).long()
+        else:
+            sim = einsum(l2norm(embed.to(device)), l2norm(self.command_embeds), 'b d, n d -> b n')
+            index = sim.argmax(dim = -1)
 
-        index = torch.from_numpy(index)
-        index = rearrange(index, 'b 1 -> b').to(device)
+        closest = self.command_embeds[index].to(embed.device)
 
-        closest_embeds = self.command_embeds[index]
+        if not (return_strings or return_indices):
+            return closest
 
-        if not return_strings:
-            return closest_embeds
-
-        commands = [self.commands[i] for i in index]
-        return closest_embeds, commands
+        out = [closest]
+        if return_strings:
+            out.append([self.commands[int(i)] for i in index])
+        if return_indices:
+            out.append(index.to(embed.device))
+        return tuple(out)
 
 # pretrained model related
 # they successfully apply
@@ -932,6 +982,10 @@ class HighLevelPolicy(Module):
             heads = 8,
             depth = 4
         ),
+        video_encoder: Module | None = None,
+        use_video_encoder = True,
+        dim_joint_state: int | None = None,
+        dim_tactile_input: int | None = None,
         attn_pool_heads = 8,
         attn_pool_dim_head = 64,
         task_loss_weight = 0.4,
@@ -940,7 +994,7 @@ class HighLevelPolicy(Module):
     ):
         super().__init__()
 
-        self.accept_video_wrapper = AcceptVideoSwin()
+        self.accept_video_wrapper = default(video_encoder, AcceptVideoSwin()) if use_video_encoder else video_encoder
 
         if isinstance(transformer, dict):
             transformer = Encoder(**transformer)
@@ -948,6 +1002,10 @@ class HighLevelPolicy(Module):
         self.transformer = transformer
 
         self.dim = transformer.dim
+        self.dim_language_embed = dim_language_embed
+
+        self.joint_to_token = nn.Linear(dim_joint_state, self.dim) if exists(dim_joint_state) else None
+        self.tactile_to_token = nn.Linear(dim_tactile_input, self.dim) if exists(dim_tactile_input) else None
 
         self.attn_pooler = AttentionPool(
             dim_language_embed,
@@ -958,7 +1016,7 @@ class HighLevelPolicy(Module):
         )
 
         self.to_corrective_pred = nn.Sequential(
-            nn.Linear(transformer.dim, 1),
+            nn.Linear(dim_language_embed, 1),
             Rearrange('... 1 -> ...'),
             nn.Sigmoid()
         )
@@ -971,19 +1029,54 @@ class HighLevelPolicy(Module):
 
         self.register_buffer('zero', tensor(0.), persistent = False)
 
+    def _encode_inputs(
+        self,
+        video = None,
+        state_tokens = None,
+        joint_state = None,
+        tactile_input = None
+    ):
+        parts = []
+
+        if exists(video):
+            assert exists(self.accept_video_wrapper), '`video_encoder` must be set to encode `video`'
+            parts.append(self.accept_video_wrapper(video))
+
+        if exists(state_tokens):
+            parts.append(state_tokens)
+
+        if exists(joint_state) and exists(self.joint_to_token):
+            joint_tokens, _ = pack([self.joint_to_token(joint_state)], 'b * d')
+            parts.append(joint_tokens)
+
+        if exists(tactile_input) and exists(self.tactile_to_token):
+            tactile_tokens, _ = pack([self.tactile_to_token(tactile_input)], 'b * d')
+            parts.append(tactile_tokens)
+
+        assert len(parts) > 0, 'pass at least one of `video`, `state_tokens`, `joint_state`, or `tactile_input`'
+        return cat(parts, dim = 1)
+
     def forward(
         self,
-        video,
-        task_embeds = None, # (b total_commands d)
+        video = None,
+        task_embeds = None, # (n d) | (b total_commands d)
         task_labels = None,
         is_corrective_labels = None, # (b)
-        correct_motion_embeds = None, # (b total_corr_motions d) - they only had 18
+        correct_motion_embeds = None, # (n d) | (b total_corr_motions d) - they only had 18
         correct_motion_labels = None,
-        temperature = 1.
+        temperature = 1.,
+        *,
+        state_tokens = None,
+        joint_state = None,
+        tactile_input = None
     ):
-        batch, device = size(video, '[b] ...'), video.device
-
-        tokens = self.accept_video_wrapper(video)
+        tokens = self._encode_inputs(
+            video = video,
+            state_tokens = state_tokens,
+            joint_state = joint_state,
+            tactile_input = tactile_input
+        )
+        batch, device = size(tokens, '[b] ...'), tokens.device
 
         attended = self.transformer(tokens)
 
@@ -994,11 +1087,10 @@ class HighLevelPolicy(Module):
 
         pred_task_embed, is_corrective_embed, pred_correct_motion_embeds = embeds
 
-        if exists(pred_task_embed):
-            pred_task_logits = einsum(l2norm(pred_task_embed), l2norm(task_embeds), 'b d, b n d -> b n') / temperature
+        if task_embeds.ndim == 2:
+            task_embeds = repeat(task_embeds, 'n d -> b n d', b = batch)
 
-        if not exists(task_labels):
-            return pred_task_logits
+        pred_task_logits = einsum(l2norm(pred_task_embed), l2norm(task_embeds), 'b d, b n d -> b n') / temperature
 
         # interesting technique where they scale the task loss by the l1 loss of the labels - explanation in High-level policy section (near eq 1) - 2.5% improvement
 
@@ -1029,7 +1121,10 @@ class HighLevelPolicy(Module):
 
         correct_motion_loss = self.zero
 
-        if exists(correct_motion_labels):
+        if exists(correct_motion_labels) and exists(correct_motion_embeds):
+            if correct_motion_embeds.ndim == 2:
+                correct_motion_embeds = repeat(correct_motion_embeds, 'n d -> b n d', b = batch)
+
             correct_motion_logits = einsum(l2norm(pred_correct_motion_embeds), l2norm(correct_motion_embeds), 'b d, b n d -> b n') / temperature
 
             correct_motion_loss = F.cross_entropy(
@@ -1049,16 +1144,220 @@ class HighLevelPolicy(Module):
 
         return total_loss, loss_breakdown
 
-# classes
+# hierarchical SRT-H composition
+
+SRTCommand = namedtuple('SRTCommand', ('embed', 'commands', 'is_corrective_prob', 'is_corrective', 'task_indices', 'corrective_indices'))
+SRTLosses = namedtuple('SRTLosses', ('low_level', 'high_level', 'high_level_breakdown'))
+
+def maybe_build_indexer(
+    commands: CommandsIndexer | list[str] | None,
+    command_embeds: Tensor | None,
+    lang_model: Module | None,
+    use_faiss: bool
+) -> CommandsIndexer | None:
+    if not exists(commands) or isinstance(commands, CommandsIndexer):
+        return commands
+    return CommandsIndexer(commands, model = lang_model, command_embeds = command_embeds, use_faiss = use_faiss)
+
+def gather_command_embeds(bank: Tensor, labels: Tensor) -> Tensor:
+    if bank.ndim == 2:
+        return bank[labels]
+    return bank[torch.arange(labels.shape[0], device = labels.device), labels]
 
 class SRT(Module):
     def __init__(
-        self
+        self,
+        low_level_policy: ACT,
+        high_level_policy: HighLevelPolicy | None = None,
+        *,
+        task_commands: CommandsIndexer | list[str] | None = None,
+        corrective_commands: CommandsIndexer | list[str] | None = None,
+        task_command_embeds: Tensor | None = None,
+        corrective_command_embeds: Tensor | None = None,
+        lang_model: Module | None = None,
+        use_faiss: bool = True,
+        corrective_threshold: float = 0.5,
+        high_level_freq: int = 1,
+        low_level_query_freq: int = 1,
+        temporal_ensemble_k: float | None = 0.01,
+        high_level_loss_weight: float = 1.,
+        low_level_loss_weight: float = 1.
     ):
         super().__init__()
 
+        self.low_level_policy = low_level_policy
+        self.high_level_policy = high_level_policy
+        self.lang_model = default(lang_model, getattr(low_level_policy, 'lang_condition_model', None))
+
+        self.task_indexer = maybe_build_indexer(task_commands, task_command_embeds, self.lang_model, use_faiss)
+        self.corrective_indexer = maybe_build_indexer(corrective_commands, corrective_command_embeds, self.lang_model, use_faiss)
+
+        self.corrective_threshold = corrective_threshold
+        self.high_level_freq = max(1, int(high_level_freq))
+        self.low_level_query_freq = max(1, int(low_level_query_freq))
+        self.high_level_loss_weight = high_level_loss_weight
+        self.low_level_loss_weight = low_level_loss_weight
+
+        self.ensembler = ActionChunkEnsembler(k = temporal_ensemble_k)
+        self.reset_rollout()
+
+        self.register_buffer('zero', tensor(0.), persistent = False)
+
+    @property
+    def has_language_conditioning(self) -> bool:
+        return exists(self.low_level_policy.to_film_scale_offset)
+
+    def reset_rollout(self):
+        self._rollout_step = 0
+        self._cached_command: SRTCommand | None = None
+        self.ensembler.reset()
+
+    def _bank(self, embeds: Tensor | None, indexer: CommandsIndexer | None, device: torch.device) -> Tensor | None:
+        return embeds if exists(embeds) else (indexer.command_embeds.to(device) if exists(indexer) else None)
+
+    def _split_obs(self, obs: dict) -> tuple[dict, dict]:
+        ll = dict(obs)
+        hl_video = default(ll.pop('high_level_video', None), ll.get('video'))
+        hl_tokens = default(ll.pop('high_level_state_tokens', None), None if exists(hl_video) else ll.get('state_tokens'))
+        hl = dict(video = hl_video, state_tokens = hl_tokens, joint_state = ll.get('joint_state'), tactile_input = ll.get('tactile_input'))
+        return hl, ll
+
+    def _resolve_override(self, lang_condition, feedback, device):
+        if exists(feedback) and not exists(self.low_level_policy.lang_condition_model) and exists(self.lang_model):
+            return self.lang_model(feedback).to(device), None
+        return lang_condition, feedback
+
+    def predict_command(self, *, snap_to_index: bool = True, **obs) -> SRTCommand:
+        assert exists(self.high_level_policy), '`high_level_policy` must be set to predict language commands'
+
+        hl_obs, _ = self._split_obs(obs)
+        pred_task, is_corr_embed, pred_corr = self.high_level_policy(**hl_obs)
+        is_corr_prob = self.high_level_policy.to_corrective_pred(is_corr_embed)
+        use_corr = (is_corr_prob > self.corrective_threshold) if exists(self.corrective_indexer) else torch.zeros_like(is_corr_prob, dtype = torch.bool)
+
+        def snap(pred, indexer):
+            return indexer(pred, return_strings = True, return_indices = True) if (snap_to_index and exists(indexer)) else (pred, None, None)
+
+        task_embed, task_strings, task_indices = snap(pred_task, self.task_indexer)
+        corr_embed, corr_strings, corr_indices = snap(pred_corr, self.corrective_indexer)
+
+        selected_embed = torch.where(rearrange(use_corr, 'b -> b 1'), corr_embed, task_embed)
+        selected_strings = None
+        if exists(task_strings):
+            selected_strings = [
+                corr_strings[i] if (bool(use_corr[i]) and exists(corr_strings)) else task_strings[i]
+                for i in range(pred_task.shape[0])
+            ]
+
+        return SRTCommand(selected_embed, selected_strings, is_corr_prob, use_corr, task_indices, corr_indices)
+
     def forward(
         self,
-        state
+        *,
+        actions = None,
+        lang_condition = None,
+        feedback: list[str] | None = None,
+        task_embeds = None,
+        task_labels = None,
+        is_corrective_labels = None,
+        correct_motion_embeds = None,
+        correct_motion_labels = None,
+        temperature = 1.,
+        snap_to_index: bool = True,
+        return_loss_breakdown: bool = False,
+        return_command_info: bool = False,
+        **obs
     ):
-        raise NotImplementedError
+        hl_obs, ll_obs = self._split_obs(obs)
+
+        if exists(actions) or exists(task_labels):
+            hl_loss, hl_breakdown, ll_loss = self.zero, None, self.zero
+
+            if exists(self.high_level_policy) and exists(task_labels):
+                t_bank = self._bank(task_embeds, self.task_indexer, task_labels.device)
+                c_bank = self._bank(correct_motion_embeds, self.corrective_indexer, task_labels.device)
+                assert exists(t_bank), 'pass `task_embeds` or configure `task_commands` on `SRT`'
+
+                hl_loss, hl_breakdown = self.high_level_policy(
+                    **hl_obs,
+                    task_embeds = t_bank,
+                    task_labels = task_labels,
+                    is_corrective_labels = is_corrective_labels,
+                    correct_motion_embeds = c_bank,
+                    correct_motion_labels = correct_motion_labels,
+                    temperature = temperature
+                )
+
+            if exists(actions):
+                assert exists(ll_obs.get('joint_state')), '`joint_state` is required to train `low_level_policy`'
+
+                ll_lang = lang_condition
+                if not exists(ll_lang) and not exists(feedback) and self.has_language_conditioning and exists(task_labels):
+                    t_bank = self._bank(task_embeds, self.task_indexer, actions.device)
+                    if exists(t_bank):
+                        ll_lang = gather_command_embeds(t_bank, task_labels)
+                        c_bank = self._bank(correct_motion_embeds, self.corrective_indexer, actions.device)
+                        if exists(is_corrective_labels) and exists(correct_motion_labels) and exists(c_bank):
+                            ll_lang = torch.where(
+                                rearrange(is_corrective_labels.bool(), 'b -> b 1'),
+                                gather_command_embeds(c_bank, correct_motion_labels),
+                                ll_lang
+                            )
+
+                ll_loss = self.low_level_policy(**ll_obs, actions = actions, lang_condition = ll_lang, feedback = feedback)
+
+            total_loss = self.low_level_loss_weight * ll_loss + self.high_level_loss_weight * hl_loss
+            return (total_loss, SRTLosses(ll_loss, hl_loss, hl_breakdown)) if return_loss_breakdown else total_loss
+
+        assert exists(ll_obs.get('joint_state')), '`joint_state` is required for inference'
+
+        cmd_info = None
+        ll_lang, ll_feedback = self._resolve_override(lang_condition, feedback, ll_obs['joint_state'].device)
+
+        if not exists(ll_lang) and not exists(ll_feedback) and exists(self.high_level_policy) and self.has_language_conditioning:
+            cmd_info = self.predict_command(**hl_obs, snap_to_index = snap_to_index)
+            ll_lang = cmd_info.embed
+
+        sampled_actions = self.low_level_policy(**ll_obs, lang_condition = ll_lang, feedback = ll_feedback)
+        return (sampled_actions, cmd_info) if return_command_info else sampled_actions
+
+    @torch.no_grad()
+    def act(
+        self,
+        *,
+        lang_condition = None,
+        feedback: list[str] | None = None,
+        snap_to_index: bool = True,
+        return_info: bool = False,
+        **obs
+    ):
+        hl_obs, ll_obs = self._split_obs(obs)
+        has_override = exists(feedback) or exists(lang_condition)
+
+        if not has_override and exists(self.high_level_policy) and self.has_language_conditioning:
+            if not exists(self._cached_command) or (self._rollout_step % self.high_level_freq == 0):
+                prev_cmd = self._cached_command
+                self._cached_command = self.predict_command(**hl_obs, snap_to_index = snap_to_index)
+                if exists(prev_cmd) and prev_cmd.commands != self._cached_command.commands:
+                    self.ensembler.reset()
+
+            active_lang, active_feedback = self._cached_command.embed, None
+        else:
+            active_lang, active_feedback = self._resolve_override(lang_condition, feedback, ll_obs['joint_state'].device)
+
+        chunk = None
+        if self._rollout_step % self.low_level_query_freq == 0 or len(self.ensembler._chunks) == 0:
+            chunk = self.low_level_policy(**ll_obs, lang_condition = active_lang, feedback = active_feedback)
+
+        action = self.ensembler.step(chunk)
+        self._rollout_step += 1
+
+        if not return_info:
+            return action
+
+        return action, dict(
+            step = self._rollout_step - 1,
+            command = self._cached_command if not has_override else None,
+            override_feedback = feedback,
+            queried_low_level = exists(chunk)
+        )
