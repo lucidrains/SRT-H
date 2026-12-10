@@ -8,31 +8,21 @@ from PIL import ImageDraw
 from SRT_H.envs.cholecystectomy.engine import CholeSim, TOOL_CLIP_APPLIER, TOOL_DISSECTOR
 from SRT_H.envs.common import (
     CameraSpec,
+    add_instrument_primitives,
     compose_quad,
     draw_hud,
     project_points,
     quat_rotate,
     rasterize_primitives,
-    rgb_tuple,
+    shade_lambert,
     vignette_backdrop,
 )
-
-_L1 = np.array([0.25, -0.78, 0.58]) / np.linalg.norm([0.25, -0.78, 0.58])
-_L2 = np.array([-0.55, -0.45, 0.70]) / np.linalg.norm([-0.55, -0.45, 0.70])
 
 _VESSEL_STYLES = {
     0: ((182, 150, 56), (118, 92, 32)),
     1: ((142, 208, 72), (76, 128, 36)),
     2: ((226, 44, 54), (138, 20, 28)),
 }
-
-
-def _shade(base: tuple[int, int, int], normal: np.ndarray, view_dir: np.ndarray, spec_pow: float, spec_gain: float) -> tuple[int, int, int]:
-    diff = 0.28 + 0.56 * max(0.0, float(np.dot(normal, _L1))) + 0.20 * max(0.0, float(np.dot(normal, _L2)))
-    h = _L1 + view_dir
-    hn = np.linalg.norm(h)
-    spec = spec_gain * (max(0.0, float(np.dot(normal, h / hn))) ** spec_pow) if hn > 1e-9 else 0.0
-    return rgb_tuple((base[0] * diff + 255.0 * spec, base[1] * diff + 255.0 * spec, base[2] * diff + 255.0 * spec))
 
 
 def default_chole_cameras(sim: CholeSim, width: int = 320, height: int = 240) -> dict[str, CameraSpec]:
@@ -73,10 +63,10 @@ def render_chole_camera(sim: CholeSim, cam: CameraSpec, hud_lines: list[str] | N
             if np.dot(n, cam.eye - (p0 + p1 + p2) / 3.0) < -0.15:
                 continue
             if int(t_org[ti]) == 0:
-                col = _shade((138, 46, 52), n, view_dir, 14.0, 0.22)
+                col = shade_lambert((138, 46, 52), n, view_dir, 14.0, 0.22)
                 out = (max(0, col[0] - 12), max(0, col[1] - 8), max(0, col[2] - 8))
             else:
-                col = _shade((66, 152, 98), n, view_dir, 24.0, 0.35)
+                col = shade_lambert((66, 152, 98), n, view_dir, 24.0, 0.35)
                 out = (max(0, col[0] - 14), max(0, col[1] - 18), max(0, col[2] - 14))
             items.append((zc, 'poly', ([(float(u[i0]), float(v[i0])), (float(u[i1]), float(v[i1])), (float(u[i2]), float(v[i2]))], col, out)))
 
@@ -137,24 +127,11 @@ def render_chole_camera(sim: CholeSim, cam: CameraSpec, hud_lines: list[str] | N
     }
     for arm in (0, 1):
         d = sim.instrument_state(arm)
-        pos, quat, tip, back, jaw, tmode = d['pos'], d['quat'], d['tip'], d['back'], d['jaw'], d['tool_mode']
-        collar = pos - quat_rotate(quat, np.array([0.0, 0.0, 0.014]))
-        spread = (0.0008 + 0.0042 * jaw) * quat_rotate(quat, np.array([0.0, 1.0, 0.0]))
-        ui, vi, zi, _ = project_points(np.vstack([back, collar, pos, tip + spread, tip - spread]), cam)
-        pt = lambda k: (float(ui[k]), float(vi[k]))
-
+        tmode = d['tool_mode']
         collar_col, jaw_col = ((56, 148, 245), (198, 214, 232)) if arm == 0 else right_palettes.get(tmode, ((238, 68, 138), (236, 238, 246)))
-        for a, b, rad, c_dk, c_hi, z_off in (
-            (0, 1, 0.0044, (52, 58, 68), (146, 156, 170), 0.0),
-            (1, 2, 0.0048, (40, 46, 56), collar_col, 0.0),
-            (2, 3, 0.0022, (64, 70, 82), jaw_col, -0.0003),
-            (2, 4, 0.0022, (64, 70, 82), jaw_col, -0.0003),
-        ):
-            zc = 0.5 * float(zi[a] + zi[b])
-            if zc > 0.004:
-                items.append((zc + z_off, 'tube', (pt(a), pt(b), c_dk, c_hi, max(2, int(round(rad * focal / zc))))))
-        if arm == 1 and tmode == TOOL_CLIP_APPLIER and jaw > 0.35 and 0.5 * float(zi[3] + zi[4]) > 0.004:
-            items.append((0.5 * float(zi[3] + zi[4]) - 0.0004, 'line', (pt(3), pt(4), (238, 248, 255), 3)))
+        ui, vi, zi = add_instrument_primitives(items, d, cam, focal, collar_col, jaw_col, quat_rotate)
+        if arm == 1 and tmode == TOOL_CLIP_APPLIER and d['jaw'] > 0.35 and 0.5 * float(zi[3] + zi[4]) > 0.004:
+            items.append((0.5 * float(zi[3] + zi[4]) - 0.0004, 'line', ((float(ui[3]), float(vi[3])), (float(ui[4]), float(vi[4])), (238, 248, 255), 3)))
 
     rasterize_primitives(draw, items)
     img = draw_hud(img, hud_lines) if hud_lines else draw_hud(img, [cam.name], compact = True)

@@ -47,8 +47,64 @@ def project_points(pts: np.ndarray, cam: CameraSpec):
     return u, v, z_c, f
 
 
+_L1 = np.array([0.25, -0.78, 0.58]) / np.linalg.norm([0.25, -0.78, 0.58])
+_L2 = np.array([-0.55, -0.45, 0.70]) / np.linalg.norm([-0.55, -0.45, 0.70])
+
+
 def rgb_tuple(c) -> tuple[int, int, int]:
     return (int(np.clip(c[0], 0, 255)), int(np.clip(c[1], 0, 255)), int(np.clip(c[2], 0, 255)))
+
+
+def lerp_rgb(a: tuple[int, int, int], b: tuple[int, int, int], t: float) -> tuple[int, int, int]:
+    t = float(np.clip(t, 0.0, 1.0))
+    return (
+        int(round(a[0] * (1.0 - t) + b[0] * t)),
+        int(round(a[1] * (1.0 - t) + b[1] * t)),
+        int(round(a[2] * (1.0 - t) + b[2] * t)),
+    )
+
+
+def shade_lambert(base: tuple[int, int, int], normal: np.ndarray, view_dir: np.ndarray, spec_pow: float, spec_gain: float) -> tuple[int, int, int]:
+    diff = 0.28 + 0.56 * max(0.0, float(np.dot(normal, _L1))) + 0.20 * max(0.0, float(np.dot(normal, _L2)))
+    h = _L1 + view_dir
+    hn = np.linalg.norm(h)
+    spec = spec_gain * (max(0.0, float(np.dot(normal, h / hn))) ** spec_pow) if hn > 1e-9 else 0.0
+    return rgb_tuple((base[0] * diff + 255.0 * spec, base[1] * diff + 255.0 * spec, base[2] * diff + 255.0 * spec))
+
+
+def ortho_basis(axis: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    ax = axis / max(float(np.linalg.norm(axis)), 1e-9)
+    ref = np.array([0.0, 1.0, 0.0]) if abs(ax[1]) < 0.9 else np.array([1.0, 0.0, 0.0])
+    u = np.cross(ax, ref)
+    u /= max(float(np.linalg.norm(u)), 1e-9)
+    return ax, u, np.cross(ax, u)
+
+
+def add_instrument_primitives(
+    items: list[tuple[float, str, tuple]],
+    d: dict,
+    cam: CameraSpec,
+    focal: float,
+    collar_col: tuple[int, int, int],
+    jaw_col: tuple[int, int, int],
+    quat_rotate_fn,
+):
+    pos, quat, tip, back, jaw = d['pos'], d['quat'], d['tip'], d['back'], d['jaw']
+    collar = pos - quat_rotate_fn(quat, np.array([0.0, 0.0, 0.014]))
+    spread = (0.0008 + 0.0042 * jaw) * quat_rotate_fn(quat, np.array([0.0, 1.0, 0.0]))
+    ui, vi, zi, _ = project_points(np.vstack([back, collar, pos, tip + spread, tip - spread]), cam)
+    pt = lambda k: (float(ui[k]), float(vi[k]))
+
+    for a, b, rad, c_dk, c_hi, z_off in (
+        (0, 1, 0.0044, (52, 58, 68), (146, 156, 170), 0.0),
+        (1, 2, 0.0048, (40, 46, 56), collar_col, 0.0),
+        (2, 3, 0.0022, (64, 70, 82), jaw_col, -0.0003),
+        (2, 4, 0.0022, (64, 70, 82), jaw_col, -0.0003),
+    ):
+        zc = 0.5 * float(zi[a] + zi[b])
+        if zc > 0.004:
+            items.append((zc + z_off, 'tube', (pt(a), pt(b), c_dk, c_hi, max(2, int(round(rad * focal / zc))))))
+    return ui, vi, zi
 
 
 def vignette_backdrop(w: int, h: int, rgb: tuple[float, float, float], scale: float = 0.6) -> Image.Image:

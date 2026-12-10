@@ -1,3 +1,22 @@
+from SRT_H.envs.appendectomy import (
+    APPEND_CORRECTIVE_COMMANDS,
+    APPEND_PHASES,
+    AppendConfig,
+    AppendDemo,
+    AppendSim,
+    AppendectomyEnv,
+    PHASE_TO_RIGHT_TOOL as APPEND_PHASE_TO_RIGHT_TOOL,
+    TOOL_CAUTERY as APPEND_TOOL_CAUTERY,
+    TOOL_DISSECTOR as APPEND_TOOL_DISSECTOR,
+    TOOL_ENDOLOOP as APPEND_TOOL_ENDOLOOP,
+    TOOL_NAMES as APPEND_TOOL_NAMES,
+    TOOL_SCISSORS as APPEND_TOOL_SCISSORS,
+    append_expert_action,
+    collect_append_demo,
+    render_append_quad,
+    run_hemostasis_demo,
+    run_unsafe_append_demo,
+)
 from SRT_H.envs.cholecystectomy import (
     CHOLE_CORRECTIVE_COMMANDS,
     CHOLE_PHASES,
@@ -31,6 +50,7 @@ DEFAULT_ENV = 'cholecystectomy'
 
 ENV_REGISTRY = {
     'cholecystectomy': CholecystectomyEnv,
+    'appendectomy': AppendectomyEnv,
     'suturing': SuturingEnv,
 }
 

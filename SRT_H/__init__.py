@@ -18,7 +18,7 @@ from SRT_H.dagger import (
     launch_dagger_gui,
     register_env_preset,
 )
-_LAZY_ENV_EXPORTS = ('CholecystectomyEnv', 'SuturingEnv', 'make_env')
+_LAZY_ENV_EXPORTS = ('AppendectomyEnv', 'CholecystectomyEnv', 'SuturingEnv', 'make_env')
 
 
 def __getattr__(name: str):

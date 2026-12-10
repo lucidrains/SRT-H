@@ -1,12 +1,16 @@
 from SRT_H.envs.common.bimanual import decode_bimanual_action, encode_bimanual_action
 from SRT_H.envs.common.camera import (
     CameraSpec,
+    add_instrument_primitives,
     camera_basis,
     compose_quad,
     draw_hud,
+    lerp_rgb,
+    ortho_basis,
     project_points,
     rasterize_primitives,
     rgb_tuple,
+    shade_lambert,
     vignette_backdrop,
 )
 from SRT_H.envs.common.eval_utils import build_orthogonal_command_embeds, save_storyboard, save_video

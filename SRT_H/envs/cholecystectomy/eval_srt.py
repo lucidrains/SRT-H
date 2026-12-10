@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import argparse
 import json
 import os
 import time
 
+import fire
 import numpy as np
 import torch
 from torch import Tensor
@@ -178,33 +178,32 @@ def collect_chunked_dagger_demos(
     return demos
 
 
-def main():
-    p = argparse.ArgumentParser(description = 'Train & evaluate hierarchical SRT on CholecystectomyEnv')
-    p.add_argument('--out', type = str, default = 'chole_eval_out')
-    p.add_argument('--n-train-demos', type = int, default = 16)
-    p.add_argument('--n-eval-seeds', type = int, default = 8)
-    p.add_argument('--train-steps', type = int, default = 900)
-    p.add_argument('--dagger-steps', type = int, default = 600)
-    p.add_argument('--batch-size', type = int, default = 64)
-    p.add_argument('--lr', type = float, default = 7e-4)
-    p.add_argument('--dim', type = int, default = 96)
-    p.add_argument('--depth', type = int, default = 2)
-    p.add_argument('--chunk-len', type = int, default = 6)
-    p.add_argument('--randomize-scale', type = float, default = 0.0025)
-    args = p.parse_args()
-
-    os.makedirs(args.out, exist_ok = True)
-    train_dev = torch.device('mps' if torch.backends.mps.is_available() else 'cpu')
+def main(
+    out: str = 'chole_eval_out',
+    n_train_demos: int = 16,
+    n_eval_seeds: int = 8,
+    train_steps: int = 900,
+    dagger_steps: int = 600,
+    batch_size: int = 64,
+    lr: float = 7e-4,
+    dim: int = 96,
+    depth: int = 2,
+    chunk_len: int = 6,
+    randomize_scale: float = 0.0025,
+    device: str = 'cpu',
+):
+    os.makedirs(out, exist_ok = True)
+    train_dev = torch.device(device if device != 'auto' else ('cuda' if torch.cuda.is_available() else 'cpu'))
     eval_dev = torch.device('cpu')
     t0 = time.perf_counter()
 
-    env = CholecystectomyEnv(randomize_scale = args.randomize_scale, max_steps = 460)
-    train_demos = [collect_chole_demo(env, seed = s, randomize_scale = args.randomize_scale) for s in range(args.n_train_demos)]
+    env = CholecystectomyEnv(randomize_scale = randomize_scale, max_steps = 460)
+    train_demos = [collect_chole_demo(env, seed = s, randomize_scale = randomize_scale) for s in range(n_train_demos)]
     assert all(d.is_success for d in train_demos)
-    eval_seeds = [100 + i for i in range(args.n_eval_seeds)]
-    heldout_demos = [collect_chole_demo(env, seed = s, randomize_scale = args.randomize_scale) for s in eval_seeds]
+    eval_seeds = [100 + i for i in range(n_eval_seeds)]
+    heldout_demos = [collect_chole_demo(env, seed = s, randomize_scale = randomize_scale) for s in eval_seeds]
 
-    dataset = build_demo_dataset(train_demos, action_chunk_len = args.chunk_len, pad_left_jaw = -1.0, pad_right_jaw = 1.0)
+    dataset = build_demo_dataset(train_demos, action_chunk_len = chunk_len, pad_left_jaw = -1.0, pad_right_jaw = 1.0)
     task_embeds = build_orthogonal_command_embeds(len(CHOLE_PHASES), dim = 64, seed = 42)
     corr_embeds = build_orthogonal_command_embeds(len(CHOLE_CORRECTIVE_COMMANDS), dim = 64, seed = 99)
 
@@ -212,48 +211,48 @@ def main():
         dim_joint = 68, dim_tactile = 18, action_norm_stats = dataset.action_norm_stats,
         task_commands = CHOLE_PHASES, corrective_commands = CHOLE_CORRECTIVE_COMMANDS,
         task_embeds = task_embeds, corrective_embeds = corr_embeds,
-        dim = args.dim, encoder_depth = args.depth, decoder_depth = args.depth,
-        action_chunk_len = args.chunk_len, high_level_freq = 1, low_level_query_freq = args.chunk_len, temporal_ensemble_k = None,
+        dim = dim, encoder_depth = depth, decoder_depth = depth,
+        action_chunk_len = chunk_len, high_level_freq = 1, low_level_query_freq = chunk_len, temporal_ensemble_k = None,
     )
 
     torch.manual_seed(0)
     srt = build_srt_policy(hierarchical = True, **common_cfg)
-    srt_hist = train_srt_policy(srt, dataset, chole_obs_to_state_tokens, hierarchical = True, steps = args.train_steps, batch_size = args.batch_size, lr = args.lr, dim = args.dim, seed = 0, device = train_dev)
+    srt_hist = train_srt_policy(srt, dataset, chole_obs_to_state_tokens, hierarchical = True, steps = train_steps, batch_size = batch_size, lr = lr, dim = dim, seed = 0, device = train_dev)
     srt.to(eval_dev)
 
-    if args.dagger_steps > 0:
-        dag_demos = collect_chunked_dagger_demos(srt, env, dataset, train_seeds = list(range(10)), dim = args.dim, device = eval_dev)
-        ds_dag = build_demo_dataset(train_demos + dag_demos, action_chunk_len = args.chunk_len, pad_left_jaw = -1.0, pad_right_jaw = 1.0, ref_stats = dataset)
-        dag_hist = train_srt_policy(srt, ds_dag, chole_obs_to_state_tokens, hierarchical = True, steps = args.dagger_steps, batch_size = args.batch_size, lr = args.lr * 0.5, dim = args.dim, seed = 1, device = train_dev)
+    if dagger_steps > 0:
+        dag_demos = collect_chunked_dagger_demos(srt, env, dataset, train_seeds = list(range(10)), dim = dim, device = eval_dev)
+        ds_dag = build_demo_dataset(train_demos + dag_demos, action_chunk_len = chunk_len, pad_left_jaw = -1.0, pad_right_jaw = 1.0, ref_stats = dataset)
+        dag_hist = train_srt_policy(srt, ds_dag, chole_obs_to_state_tokens, hierarchical = True, steps = dagger_steps, batch_size = batch_size, lr = lr * 0.5, dim = dim, seed = 1, device = train_dev)
         for k in srt_hist:
             srt_hist[k].extend(dag_hist[k])
         srt.to(eval_dev)
 
-    torch.save(srt.state_dict(), os.path.join(args.out, 'chole_srt_ckpt.pt'))
-    hlp_acc, hlp_gt, hlp_pred = evaluate_hlp_accuracy(srt, heldout_demos, dataset, chole_obs_to_state_tokens, dim = args.dim, device = eval_dev)
+    torch.save(srt.state_dict(), os.path.join(out, 'chole_srt_ckpt.pt'))
+    hlp_acc, hlp_gt, hlp_pred = evaluate_hlp_accuracy(srt, heldout_demos, dataset, chole_obs_to_state_tokens, dim = dim, device = eval_dev)
 
     torch.manual_seed(0)
     flat = build_srt_policy(hierarchical = False, **common_cfg)
-    flat_hist = train_srt_policy(flat, dataset, chole_obs_to_state_tokens, hierarchical = False, steps = args.train_steps + args.dagger_steps, batch_size = args.batch_size, lr = args.lr, dim = args.dim, seed = 0, device = train_dev)
+    flat_hist = train_srt_policy(flat, dataset, chole_obs_to_state_tokens, hierarchical = False, steps = train_steps + dagger_steps, batch_size = batch_size, lr = lr, dim = dim, seed = 0, device = train_dev)
     flat.to(eval_dev)
-    torch.save(flat.state_dict(), os.path.join(args.out, 'chole_flat_ckpt.pt'))
+    torch.save(flat.state_dict(), os.path.join(out, 'chole_flat_ckpt.pt'))
 
-    srt.low_level_query_freq, srt.ensembler.k = args.chunk_len, None
-    res_ol = [run_chole_rollout(srt, env, dataset, seed = s, tool_policy = 'hlp', dim = args.dim, render = (i == 0)) for i, s in enumerate(eval_seeds)]
+    srt.low_level_query_freq, srt.ensembler.k = chunk_len, None
+    res_ol = [run_chole_rollout(srt, env, dataset, seed = s, tool_policy = 'hlp', dim = dim, render = (i == 0)) for i, s in enumerate(eval_seeds)]
     srt.low_level_query_freq, srt.ensembler.k = 1, 0.10
-    res_ens = [run_chole_rollout(srt, env, dataset, seed = s, tool_policy = 'hlp', dim = args.dim) for s in eval_seeds]
-    flat.low_level_query_freq, flat.ensembler.k = args.chunk_len, None
-    res_oracle = [run_chole_rollout(flat, env, dataset, seed = s, tool_policy = 'oracle', dim = args.dim) for s in eval_seeds]
-    res_notool = [run_chole_rollout(flat, env, dataset, seed = s, tool_policy = 'fixed_dissector', dim = args.dim) for s in eval_seeds]
+    res_ens = [run_chole_rollout(srt, env, dataset, seed = s, tool_policy = 'hlp', dim = dim) for s in eval_seeds]
+    flat.low_level_query_freq, flat.ensembler.k = chunk_len, None
+    res_oracle = [run_chole_rollout(flat, env, dataset, seed = s, tool_policy = 'oracle', dim = dim) for s in eval_seeds]
+    res_notool = [run_chole_rollout(flat, env, dataset, seed = s, tool_policy = 'fixed_dissector', dim = dim) for s in eval_seeds]
 
     results = {'SRT\n(Open-Loop)': res_ol, 'SRT\n(Ensembled)': res_ens, 'Flat ACT\n(Oracle Tool)': res_oracle, 'Flat ACT\n(No Tool Sw.)': res_notool}
     best = next((r for r in res_ol if r['is_success']), res_ol[0])
     if not best['frames']:
-        srt.low_level_query_freq, srt.ensembler.k = args.chunk_len, None
-        best = run_chole_rollout(srt, env, dataset, seed = best['seed'], tool_policy = 'hlp', dim = args.dim, render = True)
+        srt.low_level_query_freq, srt.ensembler.k = chunk_len, None
+        best = run_chole_rollout(srt, env, dataset, seed = best['seed'], tool_policy = 'hlp', dim = dim, render = True)
 
     frames, pred_ph = best['frames'], best['pred_phases']
-    save_video(frames, os.path.join(args.out, 'chole_autonomous_srt.mp4'), fps = 24)
+    save_video(frames, os.path.join(out, 'chole_autonomous_srt.mp4'), fps = 24)
     milestones = [(0, 0.7, 'Retract GB neck'), (1, 0.55, 'Dissect Calot fascia'), (3, 0.7, 'Clip cystic duct (3x)'), (5, 0.7, 'Cut cystic duct'), (7, 0.7, 'Clip cystic artery (3x)'), (9, 0.7, 'Cut cystic artery'), (10, 0.65, 'Dissect liver bed')]
     pick, caps = [], []
     for pt, fr, lbl in milestones:
@@ -263,7 +262,7 @@ def main():
         caps.append(f'Step {st_i:3d} | HLP[{pt}]: {lbl}')
     pick.append(len(frames) - 1)
     caps.append(f'Final (Step {len(pred_ph)}): Safe Removal (0mL leak, {best["gb_extraction_mm"]:.1f}mm)')
-    save_storyboard([frames[i] for i in pick], caps, os.path.join(args.out, 'chole_autonomous_srt_storyboard.png'), cols = 4)
+    save_storyboard([frames[i] for i in pick], caps, os.path.join(out, 'chole_autonomous_srt_storyboard.png'), cols = 4)
 
     sim_bad, tel_bad = run_unsafe_cut_demo(cut_artery = True, cut_duct = True, seed = 0)
     bad_frame = render_chole_quad(sim_bad, panel_w = 320, panel_h = 240, hud_lines = [
@@ -274,23 +273,23 @@ def main():
     save_storyboard(
         [frames[-1], bad_frame],
         ['Autonomous SRT (3+3 Clips Before Cut): 0.00 mL Blood/Bile, 0 CBD Injury', f'Unsafe Unclipped Cut: {tel_bad["blood_loss_ml"]:.2f} mL Bleed + {tel_bad["bile_leak_ml"]:.2f} mL Bile'],
-        os.path.join(args.out, 'chole_safety_comparison.png'), cols = 2,
+        os.path.join(out, 'chole_safety_comparison.png'), cols = 2,
     )
     save_eval_comparison_figure(
         results, srt_hist, flat_hist, hlp_acc, hlp_gt, hlp_pred,
         phase_labels = PHASE_SHORT, ylabel = 'Full Gallbladder Removal Success (%)',
         title_left = 'Held-Out Unseen Anatomies (n=8)\nZero Blood/Bile Leak & Zero CBD Injury',
         title_mid = 'HighLevelPolicy 12-Phase Tracking', title_right = 'Hierarchical SRT Cholecystectomy Training',
-        path = os.path.join(args.out, 'chole_srt_eval_comparison.png'),
+        path = os.path.join(out, 'chole_srt_eval_comparison.png'),
     )
-    with open(os.path.join(args.out, 'chole_srt_eval_report.json'), 'w') as f:
+    with open(os.path.join(out, 'chole_srt_eval_report.json'), 'w') as f:
         json.dump({
             'heldout_hlp_phase_accuracy': float(hlp_acc),
             'modes': {k.replace('\n', ' '): {'success_count': int(sum(r['is_success'] for r in rows)), 'total': len(rows)} for k, rows in results.items()},
             'elapsed_sec': float(time.perf_counter() - t0),
         }, f, indent = 2)
-    print(f'Done in {time.perf_counter() - t0:.1f}s -> {args.out}')
+    print(f'Done in {time.perf_counter() - t0:.1f}s -> {out}')
 
 
 if __name__ == '__main__':
-    main()
+    fire.Fire(main)

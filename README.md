@@ -20,24 +20,18 @@ $ srt-dagger --env LunarLanderContinuous-v3
 
 - [Pranoy](https://github.com/pranoyr) for catching an issue with the L1 loss weighting for the task loss!
 
-## Deformable Surgical Environments
+## Surgical Simulator (crude mockup)
 
-Nim XPBD deformable surgical environments (compiled automatically on import via `nimporter-plus`) live under `SRT_H/envs/`:
-
-- `SRT_H.envs.cholecystectomy` (default): deformable liver bed & gallbladder, Calot's triangle fascia dissection, titanium clipping, vessel division with arterial hemorrhage / bile-leak & CBD safety physics
-- `SRT_H.envs.suturing`: Cosserat rod suture, curved-needle two-lip Neo-Hookean piercing, Capstan friction, and topological knot verification
+Crude [Nim](https://nim-lang.org/install.html) XPBD mockups of deformable surgical tasks (compiled on import via `nimporter-plus`) for quick end-to-end testing of the hierarchical policy.
 
 ```python
 from SRT_H.envs import make_env
 
-env = make_env('cholecystectomy')  # or 'suturing'
+env = make_env('cholecystectomy') # gallbladder removal; also 'appendectomy', 'suturing'
 ```
 
-<img src="./assets/cholecystectomy_srt.png" width="720px"></img>
-
-<img src="./assets/cholecystectomy_safety.png" width="720px"></img>
-
-<img src="./assets/suturing_knot_srt.png" width="720px"></img>
+<a href="./assets/cholecystectomy.mp4"><img src="./assets/cholecystectomy.webp" width="420px"></img></a>
+<a href="./assets/appendectomy.mp4"><img src="./assets/appendectomy.webp" width="420px"></img></a>
 
 ## Citations
 
