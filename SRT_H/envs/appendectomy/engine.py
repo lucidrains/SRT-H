@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from SRT_H.envs.common import quat_normalize
+from SRT_H.envs.common import quat_normalize, unpack_jaw_state
 
 # constants
 
@@ -155,6 +155,9 @@ class AppendSim:
             'cautery_active': bool(flags[3]),
         }
 
+    def jaw_state(self, arm: int) -> dict:
+        return unpack_jaw_state(*self._core.get_jaw_state(self._handle, int(arm)))
+
     def appendix_pose(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         arr = np.asarray(self._core.get_appendix_pose(self._handle), dtype = np.float64)
         return arr[0:3].copy(), arr[3:6].copy(), arr[6:9].copy()
@@ -166,6 +169,7 @@ class AppendSim:
             'max_app_stress': float(out_f[3]), 'app_retraction_mm': float(out_f[4]), 'bag_extraction_mm': float(out_f[5]),
             'artery_prox_coag': float(out_f[6]), 'artery_dist_coag': float(out_f[7]), 'app_in_bag_frac': float(out_f[8]),
             'bag_closure': float(out_f[9]), 'peak_artery_temp_c': float(out_f[10]),
+            'cecum_peak_stress': float(out_f[11]), 'grasp_slip_mm': float(out_f[12]), 'right_contact_force': float(out_f[13]),
             'window_fibers_intact': int(out_i[0]), 'window_fibers_total': int(out_i[1]),
             'leaf_fibers_intact': int(out_i[2]), 'leaf_fibers_total': int(out_i[3]),
             'base_loops': int(out_i[4]),
@@ -177,4 +181,6 @@ class AppendSim:
             'left_grasping': bool(out_i[15]), 'right_grasping_bag': bool(out_i[16]),
             'appendix_in_bag': bool(out_i[17]), 'bag_closed': bool(out_i[18]),
             'procedure_complete': bool(out_i[19]),
+            'grasp_slip_events': int(out_i[20]), 'tool_collisions': int(out_i[21]),
+            'dissect_spread_breaks': int(out_i[22]),
         }

@@ -1,13 +1,15 @@
 ## XPBD Laparoscopic Appendectomy physics core.
 ## Deformable Neo-Hookean FEM cecum, inflamed vermiform appendix, and mesoappendix bed,
-## bipolar electrocautery thermal coagulation & active hemostasis, pretied Roeder-knot
-## Endoloop constriction, enteric/arterial leak droplets, and laparoscopic Endobag
-## containment & drawstring extraction.
+## articulated 3-capsule surgical instruments with multi-station barycentric jaw pinch
+## grasping (serrated Coulomb slip & compliant jaw aperture), rigid-deformable / vessel /
+## organ-organ / tool-tool contact, bipolar electrocautery thermal coagulation between
+## insulated jaws, pretied Roeder-knot Endoloop constriction, enteric/arterial leaks,
+## and laparoscopic Endobag containment & drawstring extraction.
 ## Imported from Python via `nimporter_plus` + `nimpy`.
 
-import std/[algorithm, math, sequtils]
+import std/[math, sequtils]
 import nimpy
-import ./[math3d, fem]
+import ./[math3d, fem, contact]
 
 type
   ToolMode = enum
@@ -69,12 +71,14 @@ type
   Instrument = object
     pos, prevPos, targetPos: Vec3
     quat, prevQuat, targetQuat: Quat
-    jawAngle, jawLength, shaftLength: float64
+    cmdJawAngle, prevCmdJawAngle, jawAngle, prevJawAngle: float64
+    jawLength, shaftLength: float64
     toolMode: ToolMode
     squeezeFrames: int
-    toolFired, hasGrasp, graspingBag, cauteryActive: bool
-    graspedAppVerts: seq[int32]
-    graspLocalOffsets: seq[Vec3]
+    toolFired, wasOpenBeforeClose, graspingBag, cauteryActive: bool
+    grasp: PinchGrasp
+    graspExclVerts: seq[int32]
+    lastGeom: JawGeometry
     bagGraspOffset: Vec3
     force, torque: Vec3
     pinchForce: float64
@@ -84,9 +88,7 @@ type
     substeps, solverIters: int
     gravity: Vec3
     damping, cecumYoung, appYoung, mesoYoung, poisson, tissueDensity: float64
-    appTearForce, minLoopSpacing, loopCaptureRadius: float64
-    cauteryRadius, cutCaptureRadius, dissectRadius, graspRadius: float64
-    bagTabRadius: float64
+    appTearForce, minLoopSpacing: float64
 
   AppendSim = ref object
     params: AppendParams
@@ -102,13 +104,12 @@ type
     inst: array[2, Instrument]
     cecumInjured, ileocolicInjured: bool
     cecumThermalTicks: int
-    tissueTears, thermalInjuries: int
-    bloodLossMl, entericLeakMl, maxAppStress, peakArteryTemp: float64
+    tissueTears, thermalInjuries, toolCollisions, dissectSpreadBreaks: int
+    bloodLossMl, entericLeakMl, maxAppStress, peakArteryTemp, cecumPeakStress: float64
     rngState: uint32
 
 const
   BodyTempC = 37.0
-  CoagTempC = 90.0
 
 func defaultParams(): AppendParams =
   AppendParams(
@@ -116,18 +117,31 @@ func defaultParams(): AppendParams =
     gravity: vec3(0.0, 0.0, -1.5), damping: 0.992,
     cecumYoung: 5200.0, appYoung: 4200.0, mesoYoung: 4800.0,
     poisson: 0.42, tissueDensity: 1040.0,
-    appTearForce: 4.8, minLoopSpacing: 0.0032, loopCaptureRadius: 0.0058,
-    cauteryRadius: 0.0056, cutCaptureRadius: 0.0058, dissectRadius: 0.0088,
-    graspRadius: 0.0095, bagTabRadius: 0.0090,
+    appTearForce: 4.8, minLoopSpacing: 0.0032,
   )
 
-func defaultInstrument(): Instrument =
+func toolProfile(arm: int, mode: ToolMode, jawLen, shaftLen: float64): JawProfile =
+  if arm == 0:
+    return profileGrasper(jawLen, shaftLen)
+  case mode
+  of tmDissector: profileDissector(jawLen, shaftLen)
+  of tmCautery: profileCautery(jawLen, shaftLen)
+  of tmEndoloop: profileEndoloop(jawLen, shaftLen)
+  of tmScissors: profileScissors(jawLen, shaftLen)
+
+func defaultInstrument(arm: int): Instrument =
   let p = vec3(0.0, 0.0, 0.05)
-  Instrument(
+  let prof = toolProfile(arm, tmDissector, 0.013, 0.085)
+  var inst = Instrument(
     pos: p, prevPos: p, targetPos: p,
     quat: QuatId, prevQuat: QuatId, targetQuat: QuatId,
-    jawAngle: 1.0, jawLength: 0.013, shaftLength: 0.085,
+    cmdJawAngle: 1.0, prevCmdJawAngle: 1.0, jawAngle: 1.0, prevJawAngle: 1.0,
+    jawLength: 0.013, shaftLength: 0.085,
+    wasOpenBeforeClose: true,
+    lastGeom: buildJawGeometry(p, p, QuatId, QuatId, 1.0, 1.0, prof),
   )
+  inst.grasp.resetPinchGrasp(1.0)
+  inst
 
 func defaultVessel(): Vessel =
   Vessel(radius: 0.0016, stretchCompliance: 1.5e-5, bendCompliance: 4.5e-5, cutSegIdx: -1)
@@ -178,11 +192,13 @@ proc resetState(s: AppendSim) =
   for v in VesselId: s.vessels[v] = defaultVessel()
   s.loops.setLen(0); s.fibers.setLen(0); s.droplets.setLen(0)
   s.bag = defaultBag()
-  for a in 0..1: s.inst[a] = defaultInstrument()
+  for a in 0..1: s.inst[a] = defaultInstrument(a)
   s.cecumInjured = false; s.ileocolicInjured = false
-  s.cecumThermalTicks = 0; s.tissueTears = 0; s.thermalInjuries = 0
+  s.cecumThermalTicks = 0
+  s.tissueTears = 0; s.thermalInjuries = 0
+  s.toolCollisions = 0; s.dissectSpreadBreaks = 0
   s.bloodLossMl = 0.0; s.entericLeakMl = 0.0
-  s.maxAppStress = 0.0; s.peakArteryTemp = BodyTempC
+  s.maxAppStress = 0.0; s.peakArteryTemp = BodyTempC; s.cecumPeakStress = 0.0
   s.rngState = 2026'u32
 
 # anatomy generation
@@ -233,7 +249,6 @@ proc initAnatomyImpl(s: AppendSim, offX, offY, offZ, baseZJit, arteryZJit, appSc
     proc(fx, fy, fz: float64): Vec3 =
       let uy = (fy - 0.5) * 2.0
       let uz = (fz - 0.5) * 2.0
-      # Slender proximal neck tapering into slightly swollen hyperemic distal body/tip
       let rad = (0.0036 + 0.0020 * sin(pow(fx, 1.15) * PI * 0.88)) * appScale
       let arcZ = 0.0285 + 0.0035 * sin(fx * PI * 0.78) + 0.0015 * fx
       vec3(
@@ -367,7 +382,7 @@ func appendixDetached(s: AppendSim): bool =
     if f.kind == fkMesoLeaf and f.intact: return false
   true
 
-# lumen occlusion & surgical tool interactions
+# lumen occlusion & geometric surgical tool interactions
 
 proc recomputeVesselLeaks(s: AppendSim, vid: VesselId) =
   template vs: Vessel = s.vessels[vid]
@@ -400,71 +415,92 @@ proc recomputeVesselLeaks(s: AppendSim, vid: VesselId) =
   else:
     vs.cleanlyDivided = false
 
-proc attemptAppendixGrasp(s: AppendSim) =
-  template d: Instrument = s.inst[0]
-  let tip = d.tipWorld()
-  let r2 = s.params.graspRadius * s.params.graspRadius
-  var cands: seq[(float64, int32)]
-  for v in s.appVertIndices:
-    let d2 = norm2(s.fem.pos[v] - tip)
-    if d2 < r2: cands.add((d2, v))
-  if cands.len == 0: return
-  cands.sort(proc(a, b: (float64, int32)): int = cmp(a[0], b[0]))
-  d.graspedAppVerts.setLen(0); d.graspLocalOffsets.setLen(0)
-  let qinv = qConj(d.quat)
-  for k in 0 ..< min(4, cands.len):
-    let v = cands[k][1]
-    d.graspedAppVerts.add(v)
-    d.graspLocalOffsets.add(qRot(qinv, s.fem.pos[v] - d.pos))
-  d.hasGrasp = true
-
 proc emitSmoke(s: AppendSim, p: Vec3) =
   if s.droplets.len < 280 and s.rand01() < 0.45:
     let jit = vec3((s.rand01() - 0.5) * 0.015, (s.rand01() - 0.5) * 0.015, 0.025 + s.rand01() * 0.020)
     s.droplets.add(FluidDroplet(kind: dkSmoke, pos: p, vel: jit))
 
-proc executeRightToolAction(s: AppendSim, frameDt: float64) =
+proc findEnclosedVessel(
+  s: AppendSim, g: JawGeometry, minComp: float64, skipAlreadyCut: bool,
+): tuple[found: bool, vid: VesselId, segIdx, nodeIdx: int, worldPt: Vec3] =
+  var bestScore = 1e9
+  for vid in VesselId:
+    if skipAlreadyCut and vid != vIleocolicArtery and s.vessels[vid].cutSegIdx >= 0: continue
+    template vs: Vessel = s.vessels[vid]
+    for i in 1 ..< vs.segCut.len - 1:
+      if vs.segCut[i]: continue
+      let enc = segmentJawEnclosure(g, vs.pos[i], vs.pos[i + 1], vs.radius, macroDir = vesselSmoothTangent(vs.pos, vs.segCut, i))
+      if not enc.enclosed or enc.compression < minComp: continue
+      if vid != vIleocolicArtery and not enc.aligned: continue
+      let dz = enc.zLoc - 0.0080
+      let score = enc.xLoc * enc.xLoc + enc.yLoc * enc.yLoc + 0.08 * dz * dz
+      if score < bestScore:
+        bestScore = score
+        result = (true, vid, i, (if enc.uSeg < 0.5: i else: i + 1), enc.worldPt)
+
+proc executeRightToolAction(s: AppendSim, g1: JawGeometry, cecumStress: float64, rep1: var ContactReport, frameDt: float64) =
   template d: Instrument = s.inst[1]
   let tip = d.tipWorld()
-  let closingNow = d.jawAngle < 0.35
+  let closingNow = d.cmdJawAngle < 0.35
+  let spreadingNow = g1.halfAng > g1.prevHalfAng + 0.0008 or (d.cmdJawAngle > d.prevCmdJawAngle + 0.08)
+  let movingNow = norm(d.pos - d.prevPos) > 1e-4
   d.cauteryActive = false
 
   case d.toolMode
   of tmDissector:
-    # Drawstring grasp & Endobag cinching once appendix is inside pouch
+    # drawstring grasp & endobag cinching via jaw-aperture capture of the drawstring tab
     if closingNow and s.bag.appendixInBag:
-      if not d.graspingBag:
-        if norm(tip - s.bag.bagTabPos()) < s.params.bagTabRadius:
+      if not d.graspingBag and d.wasOpenBeforeClose:
+        let tab = s.bag.bagTabPos()
+        let (inMouth, _, _, _) = pointInJawAperture(g1, tab, 0.0024, padX = 0.0024, padY = 0.0024, padZ = 0.0022)
+        if inMouth or norm(tip - tab) < 0.0045:
           d.graspingBag = true
           d.bagGraspOffset = s.bag.mouthPos - tip
       if d.graspingBag:
         s.bag.closure = min(1.0, s.bag.closure + 0.16)
         if s.bag.closure >= 0.85: s.bag.closed = true
-        d.pinchForce = max(d.pinchForce, 0.85)
-    elif d.jawAngle > 0.50:
+        applyActionWrench(rep1, g1, tip, g1.eFwd * (-0.85), 0.95)
+    elif d.cmdJawAngle > 0.50:
       d.graspingBag = false
 
-    # Blunt dissection of mesoappendix window fascia
-    if not d.graspingBag and (closingNow or norm(d.pos - d.prevPos) > 1e-4):
-      let r2 = s.params.dissectRadius * s.params.dissectRadius
+    # blunt dissection: closed insertion is atraumatic; spreading jaws inside fascia or active pinch/sweep divides fibers
+    if not d.graspingBag:
       for f in s.fibers.mitems:
-        if not f.intact or (f.kind == fkMesoLeaf and not closingNow): continue
-        if pointSegDist2(tip, s.fiberPos(f.aKind, f.aVessel, f.aIdx), s.fiberPos(f.bKind, f.bVessel, f.bIdx)) < r2:
+        if not f.intact: continue
+        let pa = s.fiberPos(f.aKind, f.aVessel, f.aIdx)
+        let pb = s.fiberPos(f.bKind, f.bVessel, f.bIdx)
+        let refAng = if spreadingNow: max(g1.jawAngle, 0.70) else: g1.jawAngle
+        let enc = segmentJawEnclosure(g1, pa, pb, 0.0006, openRefAngle = refAng)
+        let (touched, hitPt) = jawTouchesSegment(g1, pa, pb, 0.0006, pad = 0.0018)
+
+        if spreadingNow and (enc.enclosed or touched):
           f.intact = false
-          d.pinchForce = max(d.pinchForce, 0.45)
+          inc s.dissectSpreadBreaks
+          applyActionWrench(rep1, g1, (if touched: hitPt else: enc.worldPt), g1.eFwd * (-0.55), 0.55)
+        elif ((closingNow and d.wasOpenBeforeClose and d.squeezeFrames <= 3) or (f.kind == fkMesoWindow and movingNow and g1.jawAngle > 0.35)) and (enc.enclosed or touched):
+          if f.kind == fkMesoLeaf and not (closingNow and d.wasOpenBeforeClose and d.squeezeFrames <= 3): continue
+          f.intact = false
+          applyActionWrench(rep1, g1, (if touched: hitPt else: enc.worldPt), normalized(d.prevPos - d.pos, -g1.eFwd) * 0.45, 0.45)
 
   of tmCautery:
     d.graspingBag = false
     if not closingNow: return
     d.cauteryActive = true
-    let r2 = s.params.cauteryRadius * s.params.cauteryRadius
 
-    # Thermal check against protected Cecum wall (lateral thermal spread / direct burn)
-    var hitCecum = false
-    for v in s.cecumVertIndices:
-      if norm2(s.fem.pos[v] - tip) < 0.0046 * 0.0046:
-        hitCecum = true
-        break
+    # thermal check against protected cecum wall via jaw contact + 2.5 mm lateral spread
+    var hitCecum = cecumStress > 0.08
+    if not hitCecum:
+      for tri in s.fem.surfTris:
+        if tri.groupId != int32(orgCecum): continue
+        let a = s.fem.pos[tri.idx[0]]; let b = s.fem.pos[tri.idx[1]]; let c = s.fem.pos[tri.idx[2]]
+        if not segTriAabbOverlap(g1.uBase, g1.uTip, a, b, c, 0.0040) and
+           not segTriAabbOverlap(g1.lBase, g1.lTip, a, b, c, 0.0040):
+          continue
+        var su: float64; var cs, ct: Vec3; var bw: array[3, float64]
+        closestPointsSegTriangle(g1.uBase, g1.uTip, a, b, c, su, cs, ct, bw)
+        if norm2(cs - ct) < 0.0036 * 0.0036: (hitCecum = true; break)
+        closestPointsSegTriangle(g1.lBase, g1.lTip, a, b, c, su, cs, ct, bw)
+        if norm2(cs - ct) < 0.0036 * 0.0036: (hitCecum = true; break)
     if hitCecum:
       inc s.cecumThermalTicks
       s.emitSmoke(tip)
@@ -472,100 +508,112 @@ proc executeRightToolAction(s: AppendSim, frameDt: float64) =
         s.cecumInjured = true
         inc s.thermalInjuries
 
-    # Apply bipolar RF energy to nearby vessel nodes
+    # bipolar RF energy: only heats vessels clamped between the closed electrodes
     var heatedAny = false
+    var heatPt = tip
     for vid in VesselId:
       template vs: Vessel = s.vessels[vid]
       var changed = false
-      for i in 1 ..< vs.pos.len - 1:
-        let d2 = norm2(vs.pos[i] - tip)
-        if d2 < r2:
-          let falloff = 1.0 - 0.5 * sqrt(d2) / s.params.cauteryRadius
-          vs.nodeTemp[i] = min(115.0, vs.nodeTemp[i] + 680.0 * falloff * frameDt)
-          vs.nodeCoag[i] = min(1.0, vs.nodeCoag[i] + 16.5 * falloff * frameDt)
-          if vs.nodeCoag[i] >= 0.85:
-            vs.nodeCoagulated[i] = true
+      for i in 1 ..< vs.pos.len - 2:
+        if vs.segCut[i]: continue
+        let enc = segmentJawEnclosure(g1, vs.pos[i], vs.pos[i + 1], vs.radius, macroDir = vesselSmoothTangent(vs.pos, vs.segCut, i))
+        if not enc.enclosed: continue
+        if vid == vAppendicealArtery and (not enc.aligned or enc.compression < 0.25): continue
+        let heatScale = 0.45 + 0.75 * enc.compression
+        for k in [i, i + 1]:
+          if k <= 0 or k >= vs.pos.len - 1: continue
+          let dNode = norm(vs.pos[k] - enc.worldPt)
+          let falloff = clamp(1.0 - 0.35 * dNode / 0.004, 0.35, 1.0) * heatScale
+          vs.nodeTemp[k] = min(115.0, vs.nodeTemp[k] + 720.0 * falloff * frameDt)
+          vs.nodeCoag[k] = min(1.0, vs.nodeCoag[k] + 17.5 * falloff * frameDt)
+          if vs.nodeCoag[k] >= 0.85:
+            vs.nodeCoagulated[k] = true
             changed = true
-          heatedAny = true
           if vid == vAppendicealArtery:
-            s.peakArteryTemp = max(s.peakArteryTemp, vs.nodeTemp[i])
+            s.peakArteryTemp = max(s.peakArteryTemp, vs.nodeTemp[k])
           elif vid == vIleocolicArtery:
             s.ileocolicInjured = true
             inc s.thermalInjuries
-          elif vid == vAppendicealBase and i <= 2:
+          elif vid == vAppendicealBase and k <= 2:
             s.cecumInjured = true
             inc s.thermalInjuries
+        heatedAny = true
+        heatPt = enc.worldPt
       if changed:
         s.recomputeVesselLeaks(vid)
     if heatedAny:
-      d.pinchForce = max(d.pinchForce, 1.1)
-      s.emitSmoke(tip)
+      applyActionWrench(rep1, g1, heatPt, g1.eFwd * (-1.1), 1.4)
+      s.emitSmoke(heatPt)
 
   of tmEndoloop:
     d.graspingBag = false
-    if not (closingNow and d.squeezeFrames >= 4 and not d.toolFired): return
-    var found = false; var bestV = vIleocolicArtery; var bestN = -1
-    var bestD2 = s.params.loopCaptureRadius * s.params.loopCaptureRadius
-    for vid in VesselId:
-      for i in 1 ..< s.vessels[vid].pos.len - 1:
-        let d2 = norm2(s.vessels[vid].pos[i] - tip)
-        if d2 < bestD2: (bestD2 = d2; bestV = vid; bestN = i; found = true)
-    if not found: return
-    if bestV == vIleocolicArtery: s.ileocolicInjured = true
-    if bestV == vAppendicealBase and bestN <= 1: s.cecumInjured = true
-    for lp in s.loops:
-      if lp.vesselId == bestV and norm(s.vessels[bestV].pos[lp.nodeIdx] - s.vessels[bestV].pos[bestN]) < s.params.minLoopSpacing:
+    if not (closingNow and d.squeezeFrames >= 3 and not d.toolFired and d.wasOpenBeforeClose): return
+
+    # any jaw-blade closure directly onto protected ileocolic artery injures it
+    template ileoProt: Vessel = s.vessels[vIleocolicArtery]
+    for i in 1 ..< ileoProt.pos.len - 2:
+      let (touched, hitPt) = jawTouchesSegment(g1, ileoProt.pos[i], ileoProt.pos[i + 1], ileoProt.radius, pad = 0.0008)
+      if touched:
+        s.ileocolicInjured = true
+        d.toolFired = true
+        applyActionWrench(rep1, g1, hitPt, g1.eFwd * (-1.4), 1.8)
         return
-    s.loops.add(Endoloop(vesselId: bestV, nodeIdx: bestN, axis: qRot(d.quat, vec3(0.0, 1.0, 0.0)), tightness: 0.25))
-    s.vessels[bestV].nodeLooped[bestN] = true
+
+    let hit = s.findEnclosedVessel(g1, minComp = 0.25, skipAlreadyCut = false)
+    if not hit.found: return
+
+    if hit.vid == vIleocolicArtery: s.ileocolicInjured = true
+    if hit.vid == vAppendicealBase and hit.nodeIdx <= 1: s.cecumInjured = true
+    for lp in s.loops:
+      if lp.vesselId == hit.vid and norm(s.vessels[hit.vid].pos[lp.nodeIdx] - s.vessels[hit.vid].pos[hit.nodeIdx]) < s.params.minLoopSpacing:
+        return
+    s.loops.add(Endoloop(vesselId: hit.vid, nodeIdx: hit.nodeIdx, axis: g1.eOpen, tightness: 0.25))
+    s.vessels[hit.vid].nodeLooped[hit.nodeIdx] = true
     d.toolFired = true
-    d.pinchForce = max(d.pinchForce, 1.6)
-    s.recomputeVesselLeaks(bestV)
+    applyActionWrench(rep1, g1, hit.worldPt, g1.eFwd * (-1.6), 2.0)
+    s.recomputeVesselLeaks(hit.vid)
 
   of tmScissors:
     d.graspingBag = false
     if not closingNow: return
-    let fr = s.params.dissectRadius * 1.45
-    let fr2 = fr * fr
+
+    # shearing mesoappendix fibers crossing or touching closing scissor blades
     for f in s.fibers.mitems:
-      if f.intact and pointSegDist2(tip, s.fiberPos(f.aKind, f.aVessel, f.aIdx), s.fiberPos(f.bKind, f.bVessel, f.bIdx)) < fr2:
+      if not f.intact: continue
+      let pa = s.fiberPos(f.aKind, f.aVessel, f.aIdx)
+      let pb = s.fiberPos(f.bKind, f.bVessel, f.bIdx)
+      let enc = segmentJawEnclosure(g1, pa, pb, 0.0006, openRefAngle = 0.40)
+      let (touched, hitPt) = jawTouchesSegment(g1, pa, pb, 0.0006, pad = 0.0022)
+      if enc.enclosed or touched:
         f.intact = false
-        d.pinchForce = max(d.pinchForce, 0.65)
+        applyActionWrench(rep1, g1, (if touched: hitPt else: enc.worldPt), g1.eFwd * (-0.65), 0.75)
 
-    # Check mechanical perforation of Cecum wall
-    if d.squeezeFrames >= 3:
-      for v in s.cecumVertIndices:
-        if norm2(s.fem.pos[v] - tip) < 0.0040 * 0.0040:
-          s.cecumInjured = true
-          s.entericLeakMl += 0.25
-          if s.droplets.len < 280:
-            s.droplets.add(FluidDroplet(kind: dkEnteric, pos: s.fem.pos[v], vel: vec3(0.02, -0.03, 0.03)))
-          break
+    # mechanical perforation of protected cecum wall via blade contact while closing
+    if d.squeezeFrames >= 3 and cecumStress > 0.20:
+      s.cecumInjured = true
+      s.entericLeakMl += 0.25
+      if s.droplets.len < 280:
+        s.droplets.add(FluidDroplet(kind: dkEnteric, pos: tip, vel: vec3(0.02, -0.03, 0.03)))
 
-    if not (d.squeezeFrames >= 4 and not d.toolFired): return
-    var found = false; var bestV = vIleocolicArtery; var bestSeg = -1
-    var bestD2 = s.params.cutCaptureRadius * s.params.cutCaptureRadius
-    for vid in VesselId:
-      if vid != vIleocolicArtery and s.vessels[vid].cutSegIdx >= 0: continue
-      for i in 1 ..< s.vessels[vid].segCut.len - 1:
-        if s.vessels[vid].segCut[i]: continue
-        let d2 = pointSegDist2(tip, s.vessels[vid].pos[i], s.vessels[vid].pos[i + 1])
-        if d2 < bestD2: (bestD2 = d2; bestV = vid; bestSeg = i; found = true)
-    if not found: return
-    template vs: Vessel = s.vessels[bestV]
-    vs.segCut[bestSeg] = true
-    vs.cutSegIdx = bestSeg
+    # geometric vessel division: blades must straddle vessel from open and shear through lumen
+    if not (d.squeezeFrames >= 3 and not d.toolFired and d.wasOpenBeforeClose): return
+    let hit = s.findEnclosedVessel(g1, minComp = 0.35, skipAlreadyCut = true)
+    if not hit.found: return
+
+    template vs: Vessel = s.vessels[hit.vid]
+    vs.segCut[hit.segIdx] = true
+    vs.cutSegIdx = hit.segIdx
     d.toolFired = true
-    d.pinchForce = max(d.pinchForce, 1.35)
-    if bestV == vIleocolicArtery: s.ileocolicInjured = true
-    if bestV == vAppendicealBase and bestSeg <= 1: s.cecumInjured = true
-    let dir = vs.pos[bestSeg + 1] - vs.pos[bestSeg]
+    applyActionWrench(rep1, g1, hit.worldPt, g1.eFwd * (-1.4), 1.8)
+    if hit.vid == vIleocolicArtery: s.ileocolicInjured = true
+    if hit.vid == vAppendicealBase and hit.segIdx <= 1: s.cecumInjured = true
+    let dir = vs.pos[hit.segIdx + 1] - vs.pos[hit.segIdx]
     let dn = norm(dir)
     if dn > 1e-6:
       let u = dir / dn
-      if vs.invMass[bestSeg] > 0.0: vs.vel[bestSeg] -= u * 0.025
-      if vs.invMass[bestSeg + 1] > 0.0: vs.vel[bestSeg + 1] += u * 0.025
-    s.recomputeVesselLeaks(bestV)
+      if vs.invMass[hit.segIdx] > 0.0: vs.vel[hit.segIdx] -= u * 0.025
+      if vs.invMass[hit.segIdx + 1] > 0.0: vs.vel[hit.segIdx + 1] += u * 0.025
+    s.recomputeVesselLeaks(hit.vid)
 
 # XPBD constraint solvers
 
@@ -630,35 +678,11 @@ proc solveAdhesionFibers(s: AppendSim, invH2: float64) =
     if f.bKind == epTissue: s.fem.pos[f.bIdx] += (wb * dl) * dir
     else: s.vessels[f.bVessel].pos[f.bIdx] += (wb * dl) * dir
 
-proc solveLeftGrasp(s: AppendSim, invH2: float64) =
-  template d: Instrument = s.inst[0]
-  if not d.hasGrasp: return
-  let alpha = 2.0e-5 * invH2
-  var totalF = Vec3Zero
-  for k, v in d.graspedAppVerts:
-    let w = s.fem.invMass[v]
-    if w <= 0.0: continue
-    let diff = s.fem.pos[v] - (d.pos + qRot(d.quat, d.graspLocalOffsets[k]))
-    let dist = norm(diff)
-    if dist < 1e-9: continue
-    let dl = -dist / (w + alpha)
-    let u = diff / dist
-    s.fem.pos[v] += (w * dl) * u
-    totalF += (-dl * invH2) * u
-  d.force += totalF / float64(s.params.substeps)
-  let fmag = norm(totalF)
-  s.maxAppStress = max(s.maxAppStress, fmag)
-  if fmag > s.params.appTearForce:
-    inc s.tissueTears
-    d.graspedAppVerts.setLen(0); d.graspLocalOffsets.setLen(0); d.hasGrasp = false
-
-proc solveEndobag(s: AppendSim, invH2: float64) =
-  # Move bag mouth when right dissector has grasped the drawstring tab
+proc solveEndobag(s: AppendSim) =
   if s.inst[1].graspingBag:
     let targetMouth = s.inst[1].tipWorld() + s.inst[1].bagGraspOffset
     let delta = targetMouth - s.bag.mouthPos
     s.bag.mouthPos = targetMouth
-    # Carry trapped specimen smoothly along with closed/cradled pouch
     if s.bag.appendixInBag:
       for v in s.appVertIndices:
         s.fem.pos[v] += delta * 0.96
@@ -683,12 +707,11 @@ proc solveEndobag(s: AppendSim, invH2: float64) =
   elif not s.bag.closed and s.bag.inBagFrac < 0.35:
     s.bag.appendixInBag = false
 
-  # Pouch sidewall & closed-mouth XPBD containment constraints
   if detached and (s.bag.appendixInBag or inCount > 0):
     for v in s.appVertIndices:
       if s.fem.invMass[v] <= 0.0: continue
       let rel = s.fem.pos[v] - s.bag.mouthPos
-      var along = dot(rel, ax)
+      let along = dot(rel, ax)
       let radVec = rel - ax * along
       let rad = norm(radVec)
       let insideZone = s.bag.appendixInBag or (along >= -0.003 and rad <= rWall + 0.002)
@@ -697,7 +720,7 @@ proc solveEndobag(s: AppendSim, invH2: float64) =
       var newAlong = along
       if newAlong > s.bag.depth - 0.002:
         newAlong = s.bag.depth - 0.002
-      if s.bag.appendixInBag and (s.bag.closure > 0.15 or not s.inst[0].hasGrasp):
+      if s.bag.appendixInBag and (s.bag.closure > 0.15 or not s.inst[0].grasp.active):
         if newAlong < 0.002:
           newAlong = 0.002
 
@@ -711,13 +734,11 @@ proc solveEndobag(s: AppendSim, invH2: float64) =
       s.fem.pos[v] = s.fem.pos[v] * (1.0 - blend) + targetP * blend
 
 proc updateThermalAndLoops(s: AppendSim, h: float64) =
-  # Passive convective cooling toward body temperature (coagulation itself is permanent!)
   for vid in VesselId:
     template vs: Vessel = s.vessels[vid]
     for i in 0 ..< vs.nodeTemp.len:
       if vs.nodeTemp[i] > BodyTempC:
         vs.nodeTemp[i] = max(BodyTempC, vs.nodeTemp[i] - 12.0 * h)
-  # Smooth Roeder-knot Endoloop cinching animation
   for lp in s.loops.mitems:
     if lp.tightness < 1.0:
       lp.tightness = min(1.0, lp.tightness + 8.5 * h)
@@ -766,25 +787,49 @@ proc updateFluidLeaks(s: AppendSim, h: float64) =
 proc stepImpl(s: AppendSim, nFrames: int) =
   let h = s.params.dt / float64(s.params.substeps)
   let invH = 1.0 / h; let invH2 = invH * invH
+  let invSub = 1.0 / float64(s.params.substeps)
+  let emptyExcl: array[0, int32] = []
+
   for _ in 0 ..< nFrames:
     for a in 0..1:
       s.inst[a].force = Vec3Zero; s.inst[a].torque = Vec3Zero; s.inst[a].pinchForce = 0.0
     s.maxAppStress = 0.0
     let p0 = [s.inst[0].pos, s.inst[1].pos]
     let q0 = [s.inst[0].quat, s.inst[1].quat]
+    let j0 = [s.inst[0].prevCmdJawAngle, s.inst[1].prevCmdJawAngle]
+    var frameClash = false
+    var frameRightCecumStress = 0.0
 
     for sub in 0 ..< s.params.substeps:
       let frac = float64(sub + 1) / float64(s.params.substeps)
+      var geoms: array[2, JawGeometry]
+      var subRep: array[2, ContactReport]
+
       for a in 0..1:
-        s.inst[a].prevPos = s.inst[a].pos; s.inst[a].prevQuat = s.inst[a].quat
-        s.inst[a].pos = p0[a] * (1.0 - frac) + s.inst[a].targetPos * frac
-        s.inst[a].quat = qNlerp(q0[a], s.inst[a].targetQuat, frac)
+        template d: Instrument = s.inst[a]
+        d.prevPos = d.pos; d.prevQuat = d.quat; d.prevJawAngle = d.jawAngle
+        d.pos = p0[a] * (1.0 - frac) + d.targetPos * frac
+        d.quat = qNlerp(q0[a], d.targetQuat, frac)
+        let cmdNow = j0[a] * (1.0 - frac) + d.cmdJawAngle * frac
+        let prof = toolProfile(a, d.toolMode, d.jawLength, d.shaftLength)
+
+        if a == 0:
+          let gProbe = buildJawGeometry(d.pos, d.prevPos, d.quat, d.prevQuat, d.jawAngle, d.prevJawAngle, prof)
+          discard d.grasp.acquirePinchGrasp(s.fem, gProbe, cmdNow, preferredOrganId = int32(orgAppendix))
+          d.grasp.beginSubstepPinchGrasp(cmdNow, prof)
+          d.jawAngle = d.grasp.actualJawAngle
+          d.grasp.collectGraspedVerts(d.graspExclVerts)
+        else:
+          d.jawAngle = clamp(cmdNow, 0.0, 1.0)
+          d.graspExclVerts.setLen(0)
+
+        geoms[a] = buildJawGeometry(d.pos, d.prevPos, d.quat, d.prevQuat, d.jawAngle, d.prevJawAngle, prof)
+
       s.bag.prevMouthPos = s.bag.mouthPos
 
       for v in 0 ..< s.fem.pos.len:
         s.fem.prevPos[v] = s.fem.pos[v]
         if s.fem.invMass[v] <= 0.0: continue
-        # Reduce gravity on cradled appendix inside endobag so it sits comfortably
         let gScale = if s.bag.appendixInBag and s.fem.groupId[v] == int32(orgAppendix): 0.15 else: 1.0
         s.fem.vel[v] += s.params.gravity * (h * gScale)
         s.fem.pos[v] += s.fem.vel[v] * h
@@ -799,15 +844,56 @@ proc stepImpl(s: AppendSim, nFrames: int) =
           vs.pos[i] += vs.vel[i] * h
           if vs.pos[i].z < 0.002: vs.pos[i].z = 0.002
 
-      if sub == s.params.substeps - 1:
-        s.executeRightToolAction(s.params.dt)
-
-      for _ in 0 ..< s.params.solverIters:
+      var subGraspF = Vec3Zero
+      for iter in 0 ..< s.params.solverIters:
         s.fem.solveNeoHookean(invH2)
         s.solveVessels(invH2)
         s.solveAdhesionFibers(invH2)
-        s.solveLeftGrasp(invH2)
-        s.solveEndobag(invH2)
+        s.inst[0].grasp.solvePinchGrasp(s.fem, geoms[0], invH2, subRep[0], subGraspF)
+
+        if iter == s.params.solverIters - 1:
+          # Organ-organ & vessel-organ deformable contact (720 Hz substep cadence)
+          solveOrganOrganContact(s.fem, int32(orgAppendix), int32(orgCecum), pad = 0.0004)
+          solveOrganOrganContact(s.fem, int32(orgAppendix), int32(orgMesoBed), pad = 0.0004)
+          for vid in VesselId:
+            template vs: Vessel = s.vessels[vid]
+            solveVesselOrganContact(vs.pos, vs.prevPos, vs.invMass, vs.radius, s.fem, int32(orgMesoBed))
+
+          # Articulated 3-capsule tool <-> FEM & tool <-> vessel frictional contact (both arms!)
+          solveJawFemContact(s.fem, geoms[0], invH2, s.inst[0].graspExclVerts, subRep[0])
+          solveJawFemContact(s.fem, geoms[1], invH2, emptyExcl, subRep[1])
+          for vid in VesselId:
+            template vs: Vessel = s.vessels[vid]
+            solveJawVesselContact(vs.pos, vs.prevPos, vs.invMass, vs.segCut, vs.radius, geoms[0], invH2, ord(vid), subRep[0])
+            solveJawVesselContact(vs.pos, vs.prevPos, vs.invMass, vs.segCut, vs.radius, geoms[1], invH2, ord(vid), subRep[1])
+
+          # tool-tool metallic collision
+          let clashPen = solveToolToolContact(geoms[0], geoms[1], s.inst[0].pos, s.inst[1].pos, subRep[0], subRep[1])
+          if clashPen > 0.0003:
+            frameClash = true
+            for a in 0..1:
+              let prof = toolProfile(a, s.inst[a].toolMode, s.inst[a].jawLength, s.inst[a].shaftLength)
+              geoms[a] = buildJawGeometry(s.inst[a].pos, s.inst[a].prevPos, s.inst[a].quat, s.inst[a].prevQuat, s.inst[a].jawAngle, s.inst[a].prevJawAngle, prof)
+
+        s.solveEndobag()
+
+      let cmdNow0 = j0[0] * (1.0 - frac) + s.inst[0].cmdJawAngle * frac
+      s.inst[0].grasp.finalizeSubstepPinchGrasp(
+        s.fem, geoms[0], cmdNow0, invH2, subGraspF, s.params.appTearForce,
+        subRep[0], s.maxAppStress, s.tissueTears,
+      )
+      s.inst[0].jawAngle = s.inst[0].grasp.actualJawAngle
+      frameRightCecumStress = max(frameRightCecumStress, subRep[1].organStress[ord(orgCecum)])
+
+      for a in 0..1:
+        s.inst[a].lastGeom = geoms[a]
+        s.inst[a].force += subRep[a].force * invSub
+        s.inst[a].torque += subRep[a].torque * invSub
+        s.inst[a].pinchForce = max(s.inst[a].pinchForce, subRep[a].pinchForce)
+        s.cecumPeakStress = max(s.cecumPeakStress, subRep[a].organStress[ord(orgCecum)])
+        s.maxAppStress = max(s.maxAppStress, subRep[a].organStress[ord(orgAppendix)])
+        if subRep[a].vesselStress[ord(vIleocolicArtery)] > 4.5:
+          s.ileocolicInjured = true
 
       let velScale = invH * s.params.damping
       for v in 0 ..< s.fem.pos.len:
@@ -820,6 +906,17 @@ proc stepImpl(s: AppendSim, nFrames: int) =
       s.simTime += h
       s.updateThermalAndLoops(h)
       s.updateFluidLeaks(h)
+
+    # geometric right-hand tool actions run once per frame after velocity update (preserves cut recoil & full impulsive wrench)
+    var actRep: ContactReport
+    s.executeRightToolAction(s.inst[1].lastGeom, frameRightCecumStress, actRep, s.params.dt)
+    s.inst[1].force += actRep.force
+    s.inst[1].torque += actRep.torque
+    s.inst[1].pinchForce = max(s.inst[1].pinchForce, actRep.pinchForce)
+
+    if frameClash: inc s.toolCollisions
+    for a in 0..1:
+      s.inst[a].prevCmdJawAngle = s.inst[a].cmdJawAngle
 
 func appCurrentCom(s: AppendSim): Vec3 =
   if s.appVertIndices.len == 0: return Vec3Zero
@@ -851,36 +948,38 @@ proc init_anatomy(h: int, offX, offY, offZ, baseZJit, arteryZJit, appScale, bagX
 proc set_instrument_instant(h, arm: int, px, py, pz, qx, qy, qz, qw, jaw: float64, toolMode: int) {.exportpy.} =
   template d: Instrument = sims[h].inst[arm]
   let p = vec3(px, py, pz); let q = qNorm(Quat(x: qx, y: qy, z: qz, w: qw))
+  let j = clamp(jaw, 0.0, 1.0)
   d.pos = p; d.prevPos = p; d.targetPos = p
   d.quat = q; d.prevQuat = q; d.targetQuat = q
-  d.jawAngle = clamp(jaw, 0.0, 1.0)
+  d.cmdJawAngle = j; d.prevCmdJawAngle = j; d.jawAngle = j; d.prevJawAngle = j
   d.toolMode = ToolMode(clamp(toolMode, 0, 3))
   d.toolFired = false; d.squeezeFrames = 0
-  d.hasGrasp = false; d.graspingBag = false; d.cauteryActive = false
-  d.graspedAppVerts.setLen(0); d.graspLocalOffsets.setLen(0)
+  d.wasOpenBeforeClose = j > 0.45
+  d.graspingBag = false; d.cauteryActive = false
+  d.grasp.resetPinchGrasp(j)
+  d.graspExclVerts.setLen(0)
+  let prof = toolProfile(arm, d.toolMode, d.jawLength, d.shaftLength)
+  d.lastGeom = buildJawGeometry(p, p, q, q, j, j, prof)
 
 proc set_instrument_target(h, arm: int, px, py, pz, qx, qy, qz, qw, jaw: float64, toolMode: int) {.exportpy.} =
   let s = sims[h]
   template d: Instrument = s.inst[arm]
   d.targetPos = vec3(px, py, pz)
   d.targetQuat = qNorm(Quat(x: qx, y: qy, z: qz, w: qw))
-  d.jawAngle = clamp(jaw, 0.0, 1.0)
+  d.cmdJawAngle = clamp(jaw, 0.0, 1.0)
   if arm == 1:
     let tm = ToolMode(clamp(toolMode, 0, 3))
     if d.toolMode != tm:
       d.toolMode = tm; d.toolFired = false; d.squeezeFrames = 0
       d.graspingBag = false; d.cauteryActive = false
-    if d.jawAngle > 0.55:
+      d.wasOpenBeforeClose = d.cmdJawAngle > 0.45
+    if d.cmdJawAngle > 0.50:
       d.toolFired = false; d.squeezeFrames = 0; d.graspingBag = false
-    elif d.jawAngle < 0.35:
+      d.wasOpenBeforeClose = true
+    elif d.cmdJawAngle < 0.35:
       inc d.squeezeFrames
     else:
       d.squeezeFrames = 0
-  else:
-    if d.jawAngle > 0.45 and d.hasGrasp:
-      d.graspedAppVerts.setLen(0); d.graspLocalOffsets.setLen(0); d.hasGrasp = false
-    if d.jawAngle < 0.25 and not d.hasGrasp:
-      s.attemptAppendixGrasp()
 
 proc step(h, nFrames: int) {.exportpy.} = sims[h].stepImpl(nFrames)
 
@@ -953,11 +1052,16 @@ proc get_endobag(h: int): (array[15, float64], array[2, int32]) {.exportpy.} =
 proc get_instrument(h, arm: int): (array[20, float64], array[4, int32]) {.exportpy.} =
   template d: Instrument = sims[h].inst[arm]
   let tip = d.tipWorld(); let back = d.shaftBackWorld()
+  let hasAppGrasp = d.grasp.active and d.grasp.organId == int32(orgAppendix)
   ([
     d.pos.x, d.pos.y, d.pos.z, d.quat.x, d.quat.y, d.quat.z, d.quat.w,
     tip.x, tip.y, tip.z, back.x, back.y, back.z,
     d.force.x, d.force.y, d.force.z, d.torque.x, d.torque.y, d.torque.z, d.jawAngle,
-  ], [ord(d.toolMode).int32, ord(d.hasGrasp).int32, ord(d.graspingBag).int32, ord(d.cauteryActive).int32])
+  ], [ord(d.toolMode).int32, ord(hasAppGrasp).int32, ord(d.graspingBag).int32, ord(d.cauteryActive).int32])
+
+proc get_jaw_state(h, arm: int): (array[16, float64], array[3, int32]) {.exportpy.} =
+  template d: Instrument = sims[h].inst[arm]
+  packJawState(d.lastGeom, d.grasp, d.pinchForce)
 
 proc get_appendix_pose(h: int): array[9, float64] {.exportpy.} =
   let s = sims[h]
@@ -969,7 +1073,7 @@ proc get_appendix_pose(h: int): array[9, float64] {.exportpy.} =
     bs = bs / float64(s.appBaseVerts.len)
   [c.x, c.y, c.z, tp.x, tp.y, tp.z, bs.x, bs.y, bs.z]
 
-proc get_telemetry(h: int): (array[11, float64], array[20, int32]) {.exportpy.} =
+proc get_telemetry(h: int): (array[14, float64], array[23, int32]) {.exportpy.} =
   let s = sims[h]
   var winIntact, winTotal, leafIntact, leafTotal, baseLoops: int32
   for f in s.fibers:
@@ -994,6 +1098,7 @@ proc get_telemetry(h: int): (array[11, float64], array[20, int32]) {.exportpy.} 
   let baseClean = ord(s.vessels[vAppendicealBase].cleanlyDivided).int32
   let cecInj = ord(s.cecumInjured).int32
   let ileoInj = ord(s.ileocolicInjured).int32
+  let leftAppGrasp = ord(s.inst[0].grasp.active and s.inst[0].grasp.organId == int32(orgAppendix)).int32
   let complete = ord(
     artClean == 1 and baseClean == 1 and winIntact <= 1 and leafIntact == 0 and
     cecInj == 0 and ileoInj == 0 and s.bloodLossMl < 1e-6 and s.entericLeakMl < 1e-6 and
@@ -1003,6 +1108,7 @@ proc get_telemetry(h: int): (array[11, float64], array[20, int32]) {.exportpy.} 
     [
       s.simTime, s.bloodLossMl, s.entericLeakMl, s.maxAppStress,
       retr, bagExtr, proxCoag, distCoag, s.bag.inBagFrac, s.bag.closure, s.peakArteryTemp,
+      s.cecumPeakStress, s.inst[0].grasp.slipDistMm, norm(s.inst[1].force),
     ],
     [
       winIntact, winTotal, leafIntact, leafTotal,
@@ -1013,10 +1119,13 @@ proc get_telemetry(h: int): (array[11, float64], array[20, int32]) {.exportpy.} 
       ord(s.vessels[vAppendicealBase].cutSegIdx >= 0).int32,
       artClean, baseClean, cecInj, ileoInj,
       s.tissueTears.int32, s.thermalInjuries.int32,
-      ord(s.inst[0].hasGrasp).int32,
+      leftAppGrasp,
       ord(s.inst[1].graspingBag).int32,
       ord(s.bag.appendixInBag).int32,
       ord(s.bag.closed).int32,
       complete,
+      s.inst[0].grasp.slipEvents.int32,
+      s.toolCollisions.int32,
+      s.dissectSpreadBreaks.int32,
     ],
   )

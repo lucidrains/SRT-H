@@ -79,3 +79,49 @@ def quat_from_z_dir(z_dir: np.ndarray, up_hint: np.ndarray = np.array([0.0, 0.0,
     x = x / np.linalg.norm(x)
     y = np.cross(z, x)
     return rot6d_to_quat(np.concatenate([x, y]))
+
+def quat_nlerp(q0: np.ndarray, q1: np.ndarray, alpha: float) -> np.ndarray:
+    q1c = -q1 if float(np.dot(q0, q1)) < 0.0 else q1
+    return quat_normalize(q0 * (1.0 - alpha) + q1c * alpha)
+
+def quat_for_vessel_jaw(
+    vessel_tangent: np.ndarray,
+    fwd_hint: tuple[float, float, float] | np.ndarray = (0.0, 0.92718385, 0.37460659),
+) -> np.ndarray:
+    t = np.asarray(vessel_tangent, dtype = np.float64)
+    tn = float(np.linalg.norm(t))
+    e_hinge = t / tn if tn > 1e-9 else np.array([1.0, 0.0, 0.0])
+    f = np.asarray(fwd_hint, dtype = np.float64)
+    f = f - np.dot(f, e_hinge) * e_hinge
+    fn = float(np.linalg.norm(f))
+    if fn < 1e-6:
+        alt = np.array([0.0, 1.0, 0.0]) if abs(e_hinge[1]) < 0.9 else np.array([0.0, 0.0, 1.0])
+        f = alt - np.dot(alt, e_hinge) * e_hinge
+        fn = float(np.linalg.norm(f))
+    e_fwd = f / max(fn, 1e-9)
+    return rotmat_to_quat(np.column_stack([e_hinge, np.cross(e_fwd, e_hinge), e_fwd]))
+
+def vessel_jaw_quat(pts: np.ndarray, idx: int) -> np.ndarray:
+    tang = pts[min(len(pts) - 1, idx + 1)] - pts[max(0, idx - 1)]
+    return quat_for_vessel_jaw(-tang if tang[0] < 0.0 else tang)
+
+def jaw_approach_target(
+    inst_pos: np.ndarray,
+    inst_quat: np.ndarray,
+    tgt: np.ndarray,
+    q_des: np.ndarray,
+    bite_depth: float = 0.0080,
+) -> tuple[np.ndarray, float, np.ndarray]:
+    """Back out along -e_fwd until laterally aligned, advance open into bite depth, then close."""
+    e_fwd = quat_rotate(q_des, np.array([0.0, 0.0, 1.0]))
+    e_open = quat_rotate(q_des, np.array([0.0, 1.0, 0.0]))
+    e_hinge = np.cross(e_open, e_fwd)
+    rel = tgt - inst_pos
+    x_loc, y_loc, z_loc = float(np.dot(rel, e_hinge)), float(np.dot(rel, e_open)), float(np.dot(rel, e_fwd))
+    r_bite_off = e_fwd * bite_depth
+
+    if abs(x_loc) > 0.0032 or abs(y_loc) > 0.0024 or abs(float(np.dot(inst_quat, q_des))) < 0.96:
+        return tgt - e_fwd * 0.011, 1.0, r_bite_off
+    if abs(z_loc - bite_depth) > 0.0028:
+        return tgt, 1.0, r_bite_off
+    return tgt, 0.0, r_bite_off

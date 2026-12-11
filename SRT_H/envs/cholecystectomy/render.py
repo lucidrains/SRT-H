@@ -127,9 +127,10 @@ def render_chole_camera(sim: CholeSim, cam: CameraSpec, hud_lines: list[str] | N
     }
     for arm in (0, 1):
         d = sim.instrument_state(arm)
+        js = sim.jaw_state(arm)
         tmode = d['tool_mode']
         collar_col, jaw_col = ((56, 148, 245), (198, 214, 232)) if arm == 0 else right_palettes.get(tmode, ((238, 68, 138), (236, 238, 246)))
-        ui, vi, zi = add_instrument_primitives(items, d, cam, focal, collar_col, jaw_col, quat_rotate)
+        ui, vi, zi = add_instrument_primitives(items, d, cam, focal, collar_col, jaw_col, quat_rotate, jaw_state = js)
         if arm == 1 and tmode == TOOL_CLIP_APPLIER and d['jaw'] > 0.35 and 0.5 * float(zi[3] + zi[4]) > 0.004:
             items.append((0.5 * float(zi[3] + zi[4]) - 0.0004, 'line', ((float(ui[3]), float(vi[3])), (float(ui[4]), float(vi[4])), (238, 248, 255), 3)))
 

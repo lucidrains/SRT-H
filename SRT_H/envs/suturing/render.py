@@ -124,12 +124,12 @@ def render_camera(
                 items.append((float(zm), 'seg', ((shu[k], shv[k]), (shu[k + 1], shv[k + 1]), max(3, int(round(shf * 0.0022 * 1.8 / max(zm, 1e-3)))), (105, 112, 125) if k < 4 else tint, (210, 220, 232))))
 
         grasp = tel['left_grasp_type'] if arm == 0 else tel['right_grasp_type']
-        side = quat_rotate(q_w, np.array([0.0007 if grasp > 0 else 0.0022, 0.0, 0.0]))
-        ju, jv, jz, jf = project_points(np.array([p_w, tip_w + side, tip_w - side]), cam)
-        for ji in (1, 2):
-            zm = 0.5 * (jz[0] + jz[ji])
+        js = sim.jaw_state(arm)
+        ju, jv, jz, jf = project_points(np.array([js['u_base'], js['u_tip'], js['l_base'], js['l_tip']]), cam)
+        for a_i, b_i in ((0, 1), (2, 3)):
+            zm = 0.5 * (jz[a_i] + jz[b_i])
             if zm > 0.005:
-                items.append((float(zm), 'seg', ((ju[0], jv[0]), (ju[ji], jv[ji]), max(2, int(round(jf * 0.0014 / max(zm, 1e-3)))), (110, 245, 165) if grasp > 0 else (185, 195, 208), (245, 250, 255))))
+                items.append((float(zm), 'seg', ((ju[a_i], jv[a_i]), (ju[b_i], jv[b_i]), max(2, int(round(jf * 0.0014 / max(zm, 1e-3)))), (110, 245, 165) if grasp > 0 else (185, 195, 208), (245, 250, 255))))
 
     rasterize_primitives(draw, items)
     if hud_lines:

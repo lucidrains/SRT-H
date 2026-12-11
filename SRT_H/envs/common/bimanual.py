@@ -54,3 +54,20 @@ def decode_bimanual_action(
         new_q = quat_normalize(quat_mul(q_delta, curr_quat[arm]))
         targets.append((new_p, new_q, jaw))
     return targets
+
+
+def unpack_jaw_state(st, flags) -> dict:
+    s = np.asarray(st, dtype = np.float64)
+    return {
+        'u_base': s[0:3].copy(),
+        'u_tip': s[3:6].copy(),
+        'l_base': s[6:9].copy(),
+        'l_tip': s[9:12].copy(),
+        'pinch_force': float(s[12]),
+        'clamp_force': float(s[13]),
+        'shear_force': float(s[14]),
+        'slip_dist_mm': float(s[15]),
+        'active_anchors': int(flags[0]),
+        'slip_events': int(flags[1]),
+        'grasped_organ_id': int(flags[2]),
+    }

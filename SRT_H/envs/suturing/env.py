@@ -133,10 +133,11 @@ class SuturingEnv(gym.Env):
 
             phi_g = 0.5 * ang_n - 0.7 * ang_n
             loc_g = np.array([R_n * np.cos(phi_g), R_n * np.sin(phi_g), 0.0]) - com_off
-            p_r = p_ndl + quat_rotate(q_ndl, loc_g) - quat_rotate(q_ndl, np.array([0.0, 0.0, 0.012]))
-            self._set_driver_immediate(1, p_r, q_ndl, 0.0)
+            q_r_init = quat_mul(quat_from_axis_angle([0, 1, 0], np.deg2rad(-68.0)), quat_from_axis_angle([1, 0, 0], -np.deg2rad(135.0)))
+            p_r = p_ndl + quat_rotate(q_ndl, loc_g) - quat_rotate(q_r_init, np.array([0.0, 0.0, 0.012]))
+            self._set_driver_immediate(1, p_r, q_r_init, 0.0)
             self.sim.attach_driver_needle(1, 0.7)
-            self._set_driver_immediate(0, np.array([-0.022, -0.006, 0.026]), quat_from_axis_angle([0, 1, 0], np.deg2rad(140)), 1.0)
+            self._set_driver_immediate(0, np.array([-0.024, -0.014, 0.032]), quat_from_axis_angle([1, 0, 0], -np.deg2rad(145.0)), 1.0)
             self._phase_command = 'drive curved needle through right wound lip'
 
     def _set_driver_immediate(self, arm: int, pos: np.ndarray, quat: np.ndarray, jaw: float):

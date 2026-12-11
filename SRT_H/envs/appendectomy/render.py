@@ -192,11 +192,12 @@ def render_append_camera(sim: AppendSim, cam: CameraSpec, hud_lines: list[str] |
     }
     for arm in (0, 1):
         d = sim.instrument_state(arm)
+        js = sim.jaw_state(arm)
         tmode = d['tool_mode']
         collar_col, jaw_col = ((56, 148, 245), (198, 214, 232)) if arm == 0 else right_palettes.get(tmode, ((238, 68, 138), (236, 238, 246)))
         if arm == 1 and tmode == TOOL_CAUTERY and d['cautery_active']:
             jaw_col = (255, 226, 92)
-        add_instrument_primitives(items, d, cam, focal, collar_col, jaw_col, quat_rotate)
+        add_instrument_primitives(items, d, cam, focal, collar_col, jaw_col, quat_rotate, jaw_state = js)
 
         if arm == 1 and tmode == TOOL_CAUTERY and d['cautery_active']:
             ut, vt, zt, _ = project_points(d['tip'][None, :], cam)

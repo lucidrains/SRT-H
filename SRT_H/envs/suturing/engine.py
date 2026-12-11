@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from SRT_H.envs.common import quat_normalize
+from SRT_H.envs.common import quat_normalize, unpack_jaw_state
 
 _CORE = None
 
@@ -185,6 +185,9 @@ class SutureSim:
             'torque': out[13:16].copy(),
         }
 
+    def jaw_state(self, arm: int) -> dict:
+        return unpack_jaw_state(*self._core.get_jaw_state(self._handle, int(arm)))
+
     def telemetry(self) -> dict[str, float]:
         out = self._core.get_telemetry(self._handle)
         return {
@@ -198,6 +201,7 @@ class SutureSim:
             'left_grasp_type': int(round(out[7])),
             'right_grasp_type': int(round(out[8])),
             'pinch_force': float(out[9]),
+            'tool_collisions': int(round(out[10])),
         }
 
     def wound_gap(self) -> float:

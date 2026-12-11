@@ -1,9 +1,13 @@
 ## XPBD Laparoscopic Cholecystectomy (Gallbladder Removal) physics core.
+## Features articulated 3-capsule surgical instruments, multi-station barycentric jaw
+## pinch grasping with serrated Coulomb stick-slip & compliant jaw aperture,
+## rigid-deformable / vessel / organ-organ / tool-tool frictional contact,
+## and geometric jaw-enclosure clipping, dissection, and scissor shearing.
 ## Imported from Python via `nimporter_plus` + `nimpy`.
 
-import std/[algorithm, math, sequtils]
+import std/[math, sequtils]
 import nimpy
-import ./[math3d, fem]
+import ./[math3d, fem, contact]
 
 type
   ToolMode = enum
@@ -55,12 +59,14 @@ type
   Instrument = object
     pos, prevPos, targetPos: Vec3
     quat, prevQuat, targetQuat: Quat
-    jawAngle, jawLength, shaftLength: float64
+    cmdJawAngle, prevCmdJawAngle, jawAngle, prevJawAngle: float64
+    jawLength, shaftLength: float64
     toolMode: ToolMode
     squeezeFrames: int
-    toolFired, hasGrasp: bool
-    graspedGbVerts: seq[int32]
-    graspLocalOffsets: seq[Vec3]
+    toolFired, wasOpenBeforeClose: bool
+    grasp: PinchGrasp
+    graspExclVerts: seq[int32]
+    lastGeom: JawGeometry
     force, torque: Vec3
     pinchForce: float64
 
@@ -69,8 +75,7 @@ type
     substeps, solverIters: int
     gravity: Vec3
     damping, liverYoung, gbYoung, poisson, tissueDensity: float64
-    gbTearForce, minClipSpacing, clipCaptureRadius: float64
-    cutCaptureRadius, dissectRadius, graspRadius: float64
+    gbTearForce, minClipSpacing: float64
 
   CholeSim = ref object
     params: CholeParams
@@ -84,8 +89,8 @@ type
     droplets: seq[FluidDroplet]
     inst: array[2, Instrument]
     cbdInjured: bool
-    tissueTears: int
-    bloodLossMl, bileLeakMl, maxGbStress: float64
+    tissueTears, toolCollisions, dissectSpreadBreaks: int
+    bloodLossMl, bileLeakMl, maxGbStress, liverPeakStress: float64
     rngState: uint32
 
 func defaultParams(): CholeParams =
@@ -93,17 +98,30 @@ func defaultParams(): CholeParams =
     dt: 1.0 / 60.0, substeps: 12, solverIters: 2,
     gravity: vec3(0.0, 0.0, -2.5), damping: 0.992,
     liverYoung: 6500.0, gbYoung: 3800.0, poisson: 0.42, tissueDensity: 1040.0,
-    gbTearForce: 4.5, minClipSpacing: 0.0032, clipCaptureRadius: 0.0058,
-    cutCaptureRadius: 0.0058, dissectRadius: 0.0085, graspRadius: 0.0095,
+    gbTearForce: 4.5, minClipSpacing: 0.0032,
   )
 
-func defaultInstrument(): Instrument =
+func toolProfile(arm: int, mode: ToolMode, jawLen, shaftLen: float64): JawProfile =
+  if arm == 0:
+    return profileGrasper(jawLen, shaftLen)
+  case mode
+  of tmDissector: profileDissector(jawLen, shaftLen)
+  of tmClipApplier: profileClipApplier(jawLen, shaftLen)
+  of tmScissors: profileScissors(jawLen, shaftLen)
+
+func defaultInstrument(arm: int): Instrument =
   let p = vec3(0.0, 0.0, 0.05)
-  Instrument(
+  let prof = toolProfile(arm, tmDissector, 0.013, 0.085)
+  var inst = Instrument(
     pos: p, prevPos: p, targetPos: p,
     quat: QuatId, prevQuat: QuatId, targetQuat: QuatId,
-    jawAngle: 1.0, jawLength: 0.013, shaftLength: 0.085,
+    cmdJawAngle: 1.0, prevCmdJawAngle: 1.0, jawAngle: 1.0, prevJawAngle: 1.0,
+    jawLength: 0.013, shaftLength: 0.085,
+    wasOpenBeforeClose: true,
+    lastGeom: buildJawGeometry(p, p, QuatId, QuatId, 1.0, 1.0, prof),
   )
+  inst.grasp.resetPinchGrasp(1.0)
+  inst
 
 func defaultVessel(): Vessel =
   Vessel(radius: 0.0016, stretchCompliance: 1.5e-5, bendCompliance: 4.5e-5, cutSegIdx: -1)
@@ -129,9 +147,11 @@ proc resetState(s: CholeSim) =
   s.gbVertIndices.setLen(0); s.gbNeckVerts.setLen(0)
   for v in VesselId: s.vessels[v] = defaultVessel()
   s.clips.setLen(0); s.fibers.setLen(0); s.droplets.setLen(0)
-  for a in 0..1: s.inst[a] = defaultInstrument()
-  s.cbdInjured = false; s.tissueTears = 0
-  s.bloodLossMl = 0.0; s.bileLeakMl = 0.0; s.maxGbStress = 0.0
+  for a in 0..1: s.inst[a] = defaultInstrument(a)
+  s.cbdInjured = false
+  s.tissueTears = 0; s.toolCollisions = 0; s.dissectSpreadBreaks = 0
+  s.bloodLossMl = 0.0; s.bileLeakMl = 0.0
+  s.maxGbStress = 0.0; s.liverPeakStress = 0.0
   s.rngState = 1337'u32
 
 # anatomy generation
@@ -281,89 +301,107 @@ proc recomputeVesselLeaks(s: CholeSim, vid: VesselId) =
   vs.distLeaking = distC == 0
   vs.cleanlyDivided = proxC >= 2 and distC >= 1 and not vs.proxLeaking and not vs.distLeaking
 
-proc attemptGbGrasp(s: CholeSim) =
-  template d: Instrument = s.inst[0]
-  let tip = d.tipWorld()
-  let r2 = s.params.graspRadius * s.params.graspRadius
-  var cands: seq[(float64, int32)]
-  for v in s.gbVertIndices:
-    let d2 = norm2(s.fem.pos[v] - tip)
-    if d2 < r2: cands.add((d2, v))
-  if cands.len == 0: return
-  cands.sort(proc(a, b: (float64, int32)): int = cmp(a[0], b[0]))
-  d.graspedGbVerts.setLen(0); d.graspLocalOffsets.setLen(0)
-  let qinv = qConj(d.quat)
-  for k in 0 ..< min(4, cands.len):
-    let v = cands[k][1]
-    d.graspedGbVerts.add(v)
-    d.graspLocalOffsets.add(qRot(qinv, s.fem.pos[v] - d.pos))
-  d.hasGrasp = true
+proc findEnclosedVessel(
+  s: CholeSim, g: JawGeometry, minComp: float64, skipAlreadyCut: bool,
+): tuple[found: bool, vid: VesselId, segIdx, nodeIdx: int, worldPt: Vec3] =
+  var bestScore = 1e9
+  for vid in VesselId:
+    if skipAlreadyCut and vid != vCbd and s.vessels[vid].cutSegIdx >= 0: continue
+    template vs: Vessel = s.vessels[vid]
+    for i in 1 ..< vs.segCut.len - 1:
+      if vs.segCut[i]: continue
+      let enc = segmentJawEnclosure(g, vs.pos[i], vs.pos[i + 1], vs.radius, macroDir = vesselSmoothTangent(vs.pos, vs.segCut, i))
+      if not enc.enclosed or enc.compression < minComp: continue
+      if vid != vCbd and not enc.aligned: continue
+      let dz = enc.zLoc - 0.0080
+      let score = enc.xLoc * enc.xLoc + enc.yLoc * enc.yLoc + 0.08 * dz * dz
+      if score < bestScore:
+        bestScore = score
+        result = (true, vid, i, (if enc.uSeg < 0.5: i else: i + 1), enc.worldPt)
 
-proc executeRightToolAction(s: CholeSim) =
+proc executeRightToolAction(s: CholeSim, g1: JawGeometry, rep1: var ContactReport) =
   template d: Instrument = s.inst[1]
-  let tip = d.tipWorld()
-  let closingNow = d.jawAngle < 0.35
+  let closingNow = d.cmdJawAngle < 0.35
+  let spreadingNow = g1.halfAng > g1.prevHalfAng + 0.0008 or (d.cmdJawAngle > d.prevCmdJawAngle + 0.08)
+  let movingNow = norm(d.pos - d.prevPos) > 1e-4
 
   case d.toolMode
   of tmDissector:
-    if closingNow or norm(d.pos - d.prevPos) > 1e-4:
-      let r2 = s.params.dissectRadius * s.params.dissectRadius
-      for f in s.fibers.mitems:
-        if not f.intact or (f.kind == fkLiverBed and not closingNow): continue
-        if pointSegDist2(tip, s.fiberPos(f.aKind, f.aVessel, f.aIdx), s.fiberPos(f.bKind, f.bVessel, f.bIdx)) < r2:
-          f.intact = false
-          d.pinchForce = max(d.pinchForce, 0.45)
+    # blunt dissection: closed insertion is atraumatic; spreading jaws inside fascia or active pinch/sweep divides fibers
+    for f in s.fibers.mitems:
+      if not f.intact: continue
+      let pa = s.fiberPos(f.aKind, f.aVessel, f.aIdx)
+      let pb = s.fiberPos(f.bKind, f.bVessel, f.bIdx)
+      let refAng = if spreadingNow: max(g1.jawAngle, 0.70) else: g1.jawAngle
+      let enc = segmentJawEnclosure(g1, pa, pb, 0.0006, openRefAngle = refAng)
+      let (touched, hitPt) = jawTouchesSegment(g1, pa, pb, 0.0006, pad = 0.0018)
+
+      if spreadingNow and (enc.enclosed or touched):
+        f.intact = false
+        inc s.dissectSpreadBreaks
+        applyActionWrench(rep1, g1, (if touched: hitPt else: enc.worldPt), g1.eFwd * (-0.55), 0.55)
+      elif ((closingNow and d.wasOpenBeforeClose and d.squeezeFrames <= 3) or (f.kind == fkCalot and movingNow and g1.jawAngle > 0.35)) and (enc.enclosed or touched):
+        if f.kind == fkLiverBed and not (closingNow and d.wasOpenBeforeClose and d.squeezeFrames <= 3): continue
+        f.intact = false
+        applyActionWrench(rep1, g1, (if touched: hitPt else: enc.worldPt), normalized(d.prevPos - d.pos, -g1.eFwd) * 0.45, 0.45)
 
   of tmClipApplier:
-    if not (closingNow and d.squeezeFrames >= 4 and not d.toolFired): return
-    var found = false; var bestV = vCbd; var bestN = -1
-    var bestD2 = s.params.clipCaptureRadius * s.params.clipCaptureRadius
-    for vid in VesselId:
-      for i in 1 ..< s.vessels[vid].pos.len - 1:
-        let d2 = norm2(s.vessels[vid].pos[i] - tip)
-        if d2 < bestD2: (bestD2 = d2; bestV = vid; bestN = i; found = true)
-    if not found: return
-    if bestV == vCbd: s.cbdInjured = true
+    if not (closingNow and d.squeezeFrames >= 3 and not d.toolFired and d.wasOpenBeforeClose): return
+
+    let hit = s.findEnclosedVessel(g1, minComp = 0.30, skipAlreadyCut = false)
+    if not hit.found:
+      # accidental oblique jaw clamp on protected common bile duct
+      template cbd: Vessel = s.vessels[vCbd]
+      for i in 1 ..< cbd.pos.len - 2:
+        let (touched, hitPt) = jawTouchesSegment(g1, cbd.pos[i], cbd.pos[i + 1], cbd.radius, pad = 0.0008)
+        if touched:
+          s.cbdInjured = true
+          d.toolFired = true
+          applyActionWrench(rep1, g1, hitPt, g1.eFwd * (-1.4), 1.8)
+          return
+      return
+
+    if hit.vid == vCbd: s.cbdInjured = true
     for c in s.clips:
-      if c.vesselId == bestV and norm(s.vessels[bestV].pos[c.nodeIdx] - s.vessels[bestV].pos[bestN]) < s.params.minClipSpacing:
+      if c.vesselId == hit.vid and norm(s.vessels[hit.vid].pos[c.nodeIdx] - s.vessels[hit.vid].pos[hit.nodeIdx]) < s.params.minClipSpacing:
         return
-    s.clips.add(TitaniumClip(vesselId: bestV, nodeIdx: bestN, axis: qRot(d.quat, vec3(0.0, 1.0, 0.0))))
-    s.vessels[bestV].nodeClipped[bestN] = true
+    s.clips.add(TitaniumClip(vesselId: hit.vid, nodeIdx: hit.nodeIdx, axis: g1.eOpen))
+    s.vessels[hit.vid].nodeClipped[hit.nodeIdx] = true
     d.toolFired = true
-    d.pinchForce = max(d.pinchForce, 1.6)
-    s.recomputeVesselLeaks(bestV)
+    applyActionWrench(rep1, g1, hit.worldPt, g1.eFwd * (-1.8), 2.4)
+    s.recomputeVesselLeaks(hit.vid)
 
   of tmScissors:
     if not closingNow: return
-    let fr = s.params.dissectRadius * 1.40
-    let fr2 = fr * fr
+    # shearing adhesion/serosal fibers crossing or touching closing blades
     for f in s.fibers.mitems:
-      if f.intact and pointSegDist2(tip, s.fiberPos(f.aKind, f.aVessel, f.aIdx), s.fiberPos(f.bKind, f.bVessel, f.bIdx)) < fr2:
+      if not f.intact: continue
+      let pa = s.fiberPos(f.aKind, f.aVessel, f.aIdx)
+      let pb = s.fiberPos(f.bKind, f.bVessel, f.bIdx)
+      let enc = segmentJawEnclosure(g1, pa, pb, 0.0006, openRefAngle = 0.40)
+      let (touched, hitPt) = jawTouchesSegment(g1, pa, pb, 0.0006, pad = 0.0022)
+      if enc.enclosed or touched:
         f.intact = false
-        d.pinchForce = max(d.pinchForce, 0.65)
-    if not (d.squeezeFrames >= 4 and not d.toolFired): return
-    var found = false; var bestV = vCbd; var bestSeg = -1
-    var bestD2 = s.params.cutCaptureRadius * s.params.cutCaptureRadius
-    for vid in VesselId:
-      if vid != vCbd and s.vessels[vid].cutSegIdx >= 0: continue
-      for i in 1 ..< s.vessels[vid].segCut.len - 1:
-        if s.vessels[vid].segCut[i]: continue
-        let d2 = pointSegDist2(tip, s.vessels[vid].pos[i], s.vessels[vid].pos[i + 1])
-        if d2 < bestD2: (bestD2 = d2; bestV = vid; bestSeg = i; found = true)
-    if not found: return
-    template vs: Vessel = s.vessels[bestV]
-    vs.segCut[bestSeg] = true
-    vs.cutSegIdx = bestSeg
+        applyActionWrench(rep1, g1, (if touched: hitPt else: enc.worldPt), g1.eFwd * (-0.65), 0.75)
+
+    # geometric vessel division: blades must straddle vessel from open and shear through lumen
+    if not (d.squeezeFrames >= 3 and not d.toolFired and d.wasOpenBeforeClose): return
+    let hit = s.findEnclosedVessel(g1, minComp = 0.35, skipAlreadyCut = true)
+    if not hit.found: return
+
+    template vs: Vessel = s.vessels[hit.vid]
+    vs.segCut[hit.segIdx] = true
+    vs.cutSegIdx = hit.segIdx
     d.toolFired = true
-    d.pinchForce = max(d.pinchForce, 1.3)
-    if bestV == vCbd: s.cbdInjured = true
-    let dir = vs.pos[bestSeg + 1] - vs.pos[bestSeg]
+    applyActionWrench(rep1, g1, hit.worldPt, g1.eFwd * (-1.4), 1.8)
+    if hit.vid == vCbd: s.cbdInjured = true
+    let dir = vs.pos[hit.segIdx + 1] - vs.pos[hit.segIdx]
     let dn = norm(dir)
     if dn > 1e-6:
       let u = dir / dn
-      if vs.invMass[bestSeg] > 0.0: vs.vel[bestSeg] -= u * 0.025
-      if vs.invMass[bestSeg + 1] > 0.0: vs.vel[bestSeg + 1] += u * 0.025
-    s.recomputeVesselLeaks(bestV)
+      if vs.invMass[hit.segIdx] > 0.0: vs.vel[hit.segIdx] -= u * 0.025
+      if vs.invMass[hit.segIdx + 1] > 0.0: vs.vel[hit.segIdx + 1] += u * 0.025
+    s.recomputeVesselLeaks(hit.vid)
 
 # XPBD constraint solvers
 
@@ -428,28 +466,6 @@ proc solveAdhesionFibers(s: CholeSim, invH2: float64) =
     if f.bKind == epTissue: s.fem.pos[f.bIdx] += (wb * dl) * dir
     else: s.vessels[f.bVessel].pos[f.bIdx] += (wb * dl) * dir
 
-proc solveLeftGrasp(s: CholeSim, invH2: float64) =
-  template d: Instrument = s.inst[0]
-  if not d.hasGrasp: return
-  let alpha = 2.0e-5 * invH2
-  var totalF = Vec3Zero
-  for k, v in d.graspedGbVerts:
-    let w = s.fem.invMass[v]
-    if w <= 0.0: continue
-    let diff = s.fem.pos[v] - (d.pos + qRot(d.quat, d.graspLocalOffsets[k]))
-    let dist = norm(diff)
-    if dist < 1e-9: continue
-    let dl = -dist / (w + alpha)
-    let u = diff / dist
-    s.fem.pos[v] += (w * dl) * u
-    totalF += (-dl * invH2) * u
-  d.force += totalF / float64(s.params.substeps)
-  let fmag = norm(totalF)
-  s.maxGbStress = max(s.maxGbStress, fmag)
-  if fmag > s.params.gbTearForce:
-    inc s.tissueTears
-    d.graspedGbVerts.setLen(0); d.graspLocalOffsets.setLen(0); d.hasGrasp = false
-
 proc updateFluidLeaks(s: CholeSim, h: float64) =
   for vid in [vCysticDuct, vCysticArtery]:
     template vs: Vessel = s.vessels[vid]
@@ -487,19 +503,42 @@ proc updateFluidLeaks(s: CholeSim, h: float64) =
 proc stepImpl(s: CholeSim, nFrames: int) =
   let h = s.params.dt / float64(s.params.substeps)
   let invH = 1.0 / h; let invH2 = invH * invH
+  let invSub = 1.0 / float64(s.params.substeps)
+  let emptyExcl: array[0, int32] = []
+
   for _ in 0 ..< nFrames:
     for a in 0..1:
       s.inst[a].force = Vec3Zero; s.inst[a].torque = Vec3Zero; s.inst[a].pinchForce = 0.0
     s.maxGbStress = 0.0
     let p0 = [s.inst[0].pos, s.inst[1].pos]
     let q0 = [s.inst[0].quat, s.inst[1].quat]
+    let j0 = [s.inst[0].prevCmdJawAngle, s.inst[1].prevCmdJawAngle]
+    var frameClash = false
 
     for sub in 0 ..< s.params.substeps:
       let frac = float64(sub + 1) / float64(s.params.substeps)
+      var geoms: array[2, JawGeometry]
+      var subRep: array[2, ContactReport]
+
       for a in 0..1:
-        s.inst[a].prevPos = s.inst[a].pos; s.inst[a].prevQuat = s.inst[a].quat
-        s.inst[a].pos = p0[a] * (1.0 - frac) + s.inst[a].targetPos * frac
-        s.inst[a].quat = qNlerp(q0[a], s.inst[a].targetQuat, frac)
+        template d: Instrument = s.inst[a]
+        d.prevPos = d.pos; d.prevQuat = d.quat; d.prevJawAngle = d.jawAngle
+        d.pos = p0[a] * (1.0 - frac) + d.targetPos * frac
+        d.quat = qNlerp(q0[a], d.targetQuat, frac)
+        let cmdNow = j0[a] * (1.0 - frac) + d.cmdJawAngle * frac
+        let prof = toolProfile(a, d.toolMode, d.jawLength, d.shaftLength)
+
+        if a == 0:
+          let gProbe = buildJawGeometry(d.pos, d.prevPos, d.quat, d.prevQuat, d.jawAngle, d.prevJawAngle, prof)
+          discard d.grasp.acquirePinchGrasp(s.fem, gProbe, cmdNow, preferredOrganId = int32(orgGallbladder))
+          d.grasp.beginSubstepPinchGrasp(cmdNow, prof)
+          d.jawAngle = d.grasp.actualJawAngle
+          d.grasp.collectGraspedVerts(d.graspExclVerts)
+        else:
+          d.jawAngle = clamp(cmdNow, 0.0, 1.0)
+          d.graspExclVerts.setLen(0)
+
+        geoms[a] = buildJawGeometry(d.pos, d.prevPos, d.quat, d.prevQuat, d.jawAngle, d.prevJawAngle, prof)
 
       for v in 0 ..< s.fem.pos.len:
         s.fem.prevPos[v] = s.fem.pos[v]
@@ -517,13 +556,58 @@ proc stepImpl(s: CholeSim, nFrames: int) =
           vs.pos[i] += vs.vel[i] * h
           if vs.pos[i].z < 0.002: vs.pos[i].z = 0.002
 
-      if sub == s.params.substeps - 1: s.executeRightToolAction()
-
-      for _ in 0 ..< s.params.solverIters:
+      var subGraspF = Vec3Zero
+      for iter in 0 ..< s.params.solverIters:
         s.fem.solveNeoHookean(invH2)
         s.solveVessels(invH2)
         s.solveAdhesionFibers(invH2)
-        s.solveLeftGrasp(invH2)
+
+        # High-fidelity bilateral jaw pinch grasp on left arm
+        s.inst[0].grasp.solvePinchGrasp(s.fem, geoms[0], invH2, subRep[0], subGraspF)
+
+        if iter == s.params.solverIters - 1:
+          # Organ-organ & vessel-organ deformable contact (720 Hz substep cadence)
+          solveOrganOrganContact(s.fem, int32(orgGallbladder), int32(orgLiver), pad = 0.0004)
+          for vid in VesselId:
+            template vs: Vessel = s.vessels[vid]
+            solveVesselOrganContact(vs.pos, vs.prevPos, vs.invMass, vs.radius, s.fem, int32(orgLiver))
+
+          # Articulated 3-capsule tool <-> FEM & tool <-> vessel frictional contact (both arms!)
+          solveJawFemContact(s.fem, geoms[0], invH2, s.inst[0].graspExclVerts, subRep[0])
+          solveJawFemContact(s.fem, geoms[1], invH2, emptyExcl, subRep[1])
+          for vid in VesselId:
+            template vs: Vessel = s.vessels[vid]
+            solveJawVesselContact(vs.pos, vs.prevPos, vs.invMass, vs.segCut, vs.radius, geoms[0], invH2, ord(vid), subRep[0])
+            solveJawVesselContact(vs.pos, vs.prevPos, vs.invMass, vs.segCut, vs.radius, geoms[1], invH2, ord(vid), subRep[1])
+
+          # tool-tool metallic capsule collision
+          let clashPen = solveToolToolContact(geoms[0], geoms[1], s.inst[0].pos, s.inst[1].pos, subRep[0], subRep[1])
+          if clashPen > 0.0003:
+            frameClash = true
+            for a in 0..1:
+              let prof = toolProfile(a, s.inst[a].toolMode, s.inst[a].jawLength, s.inst[a].shaftLength)
+              geoms[a] = buildJawGeometry(s.inst[a].pos, s.inst[a].prevPos, s.inst[a].quat, s.inst[a].prevQuat, s.inst[a].jawAngle, s.inst[a].prevJawAngle, prof)
+
+      # finalize coulomb jaw slip, tip pull-out, and serosal tear
+      let cmdNow0 = j0[0] * (1.0 - frac) + s.inst[0].cmdJawAngle * frac
+      s.inst[0].grasp.finalizeSubstepPinchGrasp(
+        s.fem, geoms[0], cmdNow0, invH2, subGraspF, s.params.gbTearForce,
+        subRep[0], s.maxGbStress, s.tissueTears,
+      )
+      s.inst[0].jawAngle = s.inst[0].grasp.actualJawAngle
+
+      # accumulate bilateral wrenches & contact telemetry
+      for a in 0..1:
+        s.inst[a].lastGeom = geoms[a]
+        s.inst[a].force += subRep[a].force * invSub
+        s.inst[a].torque += subRep[a].torque * invSub
+        s.inst[a].pinchForce = max(s.inst[a].pinchForce, subRep[a].pinchForce)
+        s.liverPeakStress = max(s.liverPeakStress, subRep[a].organStress[ord(orgLiver)])
+        s.maxGbStress = max(s.maxGbStress, subRep[a].organStress[ord(orgGallbladder)])
+        # blunt crush or closing clip-applier/scissors onto protected common bile duct injures it
+        if subRep[a].vesselStress[ord(vCbd)] > 4.5 or
+           (a == 1 and s.inst[1].toolMode in {tmClipApplier, tmScissors} and s.inst[1].cmdJawAngle < 0.35 and subRep[1].vesselStress[ord(vCbd)] > 0.10):
+          s.cbdInjured = true
 
       let velScale = invH * s.params.damping
       for v in 0 ..< s.fem.pos.len:
@@ -535,6 +619,17 @@ proc stepImpl(s: CholeSim, nFrames: int) =
 
       s.simTime += h
       s.updateFluidLeaks(h)
+
+    # geometric right-hand tool actions run once per frame after velocity update (preserves cut recoil & full impulsive wrench)
+    var actRep: ContactReport
+    s.executeRightToolAction(s.inst[1].lastGeom, actRep)
+    s.inst[1].force += actRep.force
+    s.inst[1].torque += actRep.torque
+    s.inst[1].pinchForce = max(s.inst[1].pinchForce, actRep.pinchForce)
+
+    if frameClash: inc s.toolCollisions
+    for a in 0..1:
+      s.inst[a].prevCmdJawAngle = s.inst[a].cmdJawAngle
 
 func gbCurrentCom(s: CholeSim): Vec3 =
   if s.gbVertIndices.len == 0: return Vec3Zero
@@ -561,30 +656,36 @@ proc init_anatomy(h: int, offX, offY, offZ, ductZJit, arteryZJit, gbScale: float
 proc set_instrument_instant(h, arm: int, px, py, pz, qx, qy, qz, qw, jaw: float64, toolMode: int) {.exportpy.} =
   template d: Instrument = sims[h].inst[arm]
   let p = vec3(px, py, pz); let q = qNorm(Quat(x: qx, y: qy, z: qz, w: qw))
+  let j = clamp(jaw, 0.0, 1.0)
   d.pos = p; d.prevPos = p; d.targetPos = p
   d.quat = q; d.prevQuat = q; d.targetQuat = q
-  d.jawAngle = clamp(jaw, 0.0, 1.0)
+  d.cmdJawAngle = j; d.prevCmdJawAngle = j; d.jawAngle = j; d.prevJawAngle = j
   d.toolMode = ToolMode(clamp(toolMode, 0, 2))
-  d.toolFired = false; d.squeezeFrames = 0; d.hasGrasp = false
-  d.graspedGbVerts.setLen(0); d.graspLocalOffsets.setLen(0)
+  d.toolFired = false; d.squeezeFrames = 0
+  d.wasOpenBeforeClose = j > 0.45
+  d.grasp.resetPinchGrasp(j)
+  d.graspExclVerts.setLen(0)
+  let prof = toolProfile(arm, d.toolMode, d.jawLength, d.shaftLength)
+  d.lastGeom = buildJawGeometry(p, p, q, q, j, j, prof)
 
 proc set_instrument_target(h, arm: int, px, py, pz, qx, qy, qz, qw, jaw: float64, toolMode: int) {.exportpy.} =
   let s = sims[h]
   template d: Instrument = s.inst[arm]
   d.targetPos = vec3(px, py, pz)
   d.targetQuat = qNorm(Quat(x: qx, y: qy, z: qz, w: qw))
-  d.jawAngle = clamp(jaw, 0.0, 1.0)
+  d.cmdJawAngle = clamp(jaw, 0.0, 1.0)
   if arm == 1:
     let tm = ToolMode(clamp(toolMode, 0, 2))
-    if d.toolMode != tm: (d.toolMode = tm; d.toolFired = false; d.squeezeFrames = 0)
-    if d.jawAngle > 0.55: (d.toolFired = false; d.squeezeFrames = 0)
-    elif d.jawAngle < 0.35: inc d.squeezeFrames
-    else: d.squeezeFrames = 0
-  else:
-    if d.jawAngle > 0.45 and d.hasGrasp:
-      d.graspedGbVerts.setLen(0); d.graspLocalOffsets.setLen(0); d.hasGrasp = false
-    if d.jawAngle < 0.25 and not d.hasGrasp:
-      s.attemptGbGrasp()
+    if d.toolMode != tm:
+      d.toolMode = tm; d.toolFired = false; d.squeezeFrames = 0
+      d.wasOpenBeforeClose = d.cmdJawAngle > 0.45
+    if d.cmdJawAngle > 0.50:
+      d.toolFired = false; d.squeezeFrames = 0
+      d.wasOpenBeforeClose = true
+    elif d.cmdJawAngle < 0.35:
+      inc d.squeezeFrames
+    else:
+      d.squeezeFrames = 0
 
 proc step(h, nFrames: int) {.exportpy.} = sims[h].stepImpl(nFrames)
 
@@ -643,11 +744,16 @@ proc get_droplets(h: int): (seq[float64], seq[int32]) {.exportpy.} =
 proc get_instrument(h, arm: int): (array[20, float64], int32, int32) {.exportpy.} =
   template d: Instrument = sims[h].inst[arm]
   let tip = d.tipWorld(); let back = d.shaftBackWorld()
+  let hasGrasp = d.grasp.active and d.grasp.organId == int32(orgGallbladder)
   ([
     d.pos.x, d.pos.y, d.pos.z, d.quat.x, d.quat.y, d.quat.z, d.quat.w,
     tip.x, tip.y, tip.z, back.x, back.y, back.z,
     d.force.x, d.force.y, d.force.z, d.torque.x, d.torque.y, d.torque.z, d.jawAngle,
-  ], ord(d.toolMode).int32, ord(d.hasGrasp).int32)
+  ], ord(d.toolMode).int32, ord(hasGrasp).int32)
+
+proc get_jaw_state(h, arm: int): (array[16, float64], array[3, int32]) {.exportpy.} =
+  template d: Instrument = sims[h].inst[arm]
+  packJawState(d.lastGeom, d.grasp, d.pinchForce)
 
 proc get_gb_com(h: int): array[6, float64] {.exportpy.} =
   let s = sims[h]; let c = s.gbCurrentCom()
@@ -657,7 +763,7 @@ proc get_gb_com(h: int): array[6, float64] {.exportpy.} =
     nk = nk / float64(s.gbNeckVerts.len)
   [c.x, c.y, c.z, nk.x, nk.y, nk.z]
 
-proc get_telemetry(h: int): (array[6, float64], array[16, int32]) {.exportpy.} =
+proc get_telemetry(h: int): (array[9, float64], array[19, int32]) {.exportpy.} =
   let s = sims[h]
   var calotIntact, calotTotal, bedIntact, bedTotal, ductClips, arteryClips: int32
   for f in s.fibers:
@@ -673,19 +779,24 @@ proc get_telemetry(h: int): (array[6, float64], array[16, int32]) {.exportpy.} =
   let ductClean = ord(s.vessels[vCysticDuct].cleanlyDivided).int32
   let artClean = ord(s.vessels[vCysticArtery].cleanlyDivided).int32
   let cbdInj = ord(s.cbdInjured).int32
+  let leftGbGrasp = ord(s.inst[0].grasp.active and s.inst[0].grasp.organId == int32(orgGallbladder)).int32
   let complete = ord(
     ductClean == 1 and artClean == 1 and bedIntact == 0 and cbdInj == 0 and
     s.bloodLossMl < 1e-6 and s.bileLeakMl < 1e-6 and extr >= 14.0
   ).int32
   (
-    [s.simTime, s.bloodLossMl, s.bileLeakMl, s.maxGbStress, retr, extr],
+    [
+      s.simTime, s.bloodLossMl, s.bileLeakMl, s.maxGbStress, retr, extr,
+      s.liverPeakStress, s.inst[0].grasp.slipDistMm, norm(s.inst[1].force),
+    ],
     [
       calotIntact, calotTotal, bedIntact, bedTotal,
       ductClips, arteryClips,
       ord(s.vessels[vCysticDuct].cutSegIdx >= 0).int32,
       ord(s.vessels[vCysticArtery].cutSegIdx >= 0).int32,
       ductClean, artClean, cbdInj, s.tissueTears.int32,
-      ord(s.inst[0].hasGrasp).int32, ord(s.inst[1].toolMode).int32,
+      leftGbGrasp, ord(s.inst[1].toolMode).int32,
       ord(calotIntact <= 1 and retr >= 3.0).int32, complete,
+      s.inst[0].grasp.slipEvents.int32, s.toolCollisions.int32, s.dissectSpreadBreaks.int32,
     ],
   )

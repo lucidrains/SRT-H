@@ -88,19 +88,26 @@ def add_instrument_primitives(
     collar_col: tuple[int, int, int],
     jaw_col: tuple[int, int, int],
     quat_rotate_fn,
+    jaw_state: dict | None = None,
 ):
     pos, quat, tip, back, jaw = d['pos'], d['quat'], d['tip'], d['back'], d['jaw']
     collar = pos - quat_rotate_fn(quat, np.array([0.0, 0.0, 0.014]))
-    spread = (0.0008 + 0.0042 * jaw) * quat_rotate_fn(quat, np.array([0.0, 1.0, 0.0]))
-    ui, vi, zi, _ = project_points(np.vstack([back, collar, pos, tip + spread, tip - spread]), cam)
-    pt = lambda k: (float(ui[k]), float(vi[k]))
+    if jaw_state is not None and 'u_tip' in jaw_state:
+        u_base, u_tip, l_base, l_tip, jaw_rad = jaw_state['u_base'], jaw_state['u_tip'], jaw_state['l_base'], jaw_state['l_tip'], 0.0020
+    else:
+        spread = (0.0008 + 0.0042 * jaw) * quat_rotate_fn(quat, np.array([0.0, 1.0, 0.0]))
+        u_base, u_tip, l_base, l_tip, jaw_rad = pos, tip + spread, pos, tip - spread, 0.0022
 
-    for a, b, rad, c_dk, c_hi, z_off in (
+    ui, vi, zi, _ = project_points(np.vstack([back, collar, pos, u_tip, l_tip, u_base, l_base]), cam)
+    pt = lambda k: (float(ui[k]), float(vi[k]))
+    segs = (
         (0, 1, 0.0044, (52, 58, 68), (146, 156, 170), 0.0),
         (1, 2, 0.0048, (40, 46, 56), collar_col, 0.0),
-        (2, 3, 0.0022, (64, 70, 82), jaw_col, -0.0003),
-        (2, 4, 0.0022, (64, 70, 82), jaw_col, -0.0003),
-    ):
+        (5, 3, jaw_rad, (64, 70, 82), jaw_col, -0.0003),
+        (6, 4, jaw_rad, (64, 70, 82), jaw_col, -0.0003),
+    )
+
+    for a, b, rad, c_dk, c_hi, z_off in segs:
         zc = 0.5 * float(zi[a] + zi[b])
         if zc > 0.004:
             items.append((zc + z_off, 'tube', (pt(a), pt(b), c_dk, c_hi, max(2, int(round(rad * focal / zc))))))

@@ -19,6 +19,7 @@ import pytest
 import torch
 
 from SRT_H.SRT_H import ACT
+from SRT_H.envs.common import quat_rotate
 from SRT_H.envs.suturing import (
     SutureConfig,
     SutureSim,
@@ -284,3 +285,57 @@ def test_6_closed_loop_knot_teacher_and_hierarchical_srt_rollout():
     assert rollout['steps'] == 20
     assert len(rollout['pred_phases']) == 20
     assert all(0 <= p < len(KNOT_TIE_PHASES) for p in rollout['pred_phases'])
+
+
+def test_7_driver_tissue_contact_lip_contact_and_tool_clash():
+    """Verify articulated 3-capsule needle drivers physically indent wound tissue with 3D wrenches,
+    acquire compliant multi-station tissue pinch grasps, and collide metallically with each other."""
+    env = SuturingEnv(task = 'needle_drive', randomize_scale = 0.0, max_steps = 120)
+    sim = env.sim
+
+    # 1. open jaw capsule separation & downward driver indentation on left wound lip
+    env.reset(seed = 0)
+    j_open = sim.jaw_state(0)
+    assert float(np.linalg.norm(j_open['u_tip'] - j_open['l_tip'])) > 0.004
+
+    verts0, _, _ = sim.tissue_mesh()
+    q_l, q_r, p_r = env._driver_quat[0].copy(), env._driver_quat[1].copy(), env._driver_pos[1].copy()
+    p0 = env._driver_pos[0].copy()
+    p_des = np.array([-0.010, 0.0, 0.0080]) - quat_rotate(q_l, np.array([0.0, 0.0, 0.012]))
+    peak_fz, peak_trq = 0.0, 0.0
+    for k in range(1, 18):
+        a = k / 17.0
+        env.step(env.compute_relative_action((p0 * (1 - a) + p_des * a, q_l, 0.0), (p_r, q_r, 0.0)))
+        d0 = sim.driver_state(0)
+        peak_fz = max(peak_fz, float(d0['force'][2]))
+        peak_trq = max(peak_trq, float(np.linalg.norm(d0['torque'])))
+    verts1, _, _ = sim.tissue_mesh()
+    assert peak_fz > 0.05 and peak_trq > 0.0 and float(np.min(verts1[:, 2] - verts0[:, 2])) < -0.0005
+
+    # 2. open-jaw bite on wound lip acquires compliant multi-station tissue pinch grasp
+    env.reset(seed = 0)
+    q_l, q_r, p_r = env._driver_quat[0].copy(), env._driver_quat[1].copy(), env._driver_pos[1].copy()
+    p0 = env._driver_pos[0].copy()
+    p_des = np.array([-0.006, 0.0, 0.0085]) - quat_rotate(q_l, np.array([0.0, 0.0, 0.0085]))
+    for k in range(1, 16):
+        a = k / 15.0
+        env.step(env.compute_relative_action((p0 * (1 - a) + p_des * a, q_l, 1.0), (p_r, q_r, 0.0)))
+    for _ in range(5):
+        env.step(env.compute_relative_action((p_des, q_l, 0.0), (p_r, q_r, 0.0)))
+    j0 = sim.jaw_state(0)
+    assert j0['active_anchors'] >= 1 and j0['clamp_force'] > 0.1
+    assert float(np.linalg.norm(j0['u_tip'] - j0['l_tip'])) > 0.0020
+
+    # 3. bimanual needle-driver metallic collision produces opposing forces
+    env.reset(seed = 0)
+    q_l, q_r = env._driver_quat[0].copy(), env._driver_quat[1].copy()
+    p_mid = 0.5 * (env._driver_pos[0] + env._driver_pos[1])
+    had_opposing = False
+    for _ in range(20):
+        steps_lr = [p_mid - p for p in env._driver_pos]
+        steps_lr = [d * min(1.0, 0.003 / max(float(np.linalg.norm(d)), 1e-9)) for d in steps_lr]
+        env.step(env.compute_relative_action((env._driver_pos[0] + steps_lr[0], q_l, 0.0), (env._driver_pos[1] + steps_lr[1], q_r, 0.0)))
+        f0, f1 = sim.driver_state(0)['force'], sim.driver_state(1)['force']
+        if np.linalg.norm(f0) > 0.1 and np.linalg.norm(f1) > 0.1 and float(np.dot(f0, f1)) < 0.0:
+            had_opposing = True
+    assert sim.telemetry()['tool_collisions'] >= 1 and had_opposing

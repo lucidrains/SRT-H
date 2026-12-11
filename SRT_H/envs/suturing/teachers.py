@@ -279,12 +279,21 @@ def run_curved_needle_suture_demo(
 
     R_n, ang_n = 0.009, 0.75 * np.pi
     q_xz = quat_from_axis_angle([1, 0, 0], -np.pi / 2.0)
+    # overhead needle-driver frames (shafts exit up & anterior into -y/+z, clear of tissue)
+    q_drv_r_base = quat_from_axis_angle([1, 0, 0], -np.deg2rad(135.0))
+    q_drv_l_base = quat_from_axis_angle([1, 0, 0], -np.deg2rad(45.0))
     com_off = np.array([R_n * np.sin(0.5 * ang_n) / (0.5 * ang_n), 0.0, 0.0])
     center_arc = np.array([0.0, 0.0, 0.014])
 
     def needle_pose(roll_rad: float, shift: np.ndarray = np.zeros(3)):
         q = quat_mul(quat_from_axis_angle([0, 1, 0], roll_rad), q_xz)
         return center_arc + shift + quat_rotate(q, com_off), q
+
+    def driver_r_quat(roll_rad: float):
+        return quat_mul(quat_from_axis_angle([0, 1, 0], roll_rad), q_drv_r_base)
+
+    def driver_l_quat(roll_rad: float):
+        return quat_mul(quat_from_axis_angle([0, 1, 0], roll_rad), q_drv_l_base)
 
     loc_at = lambda frac: np.array([R_n * np.cos(0.5 * ang_n - frac * ang_n), R_n * np.sin(0.5 * ang_n - frac * ang_n), 0.0]) - com_off
     loc_g, loc_tip = loc_at(0.7), loc_at(0.15)
@@ -294,12 +303,13 @@ def run_curved_needle_suture_demo(
     gap_init = sim.wound_gap()
 
     p0, q0 = needle_pose(np.deg2rad(-70))
+    qr0 = driver_r_quat(np.deg2rad(-70))
     sim.init_needle(p0, q0, radius = R_n, angle = ang_n, mass = 0.001, swage_to_suture = True)
     sw = sim.needle_arc_points(16)[-1]
     sim.init_suture(np.column_stack([np.linspace(sw[0], sw[0] + 0.075, 48), np.full(48, sw[1]), np.linspace(sw[2], sw[2] + 0.005, 48)]))
 
-    q_l0, p_l0 = quat_from_axis_angle([0, 1, 0], np.deg2rad(145)), np.array([-0.024, -0.006, 0.026])
-    env._set_driver_immediate(1, p0 + quat_rotate(q0, loc_g) - quat_rotate(q0, np.array([0.0, 0.0, 0.012])), q0, 0.0)
+    q_l0, p_l0 = quat_from_axis_angle([1, 0, 0], -np.deg2rad(145.0)), np.array([-0.024, -0.014, 0.032])
+    env._set_driver_immediate(1, p0 + quat_rotate(q0, loc_g) - quat_rotate(qr0, np.array([0.0, 0.0, 0.012])), qr0, 0.0)
     env._set_driver_immediate(0, p_l0, q_l0, 1.0)
     sim.attach_driver_needle(1, 0.7)
 
@@ -322,9 +332,10 @@ def run_curved_needle_suture_demo(
     for roll_deg in np.linspace(-70.0, 95.0, 95):
         shift = np.array([0.0, 0.018 * ((roll_deg + 15.0) / 110.0), 0.0]) if (bad_sideways_tear and roll_deg > -15.0) else np.zeros(3)
         pt, qt = needle_pose(np.deg2rad(roll_deg), shift = shift)
-        pr = pt + quat_rotate(qt, loc_g) - quat_rotate(qt, np.array([0.0, 0.0, 0.012]))
+        qrt = driver_r_quat(np.deg2rad(roll_deg))
+        pr = pt + quat_rotate(qt, loc_g) - quat_rotate(qrt, np.array([0.0, 0.0, 0.012]))
         ph = 'sideways yank' if (bad_sideways_tear and roll_deg > -15) else ('drive right lip' if roll_deg < 10 else 'pierce left lip')
-        step_log(p_l0, q_l0, 1.0, pr, qt, 0.0, ph)
+        step_log(p_l0, q_l0, 1.0, pr, qrt, 0.0, ph)
 
     if bad_sideways_tear:
         return sim, RolloutRecord(states, tactiles, actions, phases, frames, {
@@ -334,21 +345,23 @@ def run_curved_needle_suture_demo(
         })
 
     p_cur, q_cur = needle_pose(np.deg2rad(95.0))
-    pl_grab = p_cur + quat_rotate(q_cur, loc_tip) - quat_rotate(q_cur, np.array([0.0, 0.0, 0.012]))
+    ql_grab = driver_l_quat(np.deg2rad(95.0))
+    pl_grab = p_cur + quat_rotate(q_cur, loc_tip) - quat_rotate(ql_grab, np.array([0.0, 0.0, 0.012]))
     for k in range(16):
         a = (k + 1) / 16.0
-        step_log(p_l0 * (1 - a) + pl_grab * a, q_cur, 1.0, env._driver_pos[1].copy(), env._driver_quat[1].copy(), 0.0, 'approach exiting tip')
+        step_log(p_l0 * (1 - a) + pl_grab * a, ql_grab, 1.0, env._driver_pos[1].copy(), env._driver_quat[1].copy(), 0.0, 'approach exiting tip')
 
     env.set_driver_world_target(1, env._driver_pos[1].copy(), env._driver_quat[1].copy(), 1.0)
-    env._set_driver_immediate(0, pl_grab, q_cur, 0.0)
+    env._set_driver_immediate(0, pl_grab, ql_grab, 0.0)
     sim.attach_driver_needle(0, 0.15)
-    step_log(pl_grab, q_cur, 0.0, env._driver_pos[1].copy(), env._driver_quat[1].copy(), 1.0, 'handover needle')
+    step_log(pl_grab, ql_grab, 0.0, env._driver_pos[1].copy(), env._driver_quat[1].copy(), 1.0, 'handover needle')
 
-    p_r_park = np.array([+0.028, -0.004, 0.024])
+    p_r_park = np.array([+0.032, -0.016, 0.032])
     for roll_deg in np.linspace(95.0, 210.0, 50):
         pt, qt = needle_pose(np.deg2rad(roll_deg))
-        pl = pt + quat_rotate(qt, loc_tip) - quat_rotate(qt, np.array([0.0, 0.0, 0.012]))
-        step_log(pl, qt, 0.0, env._driver_pos[1] * 0.90 + p_r_park * 0.10, env._driver_quat[1].copy(), 1.0, 'roll needle out')
+        qlt = driver_l_quat(np.deg2rad(roll_deg))
+        pl = pt + quat_rotate(qt, loc_tip) - quat_rotate(qlt, np.array([0.0, 0.0, 0.012]))
+        step_log(pl, qlt, 0.0, env._driver_pos[1] * 0.90 + p_r_park * 0.10, env._driver_quat[1].copy(), 1.0, 'roll needle out')
 
     p_l_pull, q_l_pull = env._driver_pos[0].copy(), env._driver_quat[0].copy()
     for _ in range(32):

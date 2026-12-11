@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from SRT_H.envs.common import quat_normalize
+from SRT_H.envs.common import quat_normalize, unpack_jaw_state
 
 TOOL_DISSECTOR = 0
 TOOL_CLIP_APPLIER = 1
@@ -153,6 +153,9 @@ class CholeSim:
             'has_grasp': bool(has_grasp),
         }
 
+    def jaw_state(self, arm: int) -> dict:
+        return unpack_jaw_state(*self._core.get_jaw_state(self._handle, int(arm)))
+
     def gb_com_and_neck(self) -> tuple[np.ndarray, np.ndarray]:
         arr = np.asarray(self._core.get_gb_com(self._handle), dtype = np.float64)
         return arr[0:3].copy(), arr[3:6].copy()
@@ -166,6 +169,9 @@ class CholeSim:
             'max_gb_stress': float(out_f[3]),
             'gb_retraction_mm': float(out_f[4]),
             'gb_extraction_mm': float(out_f[5]),
+            'liver_peak_stress': float(out_f[6]),
+            'grasp_slip_mm': float(out_f[7]),
+            'right_contact_force': float(out_f[8]),
             'calot_fibers_intact': int(out_i[0]),
             'calot_fibers_total': int(out_i[1]),
             'bed_fibers_intact': int(out_i[2]),
@@ -182,4 +188,7 @@ class CholeSim:
             'right_tool': int(out_i[13]),
             'critical_view_achieved': bool(out_i[14]),
             'procedure_complete': bool(out_i[15]),
+            'grasp_slip_events': int(out_i[16]),
+            'tool_collisions': int(out_i[17]),
+            'dissect_spread_breaks': int(out_i[18]),
         }

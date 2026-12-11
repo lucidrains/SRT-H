@@ -146,23 +146,83 @@ func closestPointsSegments*(p1, q1, p2, q2: Vec3, s, t: var float64, c1, c2: var
   c1 = p1 + d1 * s
   c2 = p2 + d2 * t
 
-func closestPointTriangle*(p, a, b, c: Vec3): Vec3 =
+func closestPointTriangleBary*(p, a, b, c: Vec3, bw: var array[3, float64]): Vec3 =
   let ab = b - a; let ac = c - a; let ap = p - a
   let d1 = dot(ab, ap); let d2 = dot(ac, ap)
-  if d1 <= 0.0 and d2 <= 0.0: return a
+  if d1 <= 0.0 and d2 <= 0.0:
+    bw = [1.0, 0.0, 0.0]; return a
   let bp = p - b; let d3 = dot(ab, bp); let d4 = dot(ac, bp)
-  if d3 >= 0.0 and d4 <= d3: return b
+  if d3 >= 0.0 and d4 <= d3:
+    bw = [0.0, 1.0, 0.0]; return b
   let vc = d1 * d4 - d3 * d2
-  if vc <= 0.0 and d1 >= 0.0 and d3 <= 0.0: return a + ab * (d1 / (d1 - d3))
+  if vc <= 0.0 and d1 >= 0.0 and d3 <= 0.0:
+    let v = d1 / (d1 - d3)
+    bw = [1.0 - v, v, 0.0]; return a + ab * v
   let cp = p - c; let d5 = dot(ab, cp); let d6 = dot(ac, cp)
-  if d6 >= 0.0 and d5 <= d6: return c
+  if d6 >= 0.0 and d5 <= d6:
+    bw = [0.0, 0.0, 1.0]; return c
   let vb = d5 * d2 - d1 * d6
-  if vb <= 0.0 and d2 >= 0.0 and d6 <= 0.0: return a + ac * (d2 / (d2 - d6))
+  if vb <= 0.0 and d2 >= 0.0 and d6 <= 0.0:
+    let w = d2 / (d2 - d6)
+    bw = [1.0 - w, 0.0, w]; return a + ac * w
   let va = d3 * d6 - d5 * d4
   if va <= 0.0 and (d4 - d3) >= 0.0 and (d5 - d6) >= 0.0:
-    return b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)))
+    let w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+    bw = [0.0, 1.0 - w, w]; return b + (c - b) * w
   let inv = 1.0 / (va + vb + vc)
-  a + ab * (vb * inv) + ac * (vc * inv)
+  let v = vb * inv; let w = vc * inv
+  bw = [1.0 - v - w, v, w]
+  a + ab * v + ac * w
+
+func closestPointTriangle*(p, a, b, c: Vec3): Vec3 =
+  var bw: array[3, float64]
+  closestPointTriangleBary(p, a, b, c, bw)
+
+func closestPointsSegTriangle*(
+  p0, p1, a, b, c: Vec3,
+  segU: var float64, cSeg, cTri: var Vec3, bw: var array[3, float64]
+) =
+  ## Exact closest points between line segment (p0, p1) and triangle (a, b, c).
+  let d = p1 - p0
+  let ab = b - a; let ac = c - a
+  let n = cross(ab, ac)
+  let n2 = norm2(n)
+
+  # 1. Check direct interior intersection (distance = 0)
+  if n2 > 1e-24:
+    let denom = dot(d, n)
+    if abs(denom) > 1e-14:
+      let t = dot(a - p0, n) / denom
+      if t >= 0.0 and t <= 1.0:
+        let q = p0 + d * t
+        let e0 = cross(b - a, q - a)
+        let e1 = cross(c - b, q - b)
+        let e2 = cross(a - c, q - c)
+        if dot(e0, n) >= -1e-16 and dot(e1, n) >= -1e-16 and dot(e2, n) >= -1e-16:
+          let invN2 = 1.0 / n2
+          let w0 = clamp(dot(e1, n) * invN2, 0.0, 1.0)
+          let w1 = clamp(dot(e2, n) * invN2, 0.0, 1.0)
+          let w2 = max(0.0, 1.0 - w0 - w1)
+          let ws = w0 + w1 + w2
+          bw = if ws > 1e-14: [w0 / ws, w1 / ws, w2 / ws] else: [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0]
+          segU = t; cSeg = q; cTri = q
+          return
+
+  # 2. boundary candidates: segment endpoints vs triangle, then segment vs 3 triangle edges
+  var bestD2 = 1e30
+  var bwCand: array[3, float64]
+  template tryCand(uCand: float64, csCand, ctCand: Vec3, bwVal: array[3, float64]) =
+    let d2 = norm2(csCand - ctCand)
+    if d2 < bestD2:
+      bestD2 = d2; segU = uCand; cSeg = csCand; cTri = ctCand; bw = bwVal
+
+  tryCand(0.0, p0, closestPointTriangleBary(p0, a, b, c, bwCand), bwCand)
+  tryCand(1.0, p1, closestPointTriangleBary(p1, a, b, c, bwCand), bwCand)
+
+  var s, t: float64; var cs, ct: Vec3
+  closestPointsSegments(p0, p1, a, b, s, t, cs, ct); tryCand(s, cs, ct, [1.0 - t, t, 0.0])
+  closestPointsSegments(p0, p1, b, c, s, t, cs, ct); tryCand(s, cs, ct, [0.0, 1.0 - t, t])
+  closestPointsSegments(p0, p1, c, a, s, t, cs, ct); tryCand(s, cs, ct, [t, 0.0, 1.0 - t])
 
 func tetBarycentric*(p, a, b, c, d: Vec3, w: var array[4, float64]): bool =
   let m = mat3(b - a, c - a, d - a)
@@ -175,6 +235,11 @@ func triAabbContains*(p, a, b, c: Vec3, pad: float64): bool =
   p.x >= min3(a.x, b.x, c.x) - pad and p.x <= max3(a.x, b.x, c.x) + pad and
   p.y >= min3(a.y, b.y, c.y) - pad and p.y <= max3(a.y, b.y, c.y) + pad and
   p.z >= min3(a.z, b.z, c.z) - pad and p.z <= max3(a.z, b.z, c.z) + pad
+
+func segTriAabbOverlap*(p0, p1, a, b, c: Vec3, pad: float64): bool =
+  max(p0.x, p1.x) + pad >= min3(a.x, b.x, c.x) and min(p0.x, p1.x) - pad <= max3(a.x, b.x, c.x) and
+  max(p0.y, p1.y) + pad >= min3(a.y, b.y, c.y) and min(p0.y, p1.y) - pad <= max3(a.y, b.y, c.y) and
+  max(p0.z, p1.z) + pad >= min3(a.z, b.z, c.z) and min(p0.z, p1.z) - pad <= max3(a.z, b.z, c.z)
 
 {.pop.}
 

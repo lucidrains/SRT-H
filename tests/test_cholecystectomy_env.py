@@ -21,6 +21,7 @@ from SRT_H.envs import (
     CHOLE_PHASES,
     CholecystectomyEnv,
     TOOL_CLIP_APPLIER,
+    TOOL_DISSECTOR,
     TOOL_SCISSORS,
     collect_chole_demo,
     make_env,
@@ -32,8 +33,12 @@ from SRT_H.envs.common import (
     build_demo_dataset,
     build_orthogonal_command_embeds,
     build_srt_policy,
+    quat_from_axis_angle,
+    quat_mul,
+    quat_nlerp,
     quat_rotate,
     train_srt_policy,
+    vessel_jaw_quat,
 )
 
 
@@ -161,3 +166,97 @@ def test_4_determinism_speed_and_hierarchical_srt_integration():
     assert res['steps'] == 24
     assert len(res['pred_phases']) == 24
     assert all(0 <= p < len(CHOLE_PHASES) for p in res['pred_phases'])
+
+
+def test_5_articulated_jaw_mechanics_and_contact_physics():
+    """Verify open-before-close gating, cross-vessel alignment, compliant pinch + slip,
+    Maryland jaw-spreading dissection, and bimanual tool-tool collision."""
+    def move_to(env, pl, ql, jl, pr, qr, jr, steps, tool):
+        pl0, pr0 = env._inst_pos[0].copy(), env._inst_pos[1].copy()
+        ql0, qr0 = env._inst_quat[0].copy(), env._inst_quat[1].copy()
+        info, peak_rf, peak_rt = {}, 0.0, 0.0
+        for k in range(1, steps + 1):
+            a = k / steps
+            act = env.compute_relative_action(
+                (pl0 * (1 - a) + pl * a, quat_nlerp(ql0, ql, a), jl),
+                (pr0 * (1 - a) + pr * a, quat_nlerp(qr0, qr, a), jr),
+            )
+            _, _, _, _, info = env.step(act, right_tool = tool)
+            d1 = env.sim.instrument_state(1)
+            peak_rf = max(peak_rf, float(np.linalg.norm(d1['force'])))
+            peak_rt = max(peak_rt, float(np.linalg.norm(d1['torque'])))
+        return info, peak_rf, peak_rt
+
+    def straddle_duct(env, q_r, open_approach: bool):
+        p_l, q_l = env._inst_pos[0].copy(), env._inst_quat[0].copy()
+        fwd = quat_rotate(q_r, np.array([0.0, 0.0, 1.0]))
+        bite = fwd * 0.0080
+        tgt = env.sim.vessel_state(1)['pos'][7].copy()
+        j_app = 1.0 if open_approach else 0.0
+        move_to(env, p_l, q_l, 1.0, (tgt - fwd * 0.010) - bite, q_r, j_app, 10, TOOL_CLIP_APPLIER)
+        info, rf_app, _ = move_to(env, p_l, q_l, 1.0, tgt - bite, q_r, j_app, 8, TOOL_CLIP_APPLIER)
+        if not open_approach:
+            return info, rf_app, 0.0
+        live = env.sim.vessel_state(1)['pos'][7].copy()
+        return move_to(env, p_l, q_l, 1.0, live - bite, q_r, 0.0, 6, TOOL_CLIP_APPLIER)
+
+    env = CholecystectomyEnv(randomize_scale = 0.0, max_steps = 200)
+    sim = env.sim
+
+    # 1. open-before-close gate: closed clip applier deflects duct without clipping
+    env.reset(seed = 0)
+    q_al = vessel_jaw_quat(sim.vessel_state(1)['pos'], 7)
+    info, rf_closed, _ = straddle_duct(env, q_al, open_approach = False)
+    assert info['telemetry']['duct_clips'] == 0 and rf_closed > 0.01
+
+    # 2. cross-vessel alignment gate: 90-deg misaligned refuses; aligned crimps cleanly
+    env.reset(seed = 0)
+    q_mis = quat_mul(q_al, quat_from_axis_angle([0.0, 0.0, 1.0], np.pi / 2.0))
+    info, _, _ = straddle_duct(env, q_mis, open_approach = True)
+    assert info['telemetry']['duct_clips'] == 0
+
+    env.reset(seed = 0)
+    info, rf_crimp, rt_crimp = straddle_duct(env, q_al, open_approach = True)
+    assert info['telemetry']['duct_clips'] == 1 and rf_crimp > 0.05 and rt_crimp > 0.0
+
+    # 3. multi-station compliant pinch grasp + Coulomb slip under weak clamp
+    env.reset(seed = 0)
+    q_l, p_r, q_r = env._inst_quat[0].copy(), env._inst_pos[1].copy(), env._inst_quat[1].copy()
+    gb_com, gb_neck = sim.gb_com_and_neck()
+    gp = 0.55 * gb_neck + 0.45 * gb_com + np.array([0.0, -0.002, 0.0])
+    l_bite = quat_rotate(q_l, np.array([0.0, 0.0, 0.0085]))
+    move_to(env, gp - l_bite, q_l, 1.0, p_r, q_r, 1.0, 12, TOOL_DISSECTOR)
+    move_to(env, gp - l_bite, q_l, 0.0, p_r, q_r, 1.0, 5, TOOL_DISSECTOR)
+    j0 = sim.jaw_state(0)
+    assert j0['active_anchors'] >= 2 and j0['clamp_force'] > 0.1 and sim.instrument_state(0)['jaw'] > 0.03
+
+    info, _, _ = move_to(env, (gp + np.array([0.022, -0.010, 0.014])) - l_bite, q_l, 0.42, p_r, q_r, 1.0, 18, TOOL_DISSECTOR)
+    tel_slip = info['telemetry']
+    assert tel_slip['grasp_slip_mm'] > 0.1 or tel_slip['grasp_slip_events'] > 0 or not tel_slip['left_grasping']
+
+    # 4. Maryland jaw-spreading blunt dissection (closed insert -> open 0 -> 1 divides Calot fascia)
+    env.reset(seed = 0)
+    p_l = env._inst_pos[0].copy()
+    fibs = sim.fibers()
+    mids = fibs['ab'][fibs['intact'] & (fibs['kind'] == 0)].mean(axis = 1)
+    calot_mid = mids[len(mids) // 2]
+    r_bite = quat_rotate(q_r, np.array([0.0, 0.0, 0.0080]))
+    move_to(env, p_l, q_l, 1.0, (calot_mid + np.array([0.0, -0.009, 0.0])) - r_bite, q_r, 0.0, 10, TOOL_DISSECTOR)
+    info_before, _, _ = move_to(env, p_l, q_l, 1.0, calot_mid - r_bite, q_r, 0.0, 6, TOOL_DISSECTOR)
+    info_after, _, _ = move_to(env, p_l, q_l, 1.0, calot_mid - r_bite, q_r, 1.0, 4, TOOL_DISSECTOR)
+    assert info_after['telemetry']['dissect_spread_breaks'] >= 1
+    assert info_after['telemetry']['calot_fibers_intact'] < info_before['telemetry']['calot_fibers_intact']
+
+    # 5. tool-tool metallic collision produces opposing wrenches & increments tool_collisions
+    env.reset(seed = 0)
+    p_mid = 0.5 * (env._inst_pos[0] + env._inst_pos[1])
+    had_opposing = False
+    for _ in range(18):
+        steps_lr = [p_mid - p for p in env._inst_pos]
+        steps_lr = [d * min(1.0, 0.003 / max(float(np.linalg.norm(d)), 1e-9)) for d in steps_lr]
+        act = env.compute_relative_action((env._inst_pos[0] + steps_lr[0], q_l, 0.0), (env._inst_pos[1] + steps_lr[1], q_r, 0.0))
+        _, _, _, _, info_c = env.step(act, right_tool = TOOL_DISSECTOR)
+        f0, f1 = sim.instrument_state(0)['force'], sim.instrument_state(1)['force']
+        if np.linalg.norm(f0) > 0.1 and np.linalg.norm(f1) > 0.1 and float(np.dot(f0, f1)) < 0.0:
+            had_opposing = True
+    assert info_c['telemetry']['tool_collisions'] >= 1 and had_opposing

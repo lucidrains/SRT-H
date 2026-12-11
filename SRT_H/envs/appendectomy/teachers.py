@@ -7,7 +7,7 @@ import numpy as np
 
 from SRT_H.envs.appendectomy.engine import AppendSim, TOOL_CAUTERY, TOOL_DISSECTOR, TOOL_NAMES, TOOL_SCISSORS
 from SRT_H.envs.appendectomy.env import APPEND_PHASES, AppendectomyEnv, PHASE_TO_RIGHT_TOOL
-from SRT_H.envs.common import quat_rotate
+from SRT_H.envs.common import jaw_approach_target, quat_nlerp, quat_rotate, vessel_jaw_quat
 
 # helpers
 
@@ -34,7 +34,7 @@ class AppendDemo:
 def live_append_phase(tel: dict) -> int:
     if tel['base_cut']:
         return 10 if not tel['appendix_in_bag'] else 11
-    if not tel['left_grasping'] or (tel['window_fibers_intact'] == tel['window_fibers_total'] and tel['app_retraction_mm'] < 2.2):
+    if not tel['left_grasping'] or (tel['window_fibers_intact'] == tel['window_fibers_total'] and tel['app_retraction_mm'] < 1.8):
         return 0
     if tel['window_fibers_intact'] > 0:
         return 1
@@ -55,31 +55,33 @@ def append_expert_action(env: AppendectomyEnv, *, speed_frac: float = 0.42) -> t
     tel = sim.telemetry()
     phase = live_append_phase(tel)
     q_l, q_r = env._inst_quat[0].copy(), env._inst_quat[1].copy()
-    l_off = quat_rotate(q_l, np.array([0.0, 0.0, 0.013]))
-    r_off = quat_rotate(q_r, np.array([0.0, 0.0, 0.013]))
-    tip_l, tip_r = sim.instrument_state(0)['tip'], sim.instrument_state(1)['tip']
+    l_bite_off = quat_rotate(q_l, np.array([0.0, 0.0, 0.0085]))
+    r_bite_off = quat_rotate(q_r, np.array([0.0, 0.0, 0.0080]))
+    bite_l = env._inst_pos[0] + l_bite_off
+    bite_r = env._inst_pos[1] + r_bite_off
 
     app_com, app_tip, _ = sim.appendix_pose()
     grasp_pt = 0.55 * app_com + 0.45 * app_tip
-    hold_pt = np.array([0.034, -0.003, 0.039]) + env._anatomy_offset
+    hold_pt = np.array([0.036, -0.004, 0.041]) + env._anatomy_offset
     bag = sim.endobag_state()
 
     # left arm
 
     if phase == 0:
         tl_tgt = grasp_pt if not tel['left_grasping'] else hold_pt
-        jl = 0.0 if (tel['left_grasping'] or np.linalg.norm(tip_l - grasp_pt) < 0.0045) else 1.0
+        jl = 0.0 if (tel['left_grasping'] or np.linalg.norm(bite_l - grasp_pt) < 0.0040) else 1.0
     elif phase < 10:
         tl_tgt, jl = hold_pt, 0.0
     elif phase == 10:
-        tl_tgt = bag['interior_pos'] + (tip_l - app_com) if tel['left_grasping'] else grasp_pt
-        jl = 0.0 if (tel['left_grasping'] or np.linalg.norm(tip_l - grasp_pt) < 0.0055) else 1.0
+        tl_tgt = bag['interior_pos'] + (bite_l - app_com) if tel['left_grasping'] else grasp_pt
+        jl = 0.0 if (tel['left_grasping'] or np.linalg.norm(bite_l - grasp_pt) < 0.0045) else 1.0
     else:
-        tl_tgt, jl = bag['mouth_pos'] + np.array([-0.016, -0.012, -0.010]), 1.0
+        # withdraw left grasper clear of bag drawstring tab
+        tl_tgt, jl = bag['mouth_pos'] + np.array([+0.022, -0.018, -0.018]), 1.0
 
     # right arm
 
-    tr_tgt, jr = tip_r.copy(), 1.0
+    tr_tgt, jr, q_r_des = bite_r.copy(), 1.0, q_r.copy()
     if phase == 0:
         tr_tgt = np.array([-0.004, -0.016, 0.015]) + env._anatomy_offset
     elif phase in (1, 5):
@@ -88,27 +90,33 @@ def append_expert_action(env: AppendectomyEnv, *, speed_frac: float = 0.42) -> t
         if np.any(mask):
             mids = fibs['ab'][mask].mean(axis = 1)
             tr_tgt = mids[int(np.argmin(mids[:, 0]))]
-            jr = 0.0 if np.linalg.norm(tip_r - tr_tgt) < (0.0065 if phase == 1 else 0.018) else 1.0
+            if phase == 1:
+                # maryland blunt dissection: insert closed, spread open (0 -> 1) across fascia
+                near = np.linalg.norm(bite_r - tr_tgt) < 0.0055
+                jr = 1.0 if (near and (env._step_count % 4 >= 2)) else 0.0
+            else:
+                # scissor tips for mesoappendix leaf fibers; stay open until close to avoid early base clip
+                r_bite_off = quat_rotate(q_r, np.array([0.0, 0.0, 0.0110]))
+                tip_r = env._inst_pos[1] + r_bite_off
+                if float(np.linalg.norm(tip_r - tr_tgt)) > 0.0055:
+                    tr_tgt = np.array([tr_tgt[0], tr_tgt[1] - 0.007, tr_tgt[2] - 0.003]) if (tip_r[0] < 0.010 and tip_r[1] > tr_tgt[1] - 0.005) else tr_tgt
+                    jr = 1.0
+                else:
+                    jr = 0.0
     elif phase in (2, 3, 4, 6, 7, 8, 9):
-        pts = sim.vessel_state(2 if phase <= 4 else 1)['pos']
-        if phase == 4:
-            tgt = 0.5 * (pts[8] + pts[9])
-        elif phase == 9:
-            tgt = 0.5 * (pts[9] + pts[10])
-        else:
-            tgt = pts[{2: 5, 3: 11, 6: 4, 7: 7, 8: 12}[phase]]
-        if float(np.linalg.norm(tip_r - tgt)) > 0.0040:
-            needs_clear = abs(tip_r[0] - tgt[0]) > 0.0045 and tip_r[1] > tgt[1] - 0.005
-            tr_tgt = np.array([tgt[0], tgt[1] - 0.008, tgt[2] - 0.002]) if needs_clear else tgt
-            jr = 1.0
-        else:
-            tr_tgt, jr = tgt, 0.0
+        vid = 2 if phase <= 4 else 1
+        pts = sim.vessel_state(vid)['pos']
+        node_i = 8 if phase == 4 else (9 if phase == 9 else {2: 6, 3: 11, 6: 4, 7: 7, 8: 12}[phase])
+        q_r_des = vessel_jaw_quat(pts, node_i)
+        bite_depth = 0.0085 if phase in (2, 3) else 0.0080
+        tgt = 0.5 * (pts[8] + pts[9]) if phase == 4 else (0.5 * (pts[9] + pts[10]) if phase == 9 else pts[node_i])
+        tr_tgt, jr, r_bite_off = jaw_approach_target(env._inst_pos[1], q_r, tgt, q_r_des, bite_depth = bite_depth)
     elif phase == 10:
-        tr_tgt, jr = bag['tab_pos'] + np.array([-0.006, -0.010, -0.006]), 1.0
+        tr_tgt, jr = bag['tab_pos'] + np.array([-0.010, -0.014, -0.008]), 1.0
     else:
         tab = bag['tab_pos']
         if not tel['right_grasping_bag']:
-            tr_tgt, jr = tab, 0.0 if np.linalg.norm(tip_r - tab) < 0.005 else 1.0
+            tr_tgt, jr = tab, 0.0 if np.linalg.norm(bite_r - tab) < 0.0045 else 1.0
         elif not tel['bag_closed']:
             tr_tgt, jr = tab, 0.0
         else:
@@ -122,8 +130,8 @@ def append_expert_action(env: AppendectomyEnv, *, speed_frac: float = 0.42) -> t
         return cur + d * (max_step / dn) if dn > max_step else des
 
     return env.compute_relative_action(
-        (clamp_step(env._inst_pos[0], tl_tgt - l_off), q_l, jl),
-        (clamp_step(env._inst_pos[1], tr_tgt - r_off), q_r, jr),
+        (clamp_step(env._inst_pos[0], tl_tgt - l_bite_off), q_l, jl),
+        (clamp_step(env._inst_pos[1], tr_tgt - r_bite_off), quat_nlerp(q_r, q_r_des, 0.5), jr),
     ), phase
 
 def collect_append_demo(
@@ -188,60 +196,68 @@ def collect_append_demo(
 
 # safety & hemostasis demos
 
-def _setup_elevated_env(seed: int = 0, max_steps: int = 220):
+def _setup_elevated_env(seed: int = 0, max_steps: int = 240):
     env = AppendectomyEnv(randomize_scale = 0.0, max_steps = max_steps)
     env.reset(seed = seed)
     sim = env.sim
-    q_l, q_r = env._inst_quat[0].copy(), env._inst_quat[1].copy()
-    l_off = quat_rotate(q_l, np.array([0.0, 0.0, 0.013]))
-    r_off = quat_rotate(q_r, np.array([0.0, 0.0, 0.013]))
+    q_l = env._inst_quat[0].copy()
+    l_bite_off = quat_rotate(q_l, np.array([0.0, 0.0, 0.0085]))
 
-    def move(pl, jl, pr, jr, n, tool = TOOL_SCISSORS):
+    def move(pl, jl, pr, jr, n, tool = TOOL_SCISSORS, qr = None):
         p0, r0 = env._inst_pos[0].copy(), env._inst_pos[1].copy()
+        qr0 = env._inst_quat[1].copy()
+        qr1 = qr0 if qr is None else qr
         for k in range(1, n + 1):
             a = k / n
-            act = env.compute_relative_action((p0 * (1 - a) + pl * a, q_l, jl), (r0 * (1 - a) + pr * a, q_r, jr))
+            act = env.compute_relative_action((p0 * (1 - a) + pl * a, q_l, jl), (r0 * (1 - a) + pr * a, quat_nlerp(qr0, qr1, a), jr))
             env.step(act, right_tool = tool)
 
     app_com, app_tip, _ = sim.appendix_pose()
     grasp_pt = 0.55 * app_com + 0.45 * app_tip
-    p_l = grasp_pt - l_off
-    p_l_ret = (grasp_pt + np.array([0.002, -0.004, 0.006])) - l_off
+    p_l = grasp_pt - l_bite_off
+    p_l_ret = (grasp_pt + np.array([0.002, -0.004, 0.006])) - l_bite_off
 
     move(p_l, 1.0, env._inst_pos[1].copy(), 1.0, 10, TOOL_DISSECTOR)
-    move(p_l, 0.0, env._inst_pos[1].copy(), 1.0, 4, TOOL_DISSECTOR)
+    move(p_l, 0.0, env._inst_pos[1].copy(), 1.0, 5, TOOL_DISSECTOR)
     move(p_l_ret, 0.0, env._inst_pos[1].copy(), 1.0, 10, TOOL_DISSECTOR)
-    return env, sim, p_l_ret, r_off, move
+    return env, sim, p_l_ret, move
+
+def _cut_vessel_mid(sim: AppendSim, p_l_ret: np.ndarray, move, vid: int, close_steps: int, retract_steps: int):
+    pts = sim.vessel_state(vid)['pos']
+    q_al = vessel_jaw_quat(pts, 8)
+    fwd = quat_rotate(q_al, np.array([0.0, 0.0, 1.0]))
+    r_off = fwd * 0.0080
+    cut_pt = 0.5 * (pts[8] + pts[9])
+    move(p_l_ret, 0.0, (cut_pt - fwd * 0.009) - r_off, 1.0, 8, TOOL_SCISSORS, qr = q_al)
+    move(p_l_ret, 0.0, cut_pt - r_off, 1.0, 6, TOOL_SCISSORS, qr = q_al)
+    move(p_l_ret, 0.0, cut_pt - r_off, 0.0, close_steps, TOOL_SCISSORS, qr = q_al)
+    move(p_l_ret, 0.0, (cut_pt - fwd * 0.010) - r_off, 1.0, retract_steps, TOOL_SCISSORS, qr = q_al)
 
 def run_unsafe_append_demo(*, cut_artery: bool = True, cut_base: bool = True, seed: int = 0) -> tuple[AppendSim, dict]:
-    env, sim, p_l_ret, r_off, move = _setup_elevated_env(seed = seed, max_steps = 180)
+    env, sim, p_l_ret, move = _setup_elevated_env(seed = seed, max_steps = 200)
     for active, vid in ((cut_artery, 2), (cut_base, 1)):
-        if not active:
-            continue
-        pts = sim.vessel_state(vid)['pos']
-        cut_pt = 0.5 * (pts[8] + pts[9]) - r_off
-        move(p_l_ret, 0.0, cut_pt, 1.0, 10, TOOL_SCISSORS)
-        move(p_l_ret, 0.0, cut_pt, 0.0, 5, TOOL_SCISSORS)
-        move(p_l_ret, 0.0, cut_pt + np.array([0.0, -0.010, -0.004]), 1.0, 6, TOOL_SCISSORS)
+        if active:
+            _cut_vessel_mid(sim, p_l_ret, move, vid, close_steps = 5, retract_steps = 6)
     move(p_l_ret, 0.0, env._inst_pos[1].copy(), 1.0, 36, TOOL_SCISSORS)
     return sim, sim.telemetry()
 
 def run_hemostasis_demo(seed: int = 0) -> tuple[AppendSim, float, float]:
-    env, sim, p_l_ret, r_off, move = _setup_elevated_env(seed = seed, max_steps = 220)
-    pts = sim.vessel_state(2)['pos']
-    cut_pt = 0.5 * (pts[8] + pts[9]) - r_off
-    move(p_l_ret, 0.0, cut_pt, 1.0, 10, TOOL_SCISSORS)
-    move(p_l_ret, 0.0, cut_pt, 0.0, 6, TOOL_SCISSORS)
-    move(p_l_ret, 0.0, cut_pt + np.array([0.0, -0.010, 0.0]), 1.0, 20, TOOL_SCISSORS)
+    env, sim, p_l_ret, move = _setup_elevated_env(seed = seed, max_steps = 260)
+    _cut_vessel_mid(sim, p_l_ret, move, 2, close_steps = 6, retract_steps = 20)
     bleed_before = sim.telemetry()['blood_loss_ml']
 
     for idx in (7, 10):
-        stump = sim.vessel_state(2)['pos'][idx] - r_off
-        move(p_l_ret, 0.0, stump, 1.0, 8, TOOL_CAUTERY)
+        pts = sim.vessel_state(2)['pos']
+        q_st = vessel_jaw_quat(pts, idx)
+        fwd_st = quat_rotate(q_st, np.array([0.0, 0.0, 1.0]))
+        r_st = fwd_st * 0.0080
+        stump = pts[idx]
+        move(p_l_ret, 0.0, (stump - fwd_st * 0.009) - r_st, 1.0, 7, TOOL_CAUTERY, qr = q_st)
+        move(p_l_ret, 0.0, stump - r_st, 1.0, 5, TOOL_CAUTERY, qr = q_st)
         for _ in range(12):
-            live_stump = sim.vessel_state(2)['pos'][idx] - r_off
-            move(p_l_ret, 0.0, live_stump, 0.0, 1, TOOL_CAUTERY)
-        move(p_l_ret, 0.0, live_stump + np.array([0.0, -0.008, 0.0]), 1.0, 4, TOOL_CAUTERY)
+            live_stump = sim.vessel_state(2)['pos'][idx] - r_st
+            move(p_l_ret, 0.0, live_stump, 0.0, 1, TOOL_CAUTERY, qr = q_st)
+        move(p_l_ret, 0.0, (sim.vessel_state(2)['pos'][idx] - fwd_st * 0.009) - r_st, 1.0, 5, TOOL_CAUTERY, qr = q_st)
 
     bleed_after_seal = sim.telemetry()['blood_loss_ml']
     move(p_l_ret, 0.0, env._inst_pos[1].copy(), 1.0, 25, TOOL_CAUTERY)

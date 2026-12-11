@@ -134,9 +134,10 @@ class AppendectomyEnv(gym.Env):
     def compute_relative_action(self, left_target, right_target) -> np.ndarray:
         return encode_bimanual_action(self._inst_pos, self._inst_quat, left_target, right_target, self.pos_step_scale)
 
-    def _get_obs(self) -> dict[str, np.ndarray]:
-        tel = self.sim.telemetry()
-        d0, d1 = self.sim.instrument_state(0), self.sim.instrument_state(1)
+    def _get_obs(self, d0: dict | None = None, d1: dict | None = None, tel: dict | None = None) -> dict[str, np.ndarray]:
+        tel = self.sim.telemetry() if tel is None else tel
+        d0 = self.sim.instrument_state(0) if d0 is None else d0
+        d1 = self.sim.instrument_state(1) if d1 is None else d1
         app_com, app_tip, _ = self.sim.appendix_pose()
         bag = self.sim.endobag_state()
         base_pts = self.sim.vessel_state(1)['pos']
@@ -213,8 +214,12 @@ class AppendectomyEnv(gym.Env):
             self.sim.set_instrument_target(arm, new_p, new_q, jaw, 0 if arm == 0 else self._right_tool)
 
         self.sim.step(1)
+        d0, d1 = self.sim.instrument_state(0), self.sim.instrument_state(1)
+        self._inst_pos = [d0['pos'].copy(), d1['pos'].copy()]
+        self._inst_quat = [d0['quat'].copy(), d1['quat'].copy()]
         self._step_count += 1
-        obs, tel = self._get_obs(), self.sim.telemetry()
+        tel = self.sim.telemetry()
+        obs = self._get_obs(d0, d1, tel)
 
         is_success = bool(tel['procedure_complete'])
         reward = (
