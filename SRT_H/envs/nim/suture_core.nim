@@ -4,7 +4,7 @@
 
 import std/[algorithm, math, sequtils]
 import nimpy
-import ./[math3d, fem, contact]
+import ./[math3d, fem, contact, render]
 
 type
   GraspKind = enum
@@ -92,6 +92,7 @@ type
     drvLamN: array[2, seq[float64]]
     drvLamT: array[2, seq[Vec3]]
     simTime: float64
+    fb: FrameBuffer
 
 func defaultParams(): SimParams =
   SimParams(
@@ -1052,3 +1053,115 @@ proc get_telemetry(h: int): array[11, float64] {.exportpy.} =
     w.drivers[0].pinchForce + w.drivers[1].pinchForce,
     float64(w.toolCollisions),
   ]
+
+# Native Z-buffered endoscopic rendering
+
+proc renderSutureFrame(w: SutureWorld, cam: CamParams, showAnchors, showGrid: bool) =
+  w.fb.ensureSize(cam.width, cam.height)
+  w.fb.clearBackdrop(rgb(20, 24, 34), vignetteScale = 0.56'f32, cavityTexture = false)
+
+  # 1. Z-buffered textured silicone surgical benchtop floor grid
+  if showGrid:
+    w.fb.drawFloorGrid(cam, w.params.floorZ, halfExtent = 0.045, step = 0.010)
+
+  # 2. Optional test rigid brushed-steel cylinder (Capstan benchmark)
+  if w.cylinder.active:
+    let cylMat = makeMetalMat(rgb(138, 150, 170), specPow = 46.0'f32, specGain = 0.62'f32, texKind = tkBrushedMetal, bumpAmp = 0.10'f32, warmEnv = false)
+    w.fb.drawCapsule(cam, w.cylinder.p0, w.cylinder.p1, w.cylinder.radius, cylMat, SegBackground, minPixelRadius = 1.0)
+
+  # 3. Deformable FEM dermal wound tissue lips (skin pores -> moist fibrous subcutaneous wound edge)
+  if w.fem.surfTris.len > 0:
+    let lipMats = [
+      makeTissueMat(
+        rgb(220, 134, 122), specPow = 20.0'f32, specGain = 0.28'f32, fresnel = 0.16'f32,
+        texAmp = 0.20'f32, texFreq = 310.0'f32, texKind = tkSkinLip, bumpAmp = 0.22'f32, sss = 0.42'f32, warmEnv = false,
+      ),
+      makeTissueMat(
+        rgb(214, 126, 118), specPow = 20.0'f32, specGain = 0.28'f32, fresnel = 0.16'f32,
+        texAmp = 0.20'f32, texFreq = 310.0'f32, texKind = tkSkinLip, bumpAmp = 0.22'f32, sss = 0.42'f32, warmEnv = false,
+      ),
+    ]
+    let woundMat = makeTissueMat(
+      rgb(176, 54, 62), specPow = 32.0'f32, specGain = 0.42'f32, fresnel = 0.22'f32,
+      texAmp = 0.24'f32, texFreq = 330.0'f32, texKind = tkSkinLip, bumpAmp = 0.28'f32, sss = 0.48'f32, warmEnv = false,
+    )
+    let lipSegs = [SegOrgan0, SegOrgan1]
+    w.fb.drawFemMesh(cam, w.fem, lipMats, lipSegs, innerWoundHighlight = true, woundMat = woundMat)
+
+  # 4. Active piercing anchors (stress-colored)
+  if showAnchors:
+    for anc in w.anchors:
+      if not anc.active or anc.tetId < 0 or anc.tetId >= w.fem.tets.len: continue
+      let t = w.fem.tets[anc.tetId]
+      let p = w.fem.pos[t.idx[0]] * anc.w[0] + w.fem.pos[t.idx[1]] * anc.w[1] +
+              w.fem.pos[t.idx[2]] * anc.w[2] + w.fem.pos[t.idx[3]] * anc.w[3]
+      let ts = float32(clamp(anc.lateralForce / max(w.params.tissueTearForce, 0.5), 0.0, 1.0))
+      let aMat = makeMetalMat(rgb(255.0'f32, 220.0'f32 * (1.0'f32 - ts) + 40.0'f32 * ts, 60.0'f32 * (1.0'f32 - ts)), specPow = 36.0'f32, specGain = 0.50'f32, texKind = tkNone, bumpAmp = 0.0'f32, warmEnv = false)
+      w.fb.drawSphere(cam, p, 0.00085, aMat, SegSuture, minPixelRadius = 1.4)
+
+  # 5. Polished surgical-steel curved needle
+  if w.needle.enabled:
+    let ln = w.needle.length()
+    const nNdl = 20
+    let tipMat = makeMetalMat(rgb(244, 250, 255), specPow = 74.0'f32, specGain = 0.86'f32, texKind = tkBrushedMetal, bumpAmp = 0.05'f32, warmEnv = false)
+    let bodyMat = makeMetalMat(rgb(202, 212, 226), specPow = 66.0'f32, specGain = 0.78'f32, texKind = tkBrushedMetal, bumpAmp = 0.07'f32, warmEnv = false)
+    var prevN = w.needle.worldPoint(0.0)
+    var arcN = 0.0
+    for k in 1 .. nNdl:
+      let curN = w.needle.worldPoint(ln * (float64(k) / float64(nNdl)))
+      let m = if k <= 3: tipMat else: bodyMat
+      w.fb.drawCapsule(cam, prevN, curN, max(w.needle.wireRadius, 0.00048), m, SegBagOrNeedle, minPixelRadius = 0.85, uOffset = arcN)
+      arcN += norm(curN - prevN)
+      prevN = curN
+
+  # 6. Braided Cosserat suture thread (continuous helical weave + arc-length color gradient)
+  if w.numNodes >= 2:
+    let nSeg = w.numNodes - 1
+    proc sutColor(idx: int): Rgb =
+      let frac = float32(idx) / float32(max(1, nSeg))
+      if frac < 0.72'f32:
+        let uc = frac / 0.72'f32
+        rgb(45.0'f32 + 65.0'f32 * uc, 215.0'f32 - 95.0'f32 * uc, 255.0'f32 - 20.0'f32 * uc)
+      else:
+        let uc = (frac - 0.72'f32) / 0.28'f32
+        rgb(110.0'f32 + 140.0'f32 * uc, 120.0'f32 + 75.0'f32 * uc, 235.0'f32 - 185.0'f32 * uc)
+    var arcS = 0.0
+    for k in 0 ..< nSeg:
+      let m0 = makeTissueMat(sutColor(k), specPow = 36.0'f32, specGain = 0.48'f32, fresnel = 0.20'f32, texAmp = 0.24'f32, texKind = tkBraidedSuture, bumpAmp = 0.26'f32, sss = 0.12'f32, warmEnv = false)
+      let m1 = makeTissueMat(sutColor(k + 1), specPow = 36.0'f32, specGain = 0.48'f32, fresnel = 0.20'f32, texAmp = 0.24'f32, texKind = tkBraidedSuture, bumpAmp = 0.26'f32, sss = 0.12'f32, warmEnv = false)
+      let segLen = norm(w.pos[k + 1] - w.pos[k])
+      w.fb.drawCapsule(cam, w.pos[k], w.pos[k + 1], w.params.sutureRadius, m0, m1, SegSuture, minPixelRadius = 0.85, uOffset = arcS)
+      arcS += segLen
+
+  # 7. Articulated 3-capsule bimanual needle drivers (brushed steel + serrated jaws)
+  if w.driversEnabled:
+    for a in 0..1:
+      template d: NeedleDriver = w.drivers[a]
+      let collarCol = if a == 0: rgb(80, 175, 255) else: rgb(255, 130, 95)
+      let jawCol = if d.graspKind != gkNone: rgb(110, 245, 165) else: rgb(195, 206, 220)
+      let segId = if a == 0: SegToolLeft else: SegToolRight
+      w.fb.drawInstrument(cam, d.lastGeom, collarCol, jawCol, segId, warmEnv = false)
+
+proc render_camera(
+  h: int, ex, ey, ez, tx, ty, tz, ux, uy, uz, fovDeg: float64,
+  width, height: int, showAnchors, showGrid, includeDepthSeg: bool,
+): (seq[byte], seq[byte], seq[byte]) {.exportpy.} =
+  let w = worlds[h]
+  let cam = makeCam(vec3(ex, ey, ez), vec3(tx, ty, tz), vec3(ux, uy, uz), fovDeg, width, height)
+  w.renderSutureFrame(cam, showAnchors, showGrid)
+  if includeDepthSeg:
+    (w.fb.rgb, w.fb.packDepthBytes(), w.fb.seg)
+  else:
+    (w.fb.rgb, @[], @[])
+
+proc render_cameras(
+  h: int, camSpecs: openArray[float64], width, height: int, showAnchors, showGrid, includeDepthSeg: bool,
+): (seq[byte], seq[byte], seq[byte]) {.exportpy.} =
+  let w = worlds[h]
+  let nCams = camSpecs.len div 10
+  var outRgb, outDepth, outSeg: seq[byte]
+  for k in 0 ..< nCams:
+    let cam = parseCamSpec(camSpecs, k * 10, width, height)
+    w.renderSutureFrame(cam, showAnchors, showGrid)
+    w.fb.appendFrame(includeDepthSeg, outRgb, outDepth, outSeg)
+  (outRgb, outDepth, outSeg)

@@ -23,6 +23,7 @@ class CholeDemo:
     is_success: bool
     metrics: dict
     frames: list[np.ndarray]
+    images: np.ndarray | None = None
 
 
 def collect_chole_demo(
@@ -43,7 +44,7 @@ def collect_chole_demo(
     right_for_bite = lambda p, q: p - quat_rotate(q, np.array([0.0, 0.0, 0.0080]))
     right_for_tip = lambda p, q: p - quat_rotate(q, np.array([0.0, 0.0, 0.0110]))
 
-    states, tactiles, actions, phase_ids, phases, right_tools, frames = [], [], [], [], [], [], []
+    states, tactiles, actions, phase_ids, phases, right_tools, frames, images = [], [], [], [], [], [], [], []
     done, is_success, step_idx = False, False, 0
 
     def step_to(p_l_tgt, j_l: float, p_r_tgt, j_r: float, phase_id: int, n_steps: int, q_r_tgt: np.ndarray | None = None):
@@ -63,6 +64,8 @@ def collect_chole_demo(
             act = env.compute_relative_action((p_l0 * (1 - a) + p_l_tgt * a, q_l, j_l), (p_r0 * (1 - a) + p_r_tgt * a, q_rk, j_r))
             states.append(obs['joint_state'].copy())
             tactiles.append(obs['tactile'].copy())
+            if 'images' in obs:
+                images.append(obs['images'].copy())
             actions.append(act.copy())
             phase_ids.append(phase_id)
             phases.append(phase_str)
@@ -182,11 +185,12 @@ def collect_chole_demo(
         is_success = is_success,
         metrics = {'seed': seed, 'steps': len(actions), 'is_success': is_success, **tel_final},
         frames = frames,
+        images = np.asarray(images, dtype = np.uint8) if images else None,
     )
 
 
 def live_chole_phase(tel: dict) -> int:
-    if (not tel['left_grasping']) or tel['gb_retraction_mm'] < 3.4:
+    if (not tel['left_grasping']) or (tel['calot_fibers_intact'] == tel['calot_fibers_total'] and tel['gb_retraction_mm'] < 2.2):
         return 0
     if tel['calot_fibers_intact'] > 0:
         return 1
@@ -215,7 +219,7 @@ def chole_expert_action(env: CholecystectomyEnv) -> tuple[np.ndarray, int]:
 
     gb_com, gb_neck = sim.gb_com_and_neck()
     grasp_pt = 0.55 * gb_neck + 0.45 * gb_com + np.array([0.0, -0.002, 0.0])
-    base_neck = np.array([0.014, 0.001, 0.025]) + env._anatomy_offset
+    base_neck = np.array([0.0153, 0.0005, 0.0246]) + env._anatomy_offset
 
     if phase == 0:
         tl_tgt = grasp_pt if not tel['left_grasping'] else base_neck + np.array([0.0055, -0.0025, 0.0035])
@@ -238,7 +242,7 @@ def chole_expert_action(env: CholecystectomyEnv) -> tuple[np.ndarray, int]:
             tr_tgt = mids[int(np.argmin(mids[:, 0]))]
             if phase == 1:
                 near = np.linalg.norm(bite_r - tr_tgt) < 0.0055
-                jr = 1.0 if (near and (env._step_count % 4 >= 2)) else 0.0
+                jr = 1.0 if (near and env._inst_jaw[1] < 0.5) else 0.0
             else:
                 jr = 0.0 if np.linalg.norm(bite_r - tr_tgt) < 0.008 else 1.0
     elif phase in (2, 3, 4, 5, 6, 7, 8, 9):

@@ -16,6 +16,7 @@ from SRT_H.envs.suturing.render import (
     default_multiview_cameras,
     render_camera,
     render_multiview_quad,
+    srt_suture_cameras,
 )
 from SRT_H.envs.suturing.teachers import (
     KNOT_TIE_PHASES,

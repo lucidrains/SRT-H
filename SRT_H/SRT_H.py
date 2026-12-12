@@ -541,6 +541,7 @@ class ACT(Module):
         action_norm_stats: Tensor | None = None,
         image_model: Module | None = None,
         image_model_dim_emb = None,
+        freeze_image_model = True,
         dim_tactile_input = None,
         tactile_self_attn_depth = 2,
         tactile_image_fusion_cross_attn_depth = 2, # ViTacFormer
@@ -641,6 +642,7 @@ class ACT(Module):
         # set the image model and the projection to image tokens (state tokens)
 
         self.image_model = image_model
+        self.freeze_image_model = freeze_image_model
         self.to_state_tokens = nn.Linear(image_model_dim_emb, dim) if exists(image_model) and need_image_to_state_proj else nn.Identity()
 
         if exists(image_model):
@@ -748,7 +750,7 @@ class ACT(Module):
 
             assert video.ndim == 5
 
-            images_embeds = self.accept_video_wrapper(video, eval_with_no_grad = True)
+            images_embeds = self.accept_video_wrapper(video, eval_with_no_grad = self.freeze_image_model)
             state_tokens = self.to_state_tokens(images_embeds)
 
             b, t, n = shape(state_tokens, '[b] [t] [n] d')
@@ -994,7 +996,10 @@ class HighLevelPolicy(Module):
     ):
         super().__init__()
 
-        self.accept_video_wrapper = default(video_encoder, AcceptVideoSwin()) if use_video_encoder else video_encoder
+        if use_video_encoder and not exists(video_encoder):
+            video_encoder = AcceptVideoSwin()
+
+        self.accept_video_wrapper = video_encoder
 
         if isinstance(transformer, dict):
             transformer = Encoder(**transformer)

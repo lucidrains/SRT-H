@@ -14,10 +14,12 @@ from torch import Tensor
 from SRT_H.SRT_H import SRT
 from SRT_H.envs.common import (
     DemoDataset,
+    act_from_obs,
     build_demo_dataset,
     build_orthogonal_command_embeds,
     build_srt_policy,
     evaluate_hlp_accuracy,
+    resolve_device,
     save_eval_comparison_figure,
     save_storyboard,
     save_video,
@@ -77,14 +79,7 @@ def run_closed_loop_rollout(
     frames, pred_phases, is_success, step = [], [], False, 0
 
     for step in range(max_steps):
-        s_t, tac_t = dataset.normalize(obs['joint_state'], obs['tactile'], device)
-        s_t, tac_t = s_t.unsqueeze(0), tac_t.unsqueeze(0)
-        act_t, act_info = model.act(
-            joint_state = s_t,
-            state_tokens = obs_to_state_tokens(s_t, tac_t, dim),
-            tactile_input = tac_t.unsqueeze(1),
-            return_info = True,
-        )
+        act_t, act_info = act_from_obs(model, obs, dataset, obs_to_state_tokens, dim = dim, device = device)
         cmd = act_info['command']
         p_id = int(cmd.task_indices[0].item()) if (cmd is not None and cmd.task_indices is not None) else -1
         p_str = cmd.commands[0] if p_id >= 0 else 'flat ACT (no language command)'
@@ -121,6 +116,9 @@ def run_closed_loop_rollout(
 
 def main(
     out: str = 'srt_eval_out',
+    obs_mode: str = 'state',
+    image_size: int = 224,
+    freeze_image_model: bool = True,
     n_train_demos: int = 20,
     n_eval_seeds: int = 8,
     train_steps: int = 1200,
@@ -132,11 +130,15 @@ def main(
     device: str = 'cpu',
 ):
     os.makedirs(out, exist_ok = True)
-    train_dev = torch.device(device if device != 'auto' else ('cuda' if torch.cuda.is_available() else 'cpu'))
-    eval_dev = torch.device('cpu')
+    train_dev = resolve_device(device)
+    eval_dev = train_dev if obs_mode != 'state' else torch.device('cpu')
+    use_vision = obs_mode in ('pixels', 'state_pixels')
     t0 = time.perf_counter()
 
-    env = SuturingEnv(task = 'knot_tying', target_knot = 'overhand', randomize_scale = randomize_scale, max_steps = 320)
+    env = SuturingEnv(
+        task = 'knot_tying', target_knot = 'overhand', randomize_scale = randomize_scale, max_steps = 320,
+        obs_mode = obs_mode, obs_image_size = (image_size, image_size),
+    )
     train_demos = [collect_knot_tie_demo(env, seed = s, randomize_scale = randomize_scale) for s in range(n_train_demos)]
     assert all(d.is_success for d in train_demos)
     eval_seeds = [100 + i for i in range(n_eval_seeds)]
@@ -147,38 +149,40 @@ def main(
     corr_embeds = build_orthogonal_command_embeds(len(CORRECTIVE_COMMANDS), dim = 64, seed = 99)
 
     common_cfg = dict(
-        dim_joint = 49, dim_tactile = 18, action_norm_stats = dataset.action_norm_stats,
+        dim_joint = env.joint_dim, dim_tactile = env.tactile_dim, action_norm_stats = dataset.action_norm_stats,
         task_commands = KNOT_TIE_PHASES, corrective_commands = CORRECTIVE_COMMANDS,
         task_embeds = task_embeds, corrective_embeds = corr_embeds,
         dim = dim, action_chunk_len = chunk_len, high_level_freq = 2, low_level_query_freq = 1, temporal_ensemble_k = 0.05,
+        use_vision = use_vision, freeze_image_model = freeze_image_model, max_video_frames = max(4, len(env.camera_names)),
     )
+    tok_fn = None if use_vision else obs_to_state_tokens
 
     torch.manual_seed(0)
     srt = build_srt_policy(hierarchical = True, **common_cfg)
-    srt_hist = train_srt_policy(srt, dataset, obs_to_state_tokens, hierarchical = True, steps = train_steps, batch_size = batch_size, lr = lr, dim = dim, jaw_oversample = 0.0, seed = 0, device = train_dev)
+    srt_hist = train_srt_policy(srt, dataset, tok_fn, hierarchical = True, steps = train_steps, batch_size = batch_size, lr = lr, dim = dim, jaw_oversample = 0.0, seed = 0, device = train_dev)
     srt.to(eval_dev)
     torch.save(srt.state_dict(), os.path.join(out, 'srt_ckpt.pt'))
-    hlp_acc, hlp_gt, hlp_pred = evaluate_hlp_accuracy(srt, heldout_demos, dataset, obs_to_state_tokens, dim = dim, device = eval_dev)
+    hlp_acc, hlp_gt, hlp_pred = evaluate_hlp_accuracy(srt, heldout_demos, dataset, tok_fn, dim = dim, device = eval_dev)
 
     torch.manual_seed(0)
     flat = build_srt_policy(hierarchical = False, **common_cfg)
-    flat_hist = train_srt_policy(flat, dataset, obs_to_state_tokens, hierarchical = False, steps = train_steps, batch_size = batch_size, lr = lr, dim = dim, jaw_oversample = 0.0, seed = 0, device = train_dev)
+    flat_hist = train_srt_policy(flat, dataset, tok_fn, hierarchical = False, steps = train_steps, batch_size = batch_size, lr = lr, dim = dim, jaw_oversample = 0.0, seed = 0, device = train_dev)
     flat.to(eval_dev)
     torch.save(flat.state_dict(), os.path.join(out, 'flat_ckpt.pt'))
 
     srt.low_level_query_freq, srt.ensembler.k = 1, 0.05
-    res_ens = [run_closed_loop_rollout(srt, env, dataset, seed = s, dim = dim, render = (i == 0), label = 'Hierarchical SRT') for i, s in enumerate(eval_seeds)]
+    res_ens = [run_closed_loop_rollout(srt, env, dataset, seed = s, dim = dim, device = eval_dev, render = (i == 0), label = 'Hierarchical SRT') for i, s in enumerate(eval_seeds)]
     srt.low_level_query_freq, srt.ensembler.k = chunk_len, None
-    res_ol = [run_closed_loop_rollout(srt, env, dataset, seed = s, dim = dim) for s in eval_seeds]
+    res_ol = [run_closed_loop_rollout(srt, env, dataset, seed = s, dim = dim, device = eval_dev) for s in eval_seeds]
     srt.low_level_query_freq, srt.ensembler.k = 1, None
-    res_rec = [run_closed_loop_rollout(srt, env, dataset, seed = s, dim = dim) for s in eval_seeds]
-    res_flat = [run_closed_loop_rollout(flat, env, dataset, seed = s, dim = dim) for s in eval_seeds]
+    res_rec = [run_closed_loop_rollout(srt, env, dataset, seed = s, dim = dim, device = eval_dev) for s in eval_seeds]
+    res_flat = [run_closed_loop_rollout(flat, env, dataset, seed = s, dim = dim, device = eval_dev) for s in eval_seeds]
 
     results = {'SRT\nEnsembled': res_ens, 'SRT\nOpen-Loop': res_ol, 'SRT\nNo-Ensemble': res_rec, 'Flat ACT\nEnsembled': res_flat}
     best = next((r for r in res_ens if r['is_success']), res_ens[0])
     if not best['frames']:
         srt.low_level_query_freq, srt.ensembler.k = 1, 0.05
-        best = run_closed_loop_rollout(srt, env, dataset, seed = best['seed'], dim = dim, render = True, label = 'Hierarchical SRT')
+        best = run_closed_loop_rollout(srt, env, dataset, seed = best['seed'], dim = dim, device = eval_dev, render = True, label = 'Hierarchical SRT')
 
     frames, pred_ph = best['frames'], best['pred_phases']
     save_video(frames, os.path.join(out, 'srt_autonomous_knot.mp4'), fps = 24)

@@ -13,7 +13,7 @@ from SRT_H.envs.appendectomy.env import (
     AppendectomyEnv,
     PHASE_TO_RIGHT_TOOL,
 )
-from SRT_H.envs.appendectomy.render import default_append_cameras, render_append_camera, render_append_quad
+from SRT_H.envs.appendectomy.render import default_append_cameras, render_append_camera, render_append_quad, srt_append_cameras
 from SRT_H.envs.appendectomy.teachers import (
     AppendDemo,
     append_expert_action,
@@ -44,4 +44,5 @@ __all__ = [
     'render_append_quad',
     'run_hemostasis_demo',
     'run_unsafe_append_demo',
+    'srt_append_cameras',
 ]

@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Sequence
 
 import numpy as np
 
-from SRT_H.envs.common import quat_normalize, unpack_jaw_state
+from SRT_H.envs.common import CameraSpec, quat_normalize, render_nim_camera, render_nim_cameras, unpack_jaw_state
 
 # constants
 
@@ -184,3 +185,9 @@ class AppendSim:
             'grasp_slip_events': int(out_i[20]), 'tool_collisions': int(out_i[21]),
             'dissect_spread_breaks': int(out_i[22]),
         }
+
+    def render_camera(self, cam: CameraSpec, *, include_depth: bool = False, include_seg: bool = False) -> np.ndarray | dict[str, np.ndarray]:
+        return render_nim_camera(self._core, self._handle, cam, include_depth = include_depth, include_seg = include_seg)
+
+    def render_cameras(self, cams: Sequence[CameraSpec], *, include_depth: bool = False, include_seg: bool = False) -> np.ndarray | dict[str, np.ndarray]:
+        return render_nim_cameras(self._core, self._handle, cams, include_depth = include_depth, include_seg = include_seg)

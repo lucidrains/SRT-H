@@ -1,12 +1,64 @@
-"""Shared pinhole camera, painter rasterizer, HUD, and 2x2 quad helpers."""
+"""Shared pinhole camera, Nim render marshaling, visuomotor observation spaces, and HUD utilities."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any, Mapping, Sequence
 
 import numpy as np
+from gymnasium import spaces
 from PIL import Image, ImageDraw
 
+# helpers
+
+def exists(v):
+    return v is not None
+
+def default(v, d):
+    return v if exists(v) else d
+
+# semantic segmentation IDs (kept in sync with SRT_H/envs/nim/render.nim)
+
+SEG_BACKGROUND = 0
+SEG_ORGAN_0 = 1
+SEG_ORGAN_1 = 2
+SEG_ORGAN_2 = 3
+SEG_VESSEL_0 = 4
+SEG_VESSEL_1 = 5
+SEG_VESSEL_2 = 6
+SEG_FIBER = 7
+SEG_FASTENER = 8
+SEG_BAG_OR_NEEDLE = 9
+SEG_SUTURE = 10
+SEG_TOOL_LEFT = 11
+SEG_TOOL_RIGHT = 12
+SEG_BLOOD = 13
+SEG_BILE_ENTERIC = 14
+SEG_SMOKE = 15
+
+SEG_NAMES: dict[int, str] = {
+    SEG_BACKGROUND: 'background',
+    SEG_ORGAN_0: 'organ_0',
+    SEG_ORGAN_1: 'organ_1',
+    SEG_ORGAN_2: 'organ_2',
+    SEG_VESSEL_0: 'vessel_0',
+    SEG_VESSEL_1: 'vessel_1',
+    SEG_VESSEL_2: 'vessel_2',
+    SEG_FIBER: 'fiber',
+    SEG_FASTENER: 'fastener',
+    SEG_BAG_OR_NEEDLE: 'bag_or_needle',
+    SEG_SUTURE: 'suture',
+    SEG_TOOL_LEFT: 'tool_left',
+    SEG_TOOL_RIGHT: 'tool_right',
+    SEG_BLOOD: 'blood',
+    SEG_BILE_ENTERIC: 'bile_enteric',
+    SEG_SMOKE: 'smoke',
+}
+
+SRT_CAMERA_NAMES: tuple[str, ...] = ('endo_left', 'endo_right', 'wrist_left', 'wrist_right')
+VALID_OBS_MODES: tuple[str, ...] = ('state', 'pixels', 'state_pixels')
+
+# camera geometry
 
 @dataclass
 class CameraSpec:
@@ -21,8 +73,7 @@ class CameraSpec:
     def __post_init__(self):
         self.eye = np.asarray(self.eye, dtype = np.float64)
         self.target = np.asarray(self.target, dtype = np.float64)
-        self.up = np.array([0.0, 0.0, 1.0], dtype = np.float64) if self.up is None else np.asarray(self.up, dtype = np.float64)
-
+        self.up = np.asarray(default(self.up, (0.0, 0.0, 1.0)), dtype = np.float64)
 
 def camera_basis(cam: CameraSpec):
     fwd = cam.target - cam.eye
@@ -35,7 +86,6 @@ def camera_basis(cam: CameraSpec):
     right /= max(rn, 1e-9)
     return right, np.cross(right, fwd), fwd
 
-
 def project_points(pts: np.ndarray, cam: CameraSpec):
     right, up, fwd = camera_basis(cam)
     rel = pts - cam.eye[None, :]
@@ -46,108 +96,150 @@ def project_points(pts: np.ndarray, cam: CameraSpec):
     v = cam.height * 0.5 - f * (y_c / z_safe)
     return u, v, z_c, f
 
+def wrist_camera(
+    inst: dict,
+    *,
+    width: int,
+    height: int,
+    name: str,
+    fov_deg: float = 56.0,
+    back_dist: float = 0.024,
+    offset: tuple[float, float, float] = (0.0, -0.016, 0.011),
+) -> CameraSpec:
+    tip = np.asarray(inst['tip'], dtype = np.float64)
+    back = np.asarray(inst.get('back', inst['pos']), dtype = np.float64)
+    axis = tip - back
+    an = float(np.linalg.norm(axis))
+    axis = axis / an if an > 1e-6 else np.array([0.0, 1.0, 0.0])
+    eye = tip - axis * back_dist + np.asarray(offset, dtype = np.float64)
+    return CameraSpec(eye, tip + axis * 0.008, fov_deg = fov_deg, width = width, height = height, name = name)
 
-_L1 = np.array([0.25, -0.78, 0.58]) / np.linalg.norm([0.25, -0.78, 0.58])
-_L2 = np.array([-0.55, -0.45, 0.70]) / np.linalg.norm([-0.55, -0.45, 0.70])
+# native Nim render marshaling
 
+def pack_camera_specs(cams: Sequence[CameraSpec]) -> list[float]:
+    return [
+        val
+        for c in cams
+        for val in (*map(float, c.eye), *map(float, c.target), *map(float, c.up), float(c.fov_deg))
+    ]
 
-def rgb_tuple(c) -> tuple[int, int, int]:
-    return (int(np.clip(c[0], 0, 255)), int(np.clip(c[1], 0, 255)), int(np.clip(c[2], 0, 255)))
+def unpack_render_buffers(
+    rgb_bytes: bytes,
+    depth_bytes: bytes,
+    seg_bytes: bytes,
+    *,
+    height: int,
+    width: int,
+    n_cams: int | None = None,
+    include_depth: bool = False,
+    include_seg: bool = False,
+) -> np.ndarray | dict[str, np.ndarray]:
+    prefix = (n_cams,) if exists(n_cams) else ()
+    rgb = np.frombuffer(rgb_bytes, dtype = np.uint8).reshape(*prefix, height, width, 3).copy()
+    if not (include_depth or include_seg):
+        return rgb
 
+    out: dict[str, np.ndarray] = {'rgb': rgb}
+    if include_depth:
+        out['depth'] = np.frombuffer(depth_bytes, dtype = np.float32).reshape(*prefix, height, width).copy()
+    if include_seg:
+        out['seg'] = np.frombuffer(seg_bytes, dtype = np.uint8).reshape(*prefix, height, width).copy()
+    return out
 
-def lerp_rgb(a: tuple[int, int, int], b: tuple[int, int, int], t: float) -> tuple[int, int, int]:
-    t = float(np.clip(t, 0.0, 1.0))
-    return (
-        int(round(a[0] * (1.0 - t) + b[0] * t)),
-        int(round(a[1] * (1.0 - t) + b[1] * t)),
-        int(round(a[2] * (1.0 - t) + b[2] * t)),
-    )
-
-
-def shade_lambert(base: tuple[int, int, int], normal: np.ndarray, view_dir: np.ndarray, spec_pow: float, spec_gain: float) -> tuple[int, int, int]:
-    diff = 0.28 + 0.56 * max(0.0, float(np.dot(normal, _L1))) + 0.20 * max(0.0, float(np.dot(normal, _L2)))
-    h = _L1 + view_dir
-    hn = np.linalg.norm(h)
-    spec = spec_gain * (max(0.0, float(np.dot(normal, h / hn))) ** spec_pow) if hn > 1e-9 else 0.0
-    return rgb_tuple((base[0] * diff + 255.0 * spec, base[1] * diff + 255.0 * spec, base[2] * diff + 255.0 * spec))
-
-
-def ortho_basis(axis: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    ax = axis / max(float(np.linalg.norm(axis)), 1e-9)
-    ref = np.array([0.0, 1.0, 0.0]) if abs(ax[1]) < 0.9 else np.array([1.0, 0.0, 0.0])
-    u = np.cross(ax, ref)
-    u /= max(float(np.linalg.norm(u)), 1e-9)
-    return ax, u, np.cross(ax, u)
-
-
-def add_instrument_primitives(
-    items: list[tuple[float, str, tuple]],
-    d: dict,
+def render_nim_camera(
+    core: Any,
+    handle: int,
     cam: CameraSpec,
-    focal: float,
-    collar_col: tuple[int, int, int],
-    jaw_col: tuple[int, int, int],
-    quat_rotate_fn,
-    jaw_state: dict | None = None,
-):
-    pos, quat, tip, back, jaw = d['pos'], d['quat'], d['tip'], d['back'], d['jaw']
-    collar = pos - quat_rotate_fn(quat, np.array([0.0, 0.0, 0.014]))
-    if jaw_state is not None and 'u_tip' in jaw_state:
-        u_base, u_tip, l_base, l_tip, jaw_rad = jaw_state['u_base'], jaw_state['u_tip'], jaw_state['l_base'], jaw_state['l_tip'], 0.0020
-    else:
-        spread = (0.0008 + 0.0042 * jaw) * quat_rotate_fn(quat, np.array([0.0, 1.0, 0.0]))
-        u_base, u_tip, l_base, l_tip, jaw_rad = pos, tip + spread, pos, tip - spread, 0.0022
-
-    ui, vi, zi, _ = project_points(np.vstack([back, collar, pos, u_tip, l_tip, u_base, l_base]), cam)
-    pt = lambda k: (float(ui[k]), float(vi[k]))
-    segs = (
-        (0, 1, 0.0044, (52, 58, 68), (146, 156, 170), 0.0),
-        (1, 2, 0.0048, (40, 46, 56), collar_col, 0.0),
-        (5, 3, jaw_rad, (64, 70, 82), jaw_col, -0.0003),
-        (6, 4, jaw_rad, (64, 70, 82), jaw_col, -0.0003),
+    *extra_args: Any,
+    include_depth: bool = False,
+    include_seg: bool = False,
+) -> np.ndarray | dict[str, np.ndarray]:
+    need_extra = include_depth or include_seg
+    rgb_b, depth_b, seg_b = core.render_camera(
+        handle,
+        *map(float, cam.eye), *map(float, cam.target), *map(float, cam.up),
+        float(cam.fov_deg), int(cam.width), int(cam.height),
+        *extra_args, bool(need_extra),
+    )
+    return unpack_render_buffers(
+        rgb_b, depth_b, seg_b,
+        height = cam.height, width = cam.width,
+        include_depth = include_depth, include_seg = include_seg,
     )
 
-    for a, b, rad, c_dk, c_hi, z_off in segs:
-        zc = 0.5 * float(zi[a] + zi[b])
-        if zc > 0.004:
-            items.append((zc + z_off, 'tube', (pt(a), pt(b), c_dk, c_hi, max(2, int(round(rad * focal / zc))))))
-    return ui, vi, zi
+def render_nim_cameras(
+    core: Any,
+    handle: int,
+    cams: Sequence[CameraSpec],
+    *extra_args: Any,
+    include_depth: bool = False,
+    include_seg: bool = False,
+) -> np.ndarray | dict[str, np.ndarray]:
+    assert len(cams) > 0, 'pass at least one CameraSpec'
+    w, h = int(cams[0].width), int(cams[0].height)
+    assert all(c.width == w and c.height == h for c in cams), 'batched cameras must share (width, height)'
 
+    need_extra = include_depth or include_seg
+    rgb_b, depth_b, seg_b = core.render_cameras(
+        handle, pack_camera_specs(cams), w, h, *extra_args, bool(need_extra),
+    )
+    return unpack_render_buffers(
+        rgb_b, depth_b, seg_b,
+        height = h, width = w, n_cams = len(cams),
+        include_depth = include_depth, include_seg = include_seg,
+    )
 
-def vignette_backdrop(w: int, h: int, rgb: tuple[float, float, float], scale: float = 0.6) -> Image.Image:
-    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
-    r2 = ((xx - 0.5 * w) / (scale * w)) ** 2 + ((yy - 0.5 * h) / (scale * h)) ** 2
-    glow = np.clip(1.0 - 0.55 * np.sqrt(r2), 0.25, 1.0)
-    bg = np.stack([rgb[0] * glow, rgb[1] * glow, rgb[2] * glow], axis = -1).astype(np.uint8)
-    return Image.fromarray(bg, mode = 'RGB')
+# visuomotor gym env helpers
 
+def build_obs_space(
+    joint_dim: int,
+    tactile_dim: int,
+    *,
+    obs_mode: str,
+    obs_image_size: tuple[int, int],
+    num_views: int,
+    include_depth: bool = False,
+    include_seg: bool = False,
+) -> spaces.Dict:
+    obs_spaces: dict[str, spaces.Space] = {
+        'joint_state': spaces.Box(-np.inf, np.inf, shape = (joint_dim,), dtype = np.float32),
+        'tactile': spaces.Box(-np.inf, np.inf, shape = (tactile_dim,), dtype = np.float32),
+    }
+    if obs_mode in ('pixels', 'state_pixels'):
+        w, h = obs_image_size
+        obs_spaces['images'] = spaces.Box(0, 255, shape = (num_views, h, w, 3), dtype = np.uint8)
+        if include_depth:
+            obs_spaces['depth'] = spaces.Box(0.0, np.inf, shape = (num_views, h, w), dtype = np.float32)
+        if include_seg:
+            obs_spaces['segmentation'] = spaces.Box(0, 255, shape = (num_views, h, w), dtype = np.uint8)
+    return spaces.Dict(obs_spaces)
 
-def rasterize_primitives(draw: ImageDraw.ImageDraw, items: list[tuple[float, str, tuple]]):
-    """Painter's-algorithm draw (largest depth first) for poly/line/tube/seg/dot."""
-    items.sort(key = lambda x: x[0], reverse = True)
-    for _z, kind, p in items:
-        if kind == 'poly':
-            draw.polygon(p[0], fill = p[1], outline = p[2])
-        elif kind == 'line':
-            draw.line([p[0], p[1]], fill = p[2], width = p[3])
-        elif kind == 'tube':
-            p0, p1, c_dark, c_hi, w = p
-            draw.line([p0, p1], fill = c_dark, width = w + 2)
-            draw.line([p0, p1], fill = c_hi, width = max(1, w))
-            r = max(1, w // 2)
-            draw.ellipse([p0[0] - r, p0[1] - r, p0[0] + r, p0[1] + r], fill = c_hi)
-            draw.ellipse([p1[0] - r, p1[1] - r, p1[0] + r, p1[1] + r], fill = c_hi)
-        elif kind == 'seg':
-            p0, p1, w, col, hi = p
-            draw.line([p0, p1], fill = (10, 12, 18), width = w + 2)
-            draw.line([p0, p1], fill = col, width = w)
-            if w >= 4:
-                draw.line([p0, p1], fill = hi, width = max(1, w // 3))
-        elif kind == 'dot':
-            cx, cy, r, col = p[:4]
-            outline = p[4] if len(p) > 4 else None
-            draw.ellipse([cx - r, cy - r, cx + r, cy + r], fill = col, outline = outline)
+def render_obs_views(
+    sim: Any,
+    cameras: Mapping[str, CameraSpec],
+    camera_names: Sequence[str],
+    *,
+    include_depth: bool = False,
+    include_seg: bool = False,
+    **render_kwargs: Any,
+) -> dict[str, np.ndarray]:
+    res = sim.render_cameras(
+        [cameras[name] for name in camera_names],
+        include_depth = include_depth,
+        include_seg = include_seg,
+        **render_kwargs,
+    )
+    if not isinstance(res, dict):
+        return {'images': res}
 
+    out = {'images': res['rgb']}
+    if include_depth:
+        out['depth'] = res['depth']
+    if include_seg:
+        out['segmentation'] = res['seg']
+    return out
+
+# HUD & 2x2 quad composition
 
 def draw_hud(img: Image.Image, lines: list[str], *, compact: bool = False) -> Image.Image:
     w, h = img.size
@@ -163,6 +255,17 @@ def draw_hud(img: Image.Image, lines: list[str], *, compact: bool = False) -> Im
             odraw.text((10, 8 + 15 * k), line, fill = (235, 244, 255, 255))
     return Image.alpha_composite(img.convert('RGBA'), overlay).convert('RGB')
 
+def overlay_hud(
+    rgb: np.ndarray,
+    hud_lines: list[str] | None = None,
+    *,
+    compact_title: str | None = None,
+) -> np.ndarray:
+    if hud_lines:
+        return np.asarray(draw_hud(Image.fromarray(rgb, mode = 'RGB'), hud_lines), dtype = np.uint8)
+    if compact_title:
+        return np.asarray(draw_hud(Image.fromarray(rgb, mode = 'RGB'), [compact_title], compact = True), dtype = np.uint8)
+    return rgb
 
 def compose_quad(p00: np.ndarray, p01: np.ndarray, p10: np.ndarray, p11: np.ndarray, divider: bool = True) -> np.ndarray:
     quad = np.concatenate([np.concatenate([p00, p01], axis = 1), np.concatenate([p10, p11], axis = 1)], axis = 0)
@@ -171,3 +274,15 @@ def compose_quad(p00: np.ndarray, p01: np.ndarray, p10: np.ndarray, p11: np.ndar
         quad[h - 1:h + 1, :, :] = (48, 62, 84)
         quad[:, w - 1:w + 1, :] = (48, 62, 84)
     return quad
+
+def render_quad_from_cameras(
+    sim: Any,
+    cams: Sequence[CameraSpec],
+    hud_lines: list[str] | None = None,
+    *,
+    divider: bool = True,
+) -> np.ndarray:
+    panels = sim.render_cameras(cams)
+    p00 = overlay_hud(panels[0], hud_lines, compact_title = None if hud_lines else cams[0].name)
+    rest = [overlay_hud(panels[i], compact_title = cams[i].name) for i in range(1, 4)]
+    return compose_quad(p00, *rest, divider = divider)

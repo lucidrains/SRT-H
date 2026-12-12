@@ -9,7 +9,7 @@
 
 import std/[math, sequtils]
 import nimpy
-import ./[math3d, fem, contact]
+import ./[math3d, fem, contact, render]
 
 type
   ToolMode = enum
@@ -107,6 +107,7 @@ type
     tissueTears, thermalInjuries, toolCollisions, dissectSpreadBreaks: int
     bloodLossMl, entericLeakMl, maxAppStress, peakArteryTemp, cecumPeakStress: float64
     rngState: uint32
+    fb: FrameBuffer
 
 const
   BodyTempC = 37.0
@@ -1129,3 +1130,210 @@ proc get_telemetry(h: int): (array[14, float64], array[23, int32]) {.exportpy.} 
       s.dissectSpreadBreaks.int32,
     ],
   )
+
+# Native Z-buffered endoscopic rendering
+
+proc renderAppendFrame(s: AppendSim, cam: CamParams) =
+  s.fb.ensureSize(cam.width, cam.height)
+  s.fb.clearBackdrop(rgb(54, 24, 30), vignetteScale = 0.68'f32, cavityTexture = true)
+
+  # 1. Deformable FEM organs (cecum = 0, inflamed appendix = 1, adipose mesoappendix bed = 2)
+  let cecBase = if s.cecumInjured: rgb(156, 72, 78) else: rgb(196, 120, 126)
+  let organMats = [
+    makeTissueMat(
+      cecBase, specPow = 26.0'f32, specGain = 0.36'f32, fresnel = 0.18'f32,
+      texAmp = 0.20'f32, texFreq = 220.0'f32, texKind = tkBowel, bumpAmp = 0.26'f32, sss = 0.48'f32,
+    ),
+    makeTissueMat(
+      rgb(218, 70, 76), specPow = 38.0'f32, specGain = 0.50'f32, fresnel = 0.24'f32,
+      texAmp = 0.24'f32, texFreq = 270.0'f32, texKind = tkAppendix, bumpAmp = 0.30'f32, sss = 0.46'f32,
+    ),
+    makeTissueMat(
+      rgb(212, 178, 102), specPow = 26.0'f32, specGain = 0.36'f32, fresnel = 0.16'f32,
+      texAmp = 0.24'f32, texFreq = 250.0'f32, texKind = tkFat, bumpAmp = 0.34'f32, sss = 0.36'f32,
+    ),
+  ]
+  let organSegs = [SegOrgan0, SegOrgan1, SegOrgan2]
+  s.fb.drawFemMesh(cam, s.fem, organMats, organSegs)
+
+  # 2. Connective fibers (mesoappendix window & leaf)
+  let winMat = makeTissueMat(rgb(240, 208, 214), specPow = 14.0'f32, specGain = 0.18'f32, fresnel = 0.12'f32, texAmp = 0.0'f32, texKind = tkNone, bumpAmp = 0.0'f32, sss = 0.40'f32)
+  let leafMat = makeTissueMat(rgb(228, 202, 148), specPow = 14.0'f32, specGain = 0.16'f32, fresnel = 0.12'f32, texAmp = 0.0'f32, texKind = tkNone, bumpAmp = 0.0'f32, sss = 0.36'f32)
+  for f in s.fibers:
+    if not f.intact: continue
+    let pa = s.fiberPos(f.aKind, f.aVessel, f.aIdx)
+    let pb = s.fiberPos(f.bKind, f.bVessel, f.bIdx)
+    if f.kind == fkMesoWindow:
+      s.fb.drawCapsule(cam, pa, pb, 0.00055, winMat, SegFiber, minPixelRadius = 0.65)
+    else:
+      s.fb.drawCapsule(cam, pa, pb, 0.00042, leafMat, SegFiber, minPixelRadius = 0.55)
+
+  # 3. Tubular vessels (Ileocolic Artery, Appendiceal Base, thermally-blanching/charring Appendiceal Artery)
+  let ileoMat = makeTissueMat(rgb(198, 34, 46), specPow = 34.0'f32, specGain = 0.44'f32, fresnel = 0.22'f32, texAmp = 0.16'f32, texFreq = 280.0'f32, texKind = tkVessel, bumpAmp = 0.18'f32, sss = 0.46'f32)
+  let baseMat = makeTissueMat(rgb(222, 132, 124), specPow = 28.0'f32, specGain = 0.38'f32, fresnel = 0.20'f32, texAmp = 0.18'f32, texFreq = 260.0'f32, texKind = tkVessel, bumpAmp = 0.20'f32, sss = 0.44'f32)
+  let vesselSegs = [SegVessel0, SegVessel1, SegVessel2]
+  for vid in VesselId:
+    template vs: Vessel = s.vessels[vid]
+    let vSeg = vesselSegs[ord(vid)]
+    var arcS = 0.0
+    for i in 0 ..< max(0, vs.pos.len - 1):
+      let segLen = norm(vs.pos[i + 1] - vs.pos[i])
+      if not vs.segCut[i]:
+        let pinch =
+          if vs.nodeLooped[i] or vs.nodeLooped[i + 1]: 0.50
+          elif vid == vAppendicealArtery and (vs.nodeCoag[i] > 0.8 or vs.nodeCoag[i + 1] > 0.8): 0.72
+          else: 1.0
+        if vid == vIleocolicArtery:
+          s.fb.drawCapsule(cam, vs.pos[i], vs.pos[i + 1], vs.radius * pinch, ileoMat, vSeg, minPixelRadius = 0.9, uOffset = arcS)
+        elif vid == vAppendicealBase:
+          s.fb.drawCapsule(cam, vs.pos[i], vs.pos[i + 1], vs.radius * pinch, baseMat, vSeg, minPixelRadius = 0.9, uOffset = arcS)
+        else:
+          proc artMat(k: int): Material =
+            let coag = float32(vs.nodeCoag[k])
+            var c = lerpRgb(rgb(234, 44, 54), rgb(198, 172, 128), coag)
+            var em = 0.0'f32
+            if vs.nodeTemp[k] > 65.0:
+              let hot = float32(min(1.0, (vs.nodeTemp[k] - 65.0) / 35.0))
+              c = lerpRgb(c, rgb(255, 214, 108), 0.55'f32 * hot)
+              em = 0.48'f32 * hot
+            result = makeTissueMat(
+              c, specPow = 32.0'f32, specGain = 0.42'f32, fresnel = 0.22'f32,
+              texAmp = 0.18'f32, texFreq = 300.0'f32, texKind = tkVessel, bumpAmp = 0.20'f32, sss = 0.44'f32, texParam = coag,
+            )
+            result.emissive = em
+          s.fb.drawCapsule(cam, vs.pos[i], vs.pos[i + 1], vs.radius * pinch, artMat(i), artMat(i + 1), vSeg, minPixelRadius = 0.9, uOffset = arcS)
+      arcS += segLen
+
+  # 4. Pretied braided Roeder-knot Endoloops
+  let loopOkMat = makeTissueMat(rgb(206, 152, 255), specPow = 36.0'f32, specGain = 0.48'f32, fresnel = 0.22'f32, texAmp = 0.20'f32, texKind = tkBraidedSuture, bumpAmp = 0.22'f32, sss = 0.10'f32)
+  let loopBadMat = makeTissueMat(rgb(255, 110, 90), specPow = 36.0'f32, specGain = 0.48'f32, fresnel = 0.22'f32, texAmp = 0.20'f32, texKind = tkBraidedSuture, bumpAmp = 0.22'f32, sss = 0.10'f32)
+  for lp in s.loops:
+    template vs: Vessel = s.vessels[lp.vesselId]
+    let nidx = lp.nodeIdx
+    let pC = vs.pos[nidx]
+    let ax = normalized(vs.pos[min(vs.pos.len - 1, nidx + 1)] - vs.pos[max(0, nidx - 1)], vec3(1.0, 0.0, 0.0))
+    let refV = if abs(ax.y) < 0.9: vec3(0.0, 1.0, 0.0) else: vec3(1.0, 0.0, 0.0)
+    let uB = normalized(cross(ax, refV))
+    let vB = cross(ax, uB)
+    let rad = 0.0052 * (1.0 - 0.52 * lp.tightness)
+    let lMat = if lp.vesselId == vIleocolicArtery: loopBadMat else: loopOkMat
+    const nSeg = 12
+    var prevP = pC + uB * rad
+    var arcL = 0.0
+    for k in 1 .. nSeg:
+      let th = 2.0 * PI * float64(k) / float64(nSeg)
+      let curP = pC + (uB * cos(th) + vB * sin(th)) * rad
+      s.fb.drawCapsule(cam, prevP, curP, 0.00058, lMat, SegFastener, minPixelRadius = 0.75, uOffset = arcL)
+      arcL += norm(curP - prevP)
+      prevP = curP
+    let tail0 = pC + uB * rad
+    let tail1 = tail0 + uB * 0.0045 + vec3(0.0, -0.002, -0.002)
+    s.fb.drawCapsule(cam, tail0, tail1, 0.00050, lMat, SegFastener, minPixelRadius = 0.7)
+
+  # 5. Opaque Endobag metallic wire rim & drawstring pull-tab
+  let (axB, uBag, vBag) = s.bag.bagBasis()
+  let mPos = s.bag.mouthPos; let depth = s.bag.depth
+  let rMouth = s.bag.openRadius * (1.0 - 0.78 * s.bag.closure)
+  let rBody = s.bag.openRadius * 1.04
+  let rimCol =
+    if s.bag.closed: rgb(88, 244, 184)
+    elif s.bag.appendixInBag: rgb(124, 224, 255)
+    else: rgb(164, 206, 232)
+  let rimMat = makeMetalMat(rimCol, specPow = 48.0'f32, specGain = 0.62'f32, texKind = tkBrushedMetal, bumpAmp = 0.08'f32, warmEnv = true)
+  const nBag = 16
+  var rimPts, midPts, botPts: array[nBag + 1, Vec3]
+  for k in 0 .. nBag:
+    let th = 2.0 * PI * float64(k) / float64(nBag)
+    let dir = uBag * cos(th) + vBag * sin(th)
+    rimPts[k] = mPos + dir * rMouth
+    midPts[k] = mPos + axB * (0.55 * depth) + dir * rBody
+    botPts[k] = mPos + axB * depth + dir * (0.48 * rBody)
+  for k in 0 ..< nBag:
+    s.fb.drawCapsule(cam, rimPts[k], rimPts[k + 1], 0.00068, rimMat, SegBagOrNeedle, minPixelRadius = 0.85)
+  let tabPos = s.bag.bagTabPos()
+  let tabMat = makeMetalMat(rgb(76, 242, 174), specPow = 36.0'f32, specGain = 0.50'f32, texKind = tkMatteCollar, bumpAmp = 0.10'f32, warmEnv = true)
+  s.fb.drawCapsule(cam, mPos, tabPos, 0.00055, tabMat, SegBagOrNeedle, minPixelRadius = 0.75)
+  s.fb.drawSphere(cam, tabPos, 0.0020, tabMat, SegBagOrNeedle, minPixelRadius = 1.4)
+
+  # 6. Opaque droplets (blood & enteric; wispy smoke drawn alpha-blended after opaque pass)
+  let bloodMat = makeTissueMat(rgb(228, 20, 30), specPow = 54.0'f32, specGain = 0.72'f32, fresnel = 0.28'f32, texAmp = 0.0'f32, texKind = tkNone, bumpAmp = 0.0'f32, sss = 0.45'f32)
+  let entMat = makeTissueMat(rgb(184, 162, 42), specPow = 40.0'f32, specGain = 0.52'f32, fresnel = 0.22'f32, texAmp = 0.0'f32, texKind = tkNone, bumpAmp = 0.0'f32, sss = 0.36'f32)
+  for dr in s.droplets:
+    if dr.kind == dkBlood:
+      s.fb.drawSphere(cam, dr.pos, 0.0011, bloodMat, SegBlood, minPixelRadius = 1.0)
+    elif dr.kind == dkEnteric:
+      s.fb.drawSphere(cam, dr.pos, 0.0011, entMat, SegBileEnteric, minPixelRadius = 1.0)
+
+  # 7. Articulated 3-capsule bimanual instruments
+  for a in 0..1:
+    template d: Instrument = s.inst[a]
+    var (collarCol, jawCol) =
+      if a == 0: (rgb(56, 148, 245), rgb(202, 218, 236))
+      else:
+        case d.toolMode
+        of tmDissector: (rgb(242, 178, 48), rgb(224, 208, 178))
+        of tmCautery: (rgb(255, 134, 28), rgb(242, 214, 140))
+        of tmEndoloop: (rgb(178, 108, 252), rgb(218, 198, 246))
+        of tmScissors: (rgb(238, 68, 138), rgb(236, 238, 246))
+    var jawEm = 0.0'f32
+    if a == 1 and d.toolMode == tmCautery and d.cauteryActive:
+      jawCol = rgb(255, 226, 92)
+      jawEm = 0.58'f32
+    let segId = if a == 0: SegToolLeft else: SegToolRight
+    s.fb.drawInstrument(cam, d.lastGeom, collarCol, jawCol, segId, jawEmissive = jawEm, warmEnv = true)
+
+    if a == 1 and d.toolMode == tmEndoloop and d.jawAngle > 0.35:
+      let zDir = d.lastGeom.eFwd
+      let yDir = d.lastGeom.eOpen
+      let lCent = d.tipWorld() + zDir * 0.0038
+      const nL = 12
+      var prevL = lCent + zDir * 0.0046
+      var arcL = 0.0
+      for k in 1 .. nL:
+        let th = 2.0 * PI * float64(k) / float64(nL)
+        let curL = lCent + (zDir * cos(th) + yDir * sin(th)) * 0.0046
+        s.fb.drawCapsule(cam, prevL, curL, 0.00048, loopOkMat, SegFastener, minPixelRadius = 0.7, uOffset = arcL)
+        arcL += norm(curL - prevL)
+        prevL = curL
+
+  # 8. Translucent pass (Z-tested against opaque geometry): crinkled Endobag pouch, RF glow, wispy cautery smoke
+  let pouchCol = if s.bag.closed: rgb(82, 226, 176) else: rgb(96, 192, 228)
+  for k in 0 ..< nBag:
+    s.fb.drawAlphaTriangle(cam, rimPts[k], rimPts[k + 1], midPts[k + 1], pouchCol, 0.16'f32, SegBagOrNeedle)
+    s.fb.drawAlphaTriangle(cam, rimPts[k], midPts[k + 1], midPts[k], pouchCol, 0.16'f32, SegBagOrNeedle)
+    s.fb.drawAlphaTriangle(cam, midPts[k], midPts[k + 1], botPts[k + 1], pouchCol, 0.18'f32, SegBagOrNeedle)
+    s.fb.drawAlphaTriangle(cam, midPts[k], botPts[k + 1], botPts[k], pouchCol, 0.18'f32, SegBagOrNeedle)
+
+  if s.inst[1].toolMode == tmCautery and s.inst[1].cauteryActive:
+    let tip = s.inst[1].tipWorld()
+    s.fb.drawAlphaSphere(cam, tip, 0.0038, rgb(255, 206, 72), 0.76'f32, SegToolRight, writeSegThresh = 2.0'f32, wispy = false)
+
+  for dr in s.droplets:
+    if dr.kind == dkSmoke:
+      let fade = float32(clamp(1.0 - dr.age / 0.75, 0.0, 1.0))
+      let rad = 0.0020 + 0.0034 * dr.age
+      s.fb.drawAlphaSphere(cam, dr.pos, rad, rgb(222, 226, 236), 0.62'f32 * fade, SegSmoke, writeSegThresh = 0.22'f32, wispy = true)
+
+proc render_camera(
+  h: int, ex, ey, ez, tx, ty, tz, ux, uy, uz, fovDeg: float64,
+  width, height: int, includeDepthSeg: bool,
+): (seq[byte], seq[byte], seq[byte]) {.exportpy.} =
+  let s = sims[h]
+  let cam = makeCam(vec3(ex, ey, ez), vec3(tx, ty, tz), vec3(ux, uy, uz), fovDeg, width, height)
+  s.renderAppendFrame(cam)
+  if includeDepthSeg:
+    (s.fb.rgb, s.fb.packDepthBytes(), s.fb.seg)
+  else:
+    (s.fb.rgb, @[], @[])
+
+proc render_cameras(
+  h: int, camSpecs: openArray[float64], width, height: int, includeDepthSeg: bool,
+): (seq[byte], seq[byte], seq[byte]) {.exportpy.} =
+  let s = sims[h]
+  let nCams = camSpecs.len div 10
+  var outRgb, outDepth, outSeg: seq[byte]
+  for k in 0 ..< nCams:
+    let cam = parseCamSpec(camSpecs, k * 10, width, height)
+    s.renderAppendFrame(cam)
+    s.fb.appendFrame(includeDepthSeg, outRgb, outDepth, outSeg)
+  (outRgb, outDepth, outSeg)

@@ -16,6 +16,7 @@ from SRT_H.envs.appendectomy import (
     render_append_quad,
     run_hemostasis_demo,
     run_unsafe_append_demo,
+    srt_append_cameras,
 )
 from SRT_H.envs.cholecystectomy import (
     CHOLE_CORRECTIVE_COMMANDS,
@@ -33,7 +34,9 @@ from SRT_H.envs.cholecystectomy import (
     collect_chole_demo,
     render_chole_quad,
     run_unsafe_cut_demo,
+    srt_chole_cameras,
 )
+from SRT_H.envs.common import SEG_NAMES, SRT_CAMERA_NAMES
 from SRT_H.envs.suturing import (
     KNOT_TIE_PHASES,
     ClosedLoopDemo,
@@ -44,6 +47,7 @@ from SRT_H.envs.suturing import (
     classify_knot,
     collect_knot_tie_demo,
     render_multiview_quad,
+    srt_suture_cameras,
 )
 
 DEFAULT_ENV = 'cholecystectomy'

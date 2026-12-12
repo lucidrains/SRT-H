@@ -16,6 +16,7 @@ from SRT_H.envs.cholecystectomy.render import (
     default_chole_cameras,
     render_chole_camera,
     render_chole_quad,
+    srt_chole_cameras,
 )
 from SRT_H.envs.cholecystectomy.teachers import (
     CholeDemo,

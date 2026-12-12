@@ -1,0 +1,1186 @@
+## Shared native Z-buffered multi-view endoscopic software rasterizer.
+## Zero-GPU, deterministic per-pixel Z-buffering with:
+## - rest-pose material-locked procedural biological textures (zero texture swimming)
+## - single-pass analytic 3D value-noise + gradient bump mapping with automatic distance LOD
+## - organ-specific shaders (hepatic lobules, gallbladder serosal capillaries, haustral bowel,
+##   hyperemic appendix, adipose fat globules, dermal pores & fibrous wound margins,
+##   fibromuscular/charred vessels, braided suture, brushed surgical steel & serrated jaws)
+## - biological subsurface scattering (RGB wrap diffuse) + dual-hemisphere metal reflections
+## - coaxial laparoscopic headlamp attenuation, filmic highlight shoulder, wispy cautery smoke,
+##   crinkled translucent Endobag film, metric depth (float32), and 16-class segmentation IDs.
+
+import std/math
+import ./[math3d, fem, contact]
+
+# semantic segmentation class IDs (shared across all surgical envs)
+
+const
+  SegBackground*  = 0'u8
+  SegOrgan0*      = 1'u8  # liver / cecum / wound lip 0
+  SegOrgan1*      = 2'u8  # gallbladder / appendix / wound lip 1
+  SegOrgan2*      = 3'u8  # mesoappendix bed
+  SegVessel0*     = 4'u8  # CBD / ileocolic artery
+  SegVessel1*     = 5'u8  # cystic duct / appendiceal base
+  SegVessel2*     = 6'u8  # cystic artery / appendiceal artery
+  SegFiber*       = 7'u8  # adhesion / fascia / serosal fibers
+  SegFastener*    = 8'u8  # titanium clips / Roeder endoloops
+  SegBagOrNeedle* = 9'u8  # laparoscopic endobag / curved needle
+  SegSuture*      = 10'u8 # Cosserat suture thread / piercing anchors
+  SegToolLeft*    = 11'u8 # left surgical instrument
+  SegToolRight*   = 12'u8 # right surgical instrument
+  SegBlood*       = 13'u8 # arterial blood droplets
+  SegBileEnteric* = 14'u8 # bile / enteric fluid droplets
+  SegSmoke*       = 15'u8 # electrocautery smoke plumes
+
+  NearPlane* = 0.0035
+  FarDepth*  = 1.0e9'f32
+
+# types
+
+type
+  TexKind* = enum
+    tkNone          # smooth wet material (droplets, fibers)
+    tkLiver         # Glisson's capsule hepatic lobules & venous mottling
+    tkGallbladder   # biliary olive marbling & fine red subserosal capillaries
+    tkBowel         # haustral rose-salmon mucosa & branching mesenteric venules
+    tkAppendix      # hyperemic erythematous serosa, engorged vessels & fibrin flecks
+    tkFat           # bubbly golden-ochre adipose globules & vascular septa
+    tkVessel        # fibromuscular rings, adventitia & thermal char (texParam = coag)
+    tkSkinLip       # dermal pore micro-grain -> fibrous wet wound margin (texParam = wound)
+    tkBraidedSuture # helical braided silk/Vicryl cord weave (cylindrical u, phi)
+    tkBrushedMetal  # longitudinal brushed surgical steel + tissue environment bounce
+    tkKnurledJaw    # atraumatic transverse jaw serrations + metallic reflection
+    tkMatteCollar   # micro-stippled satin elastomer tool-ID sleeve
+
+  Rgb* = object
+    r*, g*, b*: float32
+
+  Material* = object
+    base*: Rgb
+    specPow*: float32
+    specGain*: float32
+    fresnel*: float32
+    texAmp*: float32
+    texFreq*: float32
+    metallic*: float32
+    emissive*: float32
+    sss*: float32        # subsurface scatter wrap strength (0..1)
+    bumpAmp*: float32    # analytic normal perturbation strength
+    texKind*: TexKind
+    texParam*: float32   # shader-specific param (coagulation, wound blend, etc.)
+    warmEnv*: bool       # true = peritoneal warm crimson bounce, false = cool benchtop
+
+  CamParams* = object
+    eye*, target*, up*: Vec3
+    right*, camUp*, fwd*: Vec3
+    lightPos*: Vec3
+    fovDeg*: float64
+    width*, height*: int
+    focal*, invFocal*, cx*, cy*: float64
+
+  FrameBuffer* = object
+    width*, height*: int
+    rgb*: seq[byte]
+    depth*: seq[float32]
+    seg*: seq[byte]
+    vNorms*: seq[Vec3]
+    projU*, projV*, projZ*: seq[float64]
+
+const
+  FillLightDir = vec3(0.2206, -0.6819, 0.7019) # normalized(0.22, -0.68, 0.70)
+
+{.push inline.}
+
+func rgb*(r, g, b: float32): Rgb = Rgb(r: r, g: g, b: b)
+
+func lerpRgb*(a, b: Rgb, t: float32): Rgb =
+  let u = clamp(t, 0.0'f32, 1.0'f32)
+  let s = 1.0'f32 - u
+  Rgb(r: a.r * s + b.r * u, g: a.g * s + b.g * u, b: a.b * s + b.b * u)
+
+func toByte(x: float32): byte =
+  if x <= 0.0'f32: 0'u8
+  elif x >= 255.0'f32: 255'u8
+  else: byte(x + 0.5'f32)
+
+func toneMapByte(x: float32): byte =
+  # Linear up to 196, smooth C1 filmic highlight rolloff above 196 -> preserves rich wet specular color
+  if x <= 0.0'f32: 0'u8
+  elif x <= 196.0'f32: byte(x + 0.5'f32)
+  else:
+    let over = x - 196.0'f32
+    let mapped = 196.0'f32 + 59.0'f32 * (over / (over + 59.0'f32))
+    if mapped >= 255.0'f32: 255'u8 else: byte(mapped + 0.5'f32)
+
+func smoothstepf(e0, e1, x: float32): float32 =
+  let t = clamp((x - e0) / (e1 - e0), 0.0'f32, 1.0'f32)
+  t * t * (3.0'f32 - 2.0'f32 * t)
+
+func makeTissueMat*(
+  base: Rgb,
+  specPow = 24.0'f32,
+  specGain = 0.34'f32,
+  fresnel = 0.16'f32,
+  texAmp = 0.18'f32,
+  texFreq = 220.0'f32,
+  texKind = tkNone,
+  bumpAmp = 0.22'f32,
+  sss = 0.38'f32,
+  texParam = 0.0'f32,
+  warmEnv = true,
+): Material =
+  Material(
+    base: base, specPow: specPow, specGain: specGain, fresnel: fresnel,
+    texAmp: texAmp, texFreq: texFreq, metallic: 0.0'f32, emissive: 0.0'f32,
+    sss: sss, bumpAmp: bumpAmp, texKind: texKind, texParam: texParam, warmEnv: warmEnv,
+  )
+
+func makeMetalMat*(
+  base: Rgb,
+  specPow = 44.0'f32,
+  specGain = 0.58'f32,
+  fresnel = 0.24'f32,
+  emissive = 0.0'f32,
+  texKind = tkBrushedMetal,
+  bumpAmp = 0.10'f32,
+  warmEnv = true,
+): Material =
+  Material(
+    base: base, specPow: specPow, specGain: specGain, fresnel: fresnel,
+    texAmp: 0.14'f32, texFreq: 260.0'f32, metallic: 0.72'f32, emissive: emissive,
+    sss: 0.0'f32, bumpAmp: bumpAmp, texKind: texKind, texParam: 0.0'f32, warmEnv: warmEnv,
+  )
+
+func makeCam*(eye, target, up: Vec3, fovDeg: float64, width, height: int): CamParams =
+  let fwd = normalized(target - eye, vec3(0.0, 1.0, 0.0))
+  var right = cross(fwd, up)
+  if norm(right) < 1e-6:
+    right = cross(fwd, vec3(0.0, 1.0, 0.0))
+  right = normalized(right, vec3(1.0, 0.0, 0.0))
+  let camUp = cross(right, fwd)
+  let focal = 0.5 * float64(height) / tan(degToRad(fovDeg) * 0.5)
+  # coaxial endoscopic light slightly offset from lens axis
+  let lightPos = eye + camUp * 0.0045 + right * 0.0030
+  CamParams(
+    eye: eye, target: target, up: up,
+    right: right, camUp: camUp, fwd: fwd, lightPos: lightPos,
+    fovDeg: fovDeg, width: width, height: height,
+    focal: focal, invFocal: 1.0 / max(focal, 1e-6),
+    cx: 0.5 * float64(width), cy: 0.5 * float64(height),
+  )
+
+func projectPoint*(cam: CamParams, p: Vec3): (float64, float64, float64) =
+  let rel = p - cam.eye
+  let xc = dot(rel, cam.right)
+  let yc = dot(rel, cam.camUp)
+  let zc = dot(rel, cam.fwd)
+  let invZ = 1.0 / max(zc, 1e-5)
+  (cam.cx + cam.focal * xc * invZ, cam.cy - cam.focal * yc * invZ, zc)
+
+func pixelRay*(cam: CamParams, px, py: int): Vec3 =
+  let rx = (float64(px) + 0.5 - cam.cx) * cam.invFocal
+  let ry = (cam.cy - (float64(py) + 0.5)) * cam.invFocal
+  normalized(cam.fwd + cam.right * rx + cam.camUp * ry)
+
+func fastSpecPow(x, n: float64): float32 =
+  # Schlick squared rational specular lobe (5 FLOPs, zero libm pow)
+  let d = 1.0 - x
+  let q = x / (x + 0.5 * n * d + 1e-9)
+  float32(q * q)
+
+# Deterministic zero-trig 3D value noise with exact analytic gradient (8 integer hashes per octave)
+
+func hash3f(ix, iy, iz: int32): float32 =
+  var h = (cast[uint32](ix) * 374761393'u32) xor (cast[uint32](iy) * 668265263'u32) xor (cast[uint32](iz) * 2147483647'u32)
+  h = (h xor (h shr 13)) * 1274126177'u32
+  h = h xor (h shr 16)
+  float32(h and 0xFFFF'u32) * (1.0'f32 / 65535.0'f32)
+
+func hash2f(ix, iy: int32): float32 =
+  var h = (cast[uint32](ix) * 374761393'u32) xor (cast[uint32](iy) * 668265263'u32)
+  h = (h xor (h shr 13)) * 1274126177'u32
+  h = h xor (h shr 16)
+  float32(h and 0xFFFF'u32) * (1.0'f32 / 65535.0'f32)
+
+func vnoise2(x, y: float32): float32 =
+  let fx = floor(x); let fy = floor(y)
+  let ix = int32(fx); let iy = int32(fy)
+  let tx = x - fx; let ty = y - fy
+  let ux = tx * tx * (3.0'f32 - 2.0'f32 * tx)
+  let uy = ty * ty * (3.0'f32 - 2.0'f32 * ty)
+  let a = hash2f(ix, iy)
+  let b = hash2f(ix + 1, iy)
+  let c = hash2f(ix, iy + 1)
+  let d = hash2f(ix + 1, iy + 1)
+  let ab = a + (b - a) * ux
+  let cd = c + (d - c) * ux
+  ab + (cd - ab) * uy
+
+func vnoise3Grad(x, y, z: float32): tuple[v, gx, gy, gz: float32] =
+  let fx = floor(x); let fy = floor(y); let fz = floor(z)
+  let ix = int32(fx); let iy = int32(fy); let iz = int32(fz)
+  let tx = x - fx; let ty = y - fy; let tz = z - fz
+  let ux = tx * tx * (3.0'f32 - 2.0'f32 * tx)
+  let uy = ty * ty * (3.0'f32 - 2.0'f32 * ty)
+  let uz = tz * tz * (3.0'f32 - 2.0'f32 * tz)
+  let dux = 6.0'f32 * tx * (1.0'f32 - tx)
+  let duy = 6.0'f32 * ty * (1.0'f32 - ty)
+  let duz = 6.0'f32 * tz * (1.0'f32 - tz)
+
+  let c000 = hash3f(ix, iy, iz)
+  let c100 = hash3f(ix + 1, iy, iz)
+  let c010 = hash3f(ix, iy + 1, iz)
+  let c110 = hash3f(ix + 1, iy + 1, iz)
+  let c001 = hash3f(ix, iy, iz + 1)
+  let c101 = hash3f(ix + 1, iy, iz + 1)
+  let c011 = hash3f(ix, iy + 1, iz + 1)
+  let c111 = hash3f(ix + 1, iy + 1, iz + 1)
+
+  let k0 = c000
+  let k1 = c100 - c000
+  let k2 = c010 - c000
+  let k3 = c001 - c000
+  let k4 = c000 - c100 - c010 + c110
+  let k5 = c000 - c010 - c001 + c011
+  let k6 = c000 - c100 - c001 + c101
+  let k7 = -c000 + c100 + c010 + c001 - c110 - c011 - c101 + c111
+
+  let uxy = ux * uy; let uyz = uy * uz; let uzx = uz * ux
+  result.v = k0 + k1 * ux + k2 * uy + k3 * uz + k4 * uxy + k5 * uyz + k6 * uzx + k7 * uxy * uz
+  result.gx = dux * (k1 + k4 * uy + k6 * uz + k7 * uyz)
+  result.gy = duy * (k2 + k5 * uz + k4 * ux + k7 * uzx)
+  result.gz = duz * (k3 + k6 * ux + k5 * uy + k7 * uxy)
+
+func fastCos01(t: float32): float32 =
+  # Fast C1 periodic cosine approximation for t in cycles (period = 1.0, range [-1, 1])
+  let x = (t - floor(t)) * 2.0'f32 - 1.0'f32 # [-1, 1]
+  let ax = abs(x)
+  let u = ax * ax * (3.0'f32 - 2.0'f32 * ax)
+  2.0'f32 * u - 1.0'f32
+
+func fastSin01(t: float32): float32 =
+  fastCos01(t - 0.25'f32)
+
+func ridgeThin(v: float32): float32 =
+  # Crisp, hair-thin branching micro-capillaries along the 0.5 isosurface of domain-warped noise
+  let r = 1.0'f32 - abs(2.0'f32 * v - 1.0'f32)
+  let r2 = r * r
+  let r4 = r2 * r2
+  r4 * r4
+
+func ridgeMed(v: float32): float32 =
+  let r = 1.0'f32 - abs(2.0'f32 * v - 1.0'f32)
+  let r2 = r * r
+  r2 * r2
+
+# Orthonormal irrational-angle 3D domain rotations eliminate cubic-lattice grid alignment completely
+func rotOct1(x, y, z: float32): tuple[x, y, z: float32] =
+  (0.80'f32 * x - 0.60'f32 * y,
+   0.48'f32 * x + 0.64'f32 * y - 0.60'f32 * z,
+   0.36'f32 * x + 0.48'f32 * y + 0.80'f32 * z)
+
+func rotOct2(x, y, z: float32): tuple[x, y, z: float32] =
+  (0.36'f32 * x + 0.48'f32 * y - 0.80'f32 * z,
+   -0.80'f32 * x + 0.60'f32 * y,
+   0.48'f32 * x + 0.64'f32 * y + 0.60'f32 * z)
+
+# Map gradient from rotated noise space back into world space (transpose of orthonormal rotOct1/2)
+func unrotGrad1(gx, gy, gz: float32): tuple[x, y, z: float32] =
+  (0.80'f32 * gx + 0.48'f32 * gy + 0.36'f32 * gz,
+   -0.60'f32 * gx + 0.64'f32 * gy + 0.48'f32 * gz,
+   -0.60'f32 * gy + 0.80'f32 * gz)
+
+func unrotGrad2(gx, gy, gz: float32): tuple[x, y, z: float32] =
+  (0.36'f32 * gx - 0.80'f32 * gy + 0.48'f32 * gz,
+   0.48'f32 * gx + 0.60'f32 * gy + 0.64'f32 * gz,
+   -0.80'f32 * gx + 0.60'f32 * gz)
+
+# Domain-rotated 3D value-noise octaves with automatic pixel-footprint LOD & world-space gradient
+
+func sampleOct1(x, y, z, freq, pixWorld: float32, minLod = 0.14'f32): tuple[v, gx, gy, gz, lod: float32] =
+  let lod = clamp(1.35'f32 - freq * pixWorld * 1.9'f32, minLod, 1.0'f32)
+  if lod <= 0.02'f32: return (0.5'f32, 0.0'f32, 0.0'f32, 0.0'f32, 0.0'f32)
+  let p = rotOct1(x, y, z)
+  let n = vnoise3Grad(p.x, p.y, p.z)
+  let g = unrotGrad1(n.gx, n.gy, n.gz)
+  (n.v, g.x, g.y, g.z, lod)
+
+func sampleOct2(x, y, z, freq, pixWorld: float32): tuple[v, gx, gy, gz, lod: float32] =
+  let lod = clamp(1.35'f32 - freq * pixWorld * 2.0'f32, 0.0'f32, 1.0'f32)
+  if lod <= 0.02'f32: return (0.5'f32, 0.0'f32, 0.0'f32, 0.0'f32, 0.0'f32)
+  let p = rotOct2(x, y, z)
+  let n = vnoise3Grad(p.x, p.y, p.z)
+  let g = unrotGrad2(n.gx, n.gy, n.gz)
+  (n.v, g.x, g.y, g.z, lod)
+
+func perturbNormal(n: Vec3, gx, gy, gz, strength: float32): Vec3 =
+  if strength <= 1e-5'f32: return n
+  let g = vec3(float64(gx), float64(gy), float64(gz))
+  let gTan = g - n * dot(g, n)
+  normalized(n - gTan * float64(strength), n)
+
+func shadeEndoscopic*(
+  cam: CamParams,
+  worldP, restP, nIn: Vec3,
+  mat: Material,
+  cylU: float32 = 0.0'f32,
+  cylCPhi: float32 = 1.0'f32,
+  cylSPhi: float32 = 0.0'f32,
+  cylAxis: Vec3 = Vec3Zero,
+): Rgb =
+  let toEye = cam.eye - worldP
+  let eyeDist = max(norm(toEye), 1e-6)
+  let viewDir = toEye / eyeDist
+
+  let toLight = cam.lightPos - worldP
+  let lDist = max(norm(toLight), 1e-6)
+  let lDir = toLight / lDist
+
+  var n = nIn
+  if dot(n, viewDir) < 0.0:
+    n = -n
+
+  # Automatic procedural LOD factor (prevents aliasing at 64x64 / far views, crisps up in wrist cams)
+  let pixWorld = float32(eyeDist * cam.invFocal)
+
+  var base = mat.base
+  var specGain = mat.specGain
+  var specPow = mat.specPow
+  var fresnel = mat.fresnel
+  var sss = mat.sss
+  var gx = 0.0'f32; var gy = 0.0'f32; var gz = 0.0'f32
+  var bumpStrength = mat.bumpAmp
+
+  let rx = float32(restP.x)
+  let ry = float32(restP.y)
+  let rz = float32(restP.z)
+  let fBase = mat.texFreq
+
+  case mat.texKind
+  of tkNone:
+    bumpStrength = 0.0'f32
+
+  of tkLiver:
+    # Hepatic parenchyma: rich burgundy-mahogany with fine 1-2 mm lobular speckling & wet Glisson's capsule
+    let f1 = fBase * 0.90'f32; let f2 = fBase * 2.15'f32
+    let o1 = sampleOct1(rx * f1, ry * f1, rz * f1, f1, pixWorld, 0.12'f32)
+    let o2 = sampleOct2(rx * f2 + o1.v * 0.75'f32, ry * f2 - o1.v * 0.65'f32, rz * f2 + 2.3'f32, f2, pixWorld)
+
+    let mottle = smoothstepf(0.18'f32, 0.84'f32, o1.v * 0.55'f32 + o2.v * 0.45'f32)
+    let darkLob = rgb(base.r * 0.74'f32, base.g * 0.66'f32, base.b * 0.76'f32)
+    let warmLob = rgb(min(255.0'f32, base.r * 1.14'f32), min(255.0'f32, base.g * 1.18'f32), min(255.0'f32, base.b * 1.04'f32))
+    base = lerpRgb(darkLob, warmLob, mottle)
+    base = lerpRgb(base, rgb(164, 72, 70), 0.26'f32 * ridgeThin(o2.v) * o2.lod)
+    base = lerpRgb(base, rgb(68, 18, 26), 0.44'f32 * ridgeThin(o1.v * 0.72'f32 + o2.v * 0.28'f32) * o1.lod)
+    specGain *= (0.86'f32 + 0.34'f32 * o2.v)
+
+    gx = o1.gx * 0.35'f32 * o1.lod + o2.gx * 0.72'f32 * o2.lod
+    gy = o1.gy * 0.35'f32 * o1.lod + o2.gy * 0.72'f32 * o2.lod
+    gz = o1.gz * 0.35'f32 * o1.lod + o2.gz * 0.72'f32 * o2.lod
+
+  of tkGallbladder:
+    # Translucent biliary serosa: isotropic olive-emerald marbling + hair-thin branching crimson capillaries
+    let f1 = fBase * 0.72'f32; let f2 = fBase * 1.65'f32
+    let o1 = sampleOct1(rx * f1 + 1.1'f32, ry * f1 - 0.7'f32, rz * f1 + 2.4'f32, f1, pixWorld, 0.15'f32)
+    let w1 = o1.v - 0.5'f32
+    let o2 = sampleOct2(rx * f2 + w1 * 1.35'f32, ry * f2 + o1.gx * 0.45'f32, rz * f2 - w1 * 1.25'f32 + 4.1'f32, f2, pixWorld)
+
+    let marble = smoothstepf(0.18'f32, 0.82'f32, o1.v * 0.70'f32 + o2.v * 0.30'f32)
+    let deepBile = rgb(base.r * 0.64'f32, base.g * 0.78'f32, base.b * 0.82'f32)
+    let ochreSerosa = rgb(min(255.0'f32, base.r * 1.38'f32), min(255.0'f32, base.g * 1.12'f32), base.b * 0.82'f32)
+    base = lerpRgb(deepBile, ochreSerosa, marble)
+
+    let cap = ridgeThin(o2.v) * o2.lod
+    base = lerpRgb(base, rgb(148, 36, 44), 0.62'f32 * cap)
+    specGain *= (0.88'f32 + 0.40'f32 * cap + 0.16'f32 * o2.v)
+
+    let w2 = (0.55'f32 + 0.45'f32 * cap) * o2.lod
+    gx = o1.gx * 0.42'f32 * o1.lod + o2.gx * w2
+    gy = o1.gy * 0.42'f32 * o1.lod + o2.gy * w2
+    gz = o1.gz * 0.42'f32 * o1.lod + o2.gz * w2
+
+  of tkBowel:
+    # Haustral rose-salmon cecum / colon wall + delicate branching mesenteric venules
+    let f1 = fBase * 0.68'f32; let f2 = fBase * 1.55'f32
+    let o1 = sampleOct1(rx * f1, ry * f1, rz * f1, f1, pixWorld, 0.14'f32)
+    let w1 = o1.v - 0.5'f32
+    let o2 = sampleOct2(rx * f2 + w1 * 1.45'f32, ry * f2 - w1 * 1.20'f32 + 2.3'f32, rz * f2 + o1.gy * 0.40'f32, f2, pixWorld)
+
+    let haustra = 0.5'f32 + 0.5'f32 * fastCos01(rx * 48.0'f32 + o1.v * 0.35'f32)
+    let tone = clamp(o1.v * 0.58'f32 + haustra * 0.24'f32 + o2.v * 0.18'f32, 0.0'f32, 1.0'f32)
+    let roseDeep = rgb(base.r * 0.82'f32, base.g * 0.70'f32, base.b * 0.74'f32)
+    let peachLight = rgb(min(255.0'f32, base.r * 1.12'f32), min(255.0'f32, base.g * 1.15'f32), min(255.0'f32, base.b * 1.08'f32))
+    base = lerpRgb(roseDeep, peachLight, tone)
+    base = lerpRgb(base, rgb(164, 32, 46), 0.54'f32 * ridgeThin(o2.v) * o2.lod)
+
+    gx = o1.gx * 0.45'f32 * o1.lod + o2.gx * 0.52'f32 * o2.lod + fastSin01(rx * 48.0'f32) * 0.18'f32 * o1.lod
+    gy = o1.gy * 0.45'f32 * o1.lod + o2.gy * 0.52'f32 * o2.lod
+    gz = o1.gz * 0.45'f32 * o1.lod + o2.gz * 0.52'f32 * o2.lod
+
+  of tkAppendix:
+    # Acutely inflamed hyperemic appendix: erythematous mottling, engorged fine vessels, pale fibrin flecks
+    let f1 = fBase * 0.78'f32; let f2 = fBase * 1.75'f32
+    let o1 = sampleOct1(rx * f1 + 2.1'f32, ry * f1 - 1.3'f32, rz * f1, f1, pixWorld, 0.15'f32)
+    let w1 = o1.v - 0.5'f32
+    let o2 = sampleOct2(rx * f2 + w1 * 1.35'f32, ry * f2 - w1 * 1.25'f32, rz * f2 + 3.1'f32, f2, pixWorld)
+
+    let hyper = smoothstepf(0.18'f32, 0.82'f32, o1.v * 0.65'f32 + o2.v * 0.35'f32)
+    let darkInflam = rgb(base.r * 0.74'f32, base.g * 0.50'f32, base.b * 0.58'f32)
+    let brightEryth = rgb(min(255.0'f32, base.r * 1.10'f32), min(255.0'f32, base.g * 1.20'f32), min(255.0'f32, base.b * 1.08'f32))
+    base = lerpRgb(darkInflam, brightEryth, hyper)
+    base = lerpRgb(base, rgb(120, 14, 24), 0.66'f32 * ridgeThin(o2.v) * o2.lod)
+    base = lerpRgb(base, rgb(232, 214, 178), 0.38'f32 * smoothstepf(0.76'f32, 0.90'f32, o1.v * 0.60'f32 + o2.v * 0.40'f32) * o2.lod)
+
+    gx = o1.gx * 0.45'f32 * o1.lod + o2.gx * 0.62'f32 * o2.lod
+    gy = o1.gy * 0.45'f32 * o1.lod + o2.gy * 0.62'f32 * o2.lod
+    gz = o1.gz * 0.45'f32 * o1.lod + o2.gz * 0.62'f32 * o2.lod
+
+  of tkFat:
+    # Tightly packed creamy-golden laparoscopic adipose lobules + soft pink connective septa & micro-capillaries
+    let f1 = fBase * 1.32'f32; let f2 = fBase * 2.45'f32
+    let o1 = sampleOct1(rx * f1, ry * f1, rz * f1, f1, pixWorld, 0.16'f32)
+    let o2 = sampleOct2(rx * f2 + (o1.v - 0.5'f32) * 0.85'f32 + 5.2'f32, ry * f2 - 3.4'f32, rz * f2 + 1.7'f32, f2, pixWorld)
+
+    let globule = smoothstepf(0.24'f32, 0.70'f32, o1.v * 0.58'f32 + o2.v * 0.42'f32)
+    let fatDomeCol = rgb(min(255.0'f32, base.r * 1.14'f32), min(255.0'f32, base.g * 1.15'f32), min(255.0'f32, base.b * 1.12'f32))
+    base = lerpRgb(rgb(168, 108, 76), fatDomeCol, globule)
+    base = lerpRgb(base, rgb(176, 40, 48), 0.58'f32 * ridgeThin(o2.v) * (1.0'f32 - 0.45'f32 * globule) * o2.lod)
+    specGain *= (0.65'f32 + 0.85'f32 * globule)
+
+    gx = o1.gx * 0.95'f32 * o1.lod + o2.gx * 0.80'f32 * o2.lod
+    gy = o1.gy * 0.95'f32 * o1.lod + o2.gy * 0.80'f32 * o2.lod
+    gz = o1.gz * 0.95'f32 * o1.lod + o2.gz * 0.80'f32 * o2.lod
+
+  of tkVessel:
+    # Tubular ducts & arteries: organic longitudinal adventitia, faint fibromuscular texture & thermal eschar
+    let f1 = fBase * 1.25'f32
+    let o1 = sampleOct1(rx * f1, ry * f1, rz * f1, f1, pixWorld, 0.0'f32)
+    let lodFine = clamp(1.30'f32 - 420.0'f32 * pixWorld * 2.1'f32, 0.0'f32, 1.0'f32)
+    let longStria = (vnoise2(cylCPhi * 8.0'f32 + cylSPhi * 8.0'f32, cylU * 110.0'f32) - 0.5'f32) * lodFine
+    let ring = fastCos01(cylU * 260.0'f32 + o1.v * 0.35'f32) * 0.07'f32 * lodFine
+
+    let coag = clamp(mat.texParam, 0.0'f32, 1.0'f32)
+    let modv = 1.0'f32 + mat.texAmp * ((o1.v - 0.5'f32) * 0.95'f32 + longStria * 0.65'f32 + ring)
+    base = rgb(base.r * modv, base.g * modv, base.b * modv)
+    if coag > 0.05'f32:
+      base = lerpRgb(base, rgb(74, 52, 40), 0.60'f32 * smoothstepf(0.42'f32, 0.82'f32, o1.v) * coag)
+      specGain *= (1.0'f32 - 0.70'f32 * coag)
+      bumpStrength *= (1.0'f32 + 1.40'f32 * coag)
+      sss *= (1.0'f32 - 0.82'f32 * coag)
+
+    gx = o1.gx * 0.60'f32 * o1.lod + float32(n.y) * longStria * 0.35'f32
+    gy = o1.gy * 0.60'f32 * o1.lod - float32(n.x) * longStria * 0.35'f32
+    gz = o1.gz * 0.60'f32 * o1.lod
+
+  of tkSkinLip:
+    # Suturing skin/dermal pad: fine isotropic skin-pore micro-grain -> moist fibrous crimson wound margin
+    let wound = clamp(mat.texParam, 0.0'f32, 1.0'f32)
+    let f1 = fBase * 0.72'f32; let f2 = fBase * 2.10'f32
+    let o1 = sampleOct1(rx * f1, ry * f1, rz * f1, f1, pixWorld, 0.14'f32)
+    let o2 = sampleOct2(rx * f2, ry * f2, rz * f2 * (1.0'f32 - 0.55'f32 * wound), f2, pixWorld)
+
+    let subMottle = (o1.v - 0.5'f32) * o1.lod
+    let skinMod = 1.0'f32 + 0.14'f32 * subMottle + 0.11'f32 * (o2.v - 0.5'f32) * o2.lod
+    let warmDrop = max(0.0'f32, -subMottle)
+    var skinCol = rgb(base.r * skinMod, base.g * (skinMod - 0.025'f32 * warmDrop), base.b * (skinMod - 0.035'f32 * warmDrop))
+
+    let porePit = smoothstepf(0.72'f32, 0.92'f32, o2.v) * (1.0'f32 - wound) * o2.lod
+    skinCol = lerpRgb(skinCol, rgb(base.r * 0.80'f32, base.g * 0.74'f32, base.b * 0.76'f32), 0.32'f32 * porePit)
+    if wound > 0.02'f32:
+      skinCol = lerpRgb(skinCol, rgb(120, 24, 34), 0.48'f32 * wound * ridgeThin(o2.v) * o2.lod)
+      specGain += 0.18'f32 * wound
+      specPow += 14.0'f32 * wound
+    base = skinCol
+
+    let w2 = (0.62'f32 + 0.42'f32 * wound) * o2.lod
+    gx = o1.gx * 0.30'f32 * o1.lod + o2.gx * w2
+    gy = o1.gy * 0.30'f32 * o1.lod + o2.gy * w2
+    gz = o1.gz * 0.30'f32 * o1.lod + o2.gz * w2
+
+  of tkBraidedSuture:
+    # Helical braided silk/Vicryl suture weave (seamless across phi via trig identities, zero atan2)
+    let braidFreq = 950.0'f32
+    let lodB = clamp(1.35'f32 - braidFreq * pixWorld * 1.9'f32, 0.0'f32, 1.0'f32)
+    if lodB > 0.02'f32:
+      let c2p = cylCPhi * cylCPhi - cylSPhi * cylSPhi
+      let s2p = 2.0'f32 * cylCPhi * cylSPhi
+      let cu = fastCos01(cylU * braidFreq)
+      let su = fastSin01(cylU * braidFreq)
+      let h1 = cu * c2p - su * s2p
+      let h2 = cu * c2p + su * s2p
+      let weave = max(h1, h2)
+      let modv = 1.0'f32 + 0.24'f32 * weave * lodB
+      base = rgb(base.r * modv, base.g * modv, base.b * modv)
+      specGain *= (0.75'f32 + 0.55'f32 * max(0.0'f32, weave) * lodB)
+      let slope = (h1 - h2) * 0.75'f32 * lodB
+      gx = float32(cylAxis.x) * slope
+      gy = float32(cylAxis.y) * slope
+      gz = float32(cylAxis.z) * slope
+    else:
+      bumpStrength = 0.0'f32
+
+  of tkBrushedMetal:
+    # Sleek longitudinal brushed surgical stainless steel
+    let lodM = clamp(1.40'f32 - 380.0'f32 * pixWorld * 1.8'f32, 0.0'f32, 1.0'f32)
+    if lodM > 0.02'f32:
+      let s2 = vnoise2(cylCPhi * 16.0'f32 + cylSPhi * 16.0'f32, cylU * 32.0'f32)
+      let grain = (s2 - 0.5'f32) * lodM
+      let modv = 1.0'f32 + 0.18'f32 * grain
+      base = rgb(base.r * modv, base.g * modv, base.b * modv)
+      specGain *= (0.90'f32 + 0.35'f32 * grain)
+      gx = float32(n.y) * grain * 0.55'f32
+      gy = float32(-n.x) * grain * 0.55'f32
+      gz = grain * 0.25'f32
+    else:
+      bumpStrength = 0.0'f32
+
+  of tkKnurledJaw:
+    # Fine precision-milled surgical steel serrations (0.55 mm pitch, stronger on gripping face, sleek metal back)
+    let teethFreq = 1800.0'f32
+    let lodT = clamp(1.35'f32 - teethFreq * pixWorld * 1.9'f32, 0.0'f32, 1.0'f32)
+    if lodT > 0.02'f32:
+      let gripMask = 0.28'f32 + 0.72'f32 * smoothstepf(0.15'f32, 0.72'f32, abs(cylSPhi))
+      let tooth = fastCos01(cylU * teethFreq)
+      let toothSlope = fastSin01(cylU * teethFreq)
+      let modv = 1.0'f32 + 0.13'f32 * tooth * gripMask * lodT
+      base = rgb(base.r * modv, base.g * modv, base.b * modv)
+      specGain *= (0.86'f32 + 0.30'f32 * max(0.0'f32, tooth) * gripMask * lodT)
+      let sl = toothSlope * 0.65'f32 * gripMask * lodT
+      gx = float32(cylAxis.x) * sl
+      gy = float32(cylAxis.y) * sl
+      gz = float32(cylAxis.z) * sl
+    else:
+      bumpStrength = 0.0'f32
+
+  of tkMatteCollar:
+    # Micro-stippled satin anodized / elastomer instrument sleeve
+    let f1 = 540.0'f32
+    let lodC = clamp(1.35'f32 - f1 * pixWorld * 2.0'f32, 0.0'f32, 1.0'f32)
+    if lodC > 0.02'f32:
+      let g = vnoise2(cylCPhi * 18.0'f32 + cylU * 380.0'f32, cylSPhi * 18.0'f32 - cylU * 380.0'f32) - 0.5'f32
+      let modv = 1.0'f32 + 0.14'f32 * g * lodC
+      base = rgb(base.r * modv, base.g * modv, base.b * modv)
+      gx = float32(cylAxis.x) * g * 0.40'f32 * lodC
+      gy = float32(cylAxis.y) * g * 0.40'f32 * lodC
+      gz = float32(cylAxis.z) * g * 0.40'f32 * lodC
+    else:
+      bumpStrength = 0.0'f32
+
+  if bumpStrength > 1e-5'f32:
+    n = perturbNormal(n, gx, gy, gz, bumpStrength)
+
+  # Coaxial endoscopic headlamp inverse-square falloff (normalized around 85 mm working distance)
+  let dRatio = lDist / 0.085
+  let atten = clamp(1.22 / (0.34 + 0.66 * dRatio * dRatio), 0.34, 1.44)
+
+  let rawNdotL = dot(n, lDir)
+  let ndotl0 = max(0.0, rawNdotL)
+  let ndotl1 = max(0.0, dot(n, FillLightDir))
+  let ndotv = max(0.0, dot(n, viewDir))
+
+  # Biologically authentic RGB wrap subsurface scattering (warm hemoglobin red scatter in shadow terminator)
+  var diffR, diffG, diffB: float32
+  if sss > 0.01'f32:
+    let wR = float64(0.55'f32 * sss)
+    let wG = float64(0.22'f32 * sss)
+    let wB = float64(0.10'f32 * sss)
+    let sR = clamp((rawNdotL + wR) / (1.0 + wR), 0.0, 1.0)
+    let sG = clamp((rawNdotL + wG) / (1.0 + wG), 0.0, 1.0)
+    let sB = clamp((rawNdotL + wB) / (1.0 + wB), 0.0, 1.0)
+    # Soft cavity bounce tint (warm deep rose in abdomen, cool slate on bench)
+    let ambR = if mat.warmEnv: 0.20'f32 else: 0.18'f32
+    let ambG = if mat.warmEnv: 0.14'f32 else: 0.18'f32
+    let ambB = if mat.warmEnv: 0.15'f32 else: 0.21'f32
+    diffR = ambR + float32(0.76 * sR * atten + 0.16 * ndotl1)
+    diffG = ambG + float32(0.74 * sG * atten + 0.16 * ndotl1)
+    diffB = ambB + float32(0.72 * sB * atten + 0.18 * ndotl1)
+  else:
+    let dBase = float32(0.16 + 0.72 * ndotl0 * atten + 0.18 * ndotl1)
+    diffR = dBase; diffG = dBase; diffB = dBase
+
+  let hVec = normalized(lDir + viewDir)
+  let ndoth = max(0.0, dot(n, hVec))
+  let spec = specGain * fastSpecPow(ndoth, float64(specPow)) * float32(atten)
+  let oneMinusV = 1.0 - ndotv
+  let fres = fresnel * float32(oneMinusV * oneMinusV * oneMinusV * atten)
+
+  let m = mat.metallic
+  # Physically motivated PBR metallic energy conservation: metals trade flat diffuse for crisp env/specular contrast
+  let diffMetalScale = 1.0'f32 - 0.42'f32 * m
+  diffR *= diffMetalScale; diffG *= diffMetalScale; diffB *= diffMetalScale
+
+  var envR = 0.0'f32; var envG = 0.0'f32; var envB = 0.0'f32
+  if m > 0.1'f32:
+    let refl = n * (2.0 * ndotv) - viewDir
+    let upF = float32(clamp(0.5 + 0.5 * refl.z, 0.0, 1.0))
+    let sharpBand = fastSpecPow(float64(upF), 8.0)
+    let botCol = if mat.warmEnv: rgb(72, 26, 30) else: rgb(22, 28, 42)
+    let midCol = if mat.warmEnv: rgb(118, 92, 98) else: rgb(72, 84, 102)
+    let topCol = rgb(228, 236, 248)
+    let envCol = if upF < 0.5'f32: lerpRgb(botCol, midCol, upF * 2.0'f32) else: lerpRgb(midCol, topCol, (upF - 0.5'f32) * 2.0'f32)
+    let envGain = m * (0.28'f32 + 0.34'f32 * sharpBand) * float32(atten)
+    # Tint reflection slightly by conductor base color (keeps colored collars vibrant while steel gleams silver)
+    let tR = 0.45'f32 + 0.55'f32 * (base.r / 220.0'f32)
+    let tG = 0.45'f32 + 0.55'f32 * (base.g / 220.0'f32)
+    let tB = 0.45'f32 + 0.55'f32 * (base.b / 220.0'f32)
+    envR = envCol.r * envGain * tR
+    envG = envCol.g * envGain * tG
+    envB = envCol.b * envGain * tB
+
+  let specR = (1.0'f32 - m) * 255.0'f32 + m * (0.45'f32 * base.r + 145.0'f32)
+  let specG = (1.0'f32 - m) * 248.0'f32 + m * (0.45'f32 * base.g + 148.0'f32)
+  let specB = (1.0'f32 - m) * 240.0'f32 + m * (0.45'f32 * base.b + 152.0'f32)
+
+  let em = mat.emissive
+  let fresR = if mat.warmEnv: 242.0'f32 else: 228.0'f32
+  let fresG = if mat.warmEnv: 228.0'f32 else: 232.0'f32
+  let fresB = if mat.warmEnv: 224.0'f32 else: 242.0'f32
+
+  Rgb(
+    r: base.r * (diffR + em) + specR * spec + fresR * fres + envR,
+    g: base.g * (diffG + em) + specG * spec + fresG * fres + envG,
+    b: base.b * (diffB + em) + specB * spec + fresB * fres + envB,
+  )
+
+proc writePixel(fb: var FrameBuffer, idx: int, z: float32, c: Rgb, segId: byte) =
+  fb.depth[idx] = z
+  fb.seg[idx] = segId
+  let off = idx * 3
+  fb.rgb[off + 0] = toneMapByte(c.r)
+  fb.rgb[off + 1] = toneMapByte(c.g)
+  fb.rgb[off + 2] = toneMapByte(c.b)
+
+proc blendPixel(fb: var FrameBuffer, idx: int, c: Rgb, alpha: float32) =
+  let a = clamp(alpha, 0.0'f32, 1.0'f32)
+  let inv = 1.0'f32 - a
+  let off = idx * 3
+  fb.rgb[off + 0] = toByte(float32(fb.rgb[off + 0]) * inv + c.r * a)
+  fb.rgb[off + 1] = toByte(float32(fb.rgb[off + 1]) * inv + c.g * a)
+  fb.rgb[off + 2] = toByte(float32(fb.rgb[off + 2]) * inv + c.b * a)
+
+func edgeFn(ax, ay, bx, by, px, py: float64): float64 =
+  (px - ax) * (by - ay) - (py - ay) * (bx - ax)
+
+{.pop.}
+
+# framebuffer lifecycle & zero-copy binary depth packing
+
+proc ensureSize*(fb: var FrameBuffer, w, h: int) =
+  let nPix = w * h
+  fb.width = w; fb.height = h
+  if fb.rgb.len != nPix * 3:
+    fb.rgb.setLen(nPix * 3)
+  if fb.depth.len != nPix:
+    fb.depth.setLen(nPix)
+  if fb.seg.len != nPix:
+    fb.seg.setLen(nPix)
+
+proc clearBackdrop*(fb: var FrameBuffer, baseRgb: Rgb, vignetteScale = 0.62'f32, cavityTexture = false) =
+  let w = fb.width; let h = fb.height
+  let halfW = 0.5'f32 * float32(w)
+  let halfH = 0.5'f32 * float32(h)
+  let invSx = 1.0'f32 / max(vignetteScale * float32(w), 1.0'f32)
+  let invSy = 1.0'f32 / max(vignetteScale * float32(h), 1.0'f32)
+  let invW = 1.0'f32 / max(float32(w), 1.0'f32)
+  let invH = 1.0'f32 / max(float32(h), 1.0'f32)
+  for py in 0 ..< h:
+    let dy = (float32(py) - halfH) * invSy
+    let dy2 = dy * dy
+    let ny = float32(py) * invH * 5.2'f32
+    let rowBase = py * w
+    for px in 0 ..< w:
+      let dx = (float32(px) - halfW) * invSx
+      let r = sqrt(dx * dx + dy2)
+      var glow = clamp(1.06'f32 - 0.66'f32 * r, 0.16'f32, 1.08'f32)
+      if cavityTexture:
+        # Fast smooth out-of-focus deep peritoneal cavity bokeh (zero lattice noise overhead)
+        let nx = float32(px) * invW * 1.45'f32
+        let w1 = fastCos01(nx * 1.15'f32 + ny * 0.22'f32) * fastCos01(ny * 0.28'f32 - nx * 0.65'f32)
+        let w2 = fastCos01(nx * 2.35'f32 - ny * 0.41'f32 + 0.31'f32)
+        glow *= (0.94'f32 + 0.22'f32 * w1 + 0.09'f32 * w2)
+      let idx = rowBase + px
+      fb.depth[idx] = FarDepth
+      fb.seg[idx] = SegBackground
+      let off = idx * 3
+      fb.rgb[off + 0] = toByte(baseRgb.r * glow)
+      fb.rgb[off + 1] = toByte(baseRgb.g * glow)
+      fb.rgb[off + 2] = toByte(baseRgb.b * glow)
+
+proc packDepthBytes*(fb: FrameBuffer): seq[byte] =
+  let nBytes = fb.depth.len * sizeof(float32)
+  result = newSeqUninit[byte](nBytes)
+  if nBytes > 0:
+    copyMem(addr result[0], unsafeAddr fb.depth[0], nBytes)
+
+proc appendFrame*(
+  fb: FrameBuffer,
+  includeDepthSeg: bool,
+  outRgb, outDepth, outSeg: var seq[byte],
+) =
+  let baseRgb = outRgb.len
+  outRgb.setLen(baseRgb + fb.rgb.len)
+  if fb.rgb.len > 0:
+    copyMem(addr outRgb[baseRgb], unsafeAddr fb.rgb[0], fb.rgb.len)
+  if includeDepthSeg:
+    let dBytes = fb.depth.len * sizeof(float32)
+    let baseD = outDepth.len
+    outDepth.setLen(baseD + dBytes)
+    if dBytes > 0:
+      copyMem(addr outDepth[baseD], unsafeAddr fb.depth[0], dBytes)
+    let baseS = outSeg.len
+    outSeg.setLen(baseS + fb.seg.len)
+    if fb.seg.len > 0:
+      copyMem(addr outSeg[baseS], unsafeAddr fb.seg[0], fb.seg.len)
+
+proc parseCamSpec*(camSpecs: openArray[float64], offset, width, height: int): CamParams {.inline.} =
+  makeCam(
+    vec3(camSpecs[offset + 0], camSpecs[offset + 1], camSpecs[offset + 2]),
+    vec3(camSpecs[offset + 3], camSpecs[offset + 4], camSpecs[offset + 5]),
+    vec3(camSpecs[offset + 6], camSpecs[offset + 7], camSpecs[offset + 8]),
+    camSpecs[offset + 9], width, height,
+  )
+
+# Z-buffered textured silicone surgical benchtop mat & metric grid (suturing)
+
+proc drawFloorGrid*(fb: var FrameBuffer, cam: CamParams, floorZ: float64, halfExtent = 0.045, step = 0.010) =
+  let w = fb.width; let h = fb.height
+  let halfStep = step * 0.5
+  for py in 0 ..< h:
+    let ry = (cam.cy - (float64(py) + 0.5)) * cam.invFocal
+    let rowBase = py * w
+    for px in 0 ..< w:
+      let rx = (float64(px) + 0.5 - cam.cx) * cam.invFocal
+      let rd = normalized(cam.fwd + cam.right * rx + cam.camUp * ry)
+      if rd.z >= -1e-6: continue
+      let t = (floorZ - cam.eye.z) / rd.z
+      if t <= NearPlane: continue
+      let p = cam.eye + rd * t
+      if abs(p.x) > halfExtent or abs(p.y) > halfExtent: continue
+      let zCam = float32(dot(p - cam.eye, cam.fwd))
+      let idx = rowBase + px
+      if zCam >= fb.depth[idx]: continue
+
+      # Anti-aliased major 10 mm metric grid + subtle 5 mm minor ticks + matte silicone grain
+      let pixFoot = max(0.00025, t * cam.invFocal)
+      let gx = abs(p.x - round(p.x / step) * step)
+      let gy = abs(p.y - round(p.y / step) * step)
+      let dMaj = min(gx, gy)
+      let majW = max(0.00036, pixFoot * 0.65)
+      let majAlpha = clamp(1.0 - (dMaj - majW * 0.4) / (majW * 0.9), 0.0, 1.0)
+
+      let gx2 = abs(p.x - round(p.x / halfStep) * halfStep)
+      let gy2 = abs(p.y - round(p.y / halfStep) * halfStep)
+      let dMin = min(gx2, gy2)
+      let minAlpha = clamp(1.0 - (dMin - majW * 0.25) / (majW * 0.7), 0.0, 1.0) * 0.26
+
+      let lineMix = float32(max(majAlpha, minAlpha))
+      let grain = (vnoise2(float32(p.x * 650.0), float32(p.y * 650.0)) - 0.5'f32) * 0.14'f32
+      let dRatio = t / 0.095
+      let radFall = clamp(1.0 - (p.x * p.x + p.y * p.y) / (halfExtent * halfExtent * 1.65), 0.42, 1.0)
+      let att = float32(clamp(1.18 / (0.44 + 0.56 * dRatio * dRatio), 0.35, 1.18) * radFall)
+
+      let matCol = rgb((23.0'f32 + 23.0'f32 * grain) * att, (29.0'f32 + 28.0'f32 * grain) * att, (40.0'f32 + 34.0'f32 * grain) * att)
+      let lineCol = rgb(62.0'f32 * att, 78.0'f32 * att, 102.0'f32 * att)
+      fb.writePixel(idx, zCam, lerpRgb(matCol, lineCol, lineMix), SegBackground)
+
+# Smooth Phong Z-buffered FEM surface mesh rasterizer with rest-pose material coordinates
+
+proc drawFemMesh*(
+  fb: var FrameBuffer,
+  cam: CamParams,
+  fem: FemMesh,
+  groupMats: openArray[Material],
+  groupSegs: openArray[byte],
+  innerWoundHighlight = false,
+  woundMat: Material = makeTissueMat(rgb(185, 62, 68)),
+) =
+  let nv = fem.pos.len
+  if nv == 0 or fem.surfTris.len == 0: return
+  let hasRest = fem.restPos.len == nv
+
+  # 1. Area-weighted smooth per-vertex normals
+  fb.vNorms.setLen(nv)
+  for i in 0 ..< nv: fb.vNorms[i] = Vec3Zero
+  for tri in fem.surfTris:
+    let (i0, i1, i2) = (tri.idx[0], tri.idx[1], tri.idx[2])
+    let fn = cross(fem.pos[i1] - fem.pos[i0], fem.pos[i2] - fem.pos[i0])
+    fb.vNorms[i0] += fn
+    fb.vNorms[i1] += fn
+    fb.vNorms[i2] += fn
+  for i in 0 ..< nv:
+    fb.vNorms[i] = normalized(fb.vNorms[i], vec3(0.0, 0.0, 1.0))
+
+  # 2. Project all vertices once
+  fb.projU.setLen(nv); fb.projV.setLen(nv); fb.projZ.setLen(nv)
+  for i in 0 ..< nv:
+    let (u, v, z) = cam.projectPoint(fem.pos[i])
+    fb.projU[i] = u; fb.projV[i] = v; fb.projZ[i] = z
+
+  let w = fb.width; let h = fb.height
+  for tri in fem.surfTris:
+    let (i0, i1, i2) = (tri.idx[0], tri.idx[1], tri.idx[2])
+    let (z0, z1, z2) = (fb.projZ[i0], fb.projZ[i1], fb.projZ[i2])
+    if z0 <= NearPlane or z1 <= NearPlane or z2 <= NearPlane: continue
+
+    let (p0, p1, p2) = (fem.pos[i0], fem.pos[i1], fem.pos[i2])
+    let faceN = cross(p1 - p0, p2 - p0)
+    if norm2(faceN) < 1e-22: continue
+    let cent = (p0 + p1 + p2) * (1.0 / 3.0)
+    if dot(faceN, cam.eye - cent) < -0.10 * norm(faceN) * norm(cam.eye - cent): continue
+
+    let (u0, v0) = (fb.projU[i0], fb.projV[i0])
+    let (u1, v1) = (fb.projU[i1], fb.projV[i1])
+    let (u2, v2) = (fb.projU[i2], fb.projV[i2])
+
+    let area = edgeFn(u0, v0, u1, v1, u2, v2)
+    if abs(area) < 1e-5: continue
+    let invArea = 1.0 / area
+
+    let xMin = max(0, int(floor(min3(u0, u1, u2))))
+    let xMax = min(w - 1, int(ceil(max3(u0, u1, u2))))
+    let yMin = max(0, int(floor(min3(v0, v1, v2))))
+    let yMax = min(h - 1, int(ceil(max3(v0, v1, v2))))
+    if xMin > xMax or yMin > yMax: continue
+
+    let gid = clamp(int(tri.groupId), 0, groupMats.high)
+    let baseMat = groupMats[gid]
+    let segId = groupSegs[clamp(int(tri.groupId), 0, groupSegs.high)]
+    let (iz0, iz1, iz2) = (1.0 / z0, 1.0 / z1, 1.0 / z2)
+    let (n0, n1, n2) = (fb.vNorms[i0], fb.vNorms[i1], fb.vNorms[i2])
+    let (r0, r1, r2) =
+      if hasRest: (fem.restPos[i0], fem.restPos[i1], fem.restPos[i2])
+      else: (p0, p1, p2)
+
+    for py in yMin .. yMax:
+      let yf = float64(py) + 0.5
+      let rowBase = py * w
+      for px in xMin .. xMax:
+        let xf = float64(px) + 0.5
+        let s0 = edgeFn(u1, v1, u2, v2, xf, yf) * invArea
+        if s0 < -1e-5: continue
+        let s1 = edgeFn(u2, v2, u0, v0, xf, yf) * invArea
+        if s1 < -1e-5: continue
+        let s2 = 1.0 - s0 - s1
+        if s2 < -1e-5: continue
+
+        let invZ = s0 * iz0 + s1 * iz1 + s2 * iz2
+        if invZ <= 0.0: continue
+        let z = 1.0 / invZ
+        let idx = rowBase + px
+        if float32(z) >= fb.depth[idx]: continue
+
+        let w0 = s0 * iz0 * z
+        let w1 = s1 * iz1 * z
+        let w2 = 1.0 - w0 - w1
+        let wp = p0 * w0 + p1 * w1 + p2 * w2
+        let rp = r0 * w0 + r1 * w1 + r2 * w2
+        let n = normalized(n0 * w0 + n1 * w1 + n2 * w2)
+        var mat = baseMat
+        if innerWoundHighlight:
+          let ax = abs(rp.x)
+          if ax < 0.0052:
+            let blend = float32(clamp((0.0052 - ax) / 0.0022, 0.0, 1.0))
+            let sBlend = blend * blend * (3.0'f32 - 2.0'f32 * blend)
+            mat.base = lerpRgb(baseMat.base, woundMat.base, sBlend)
+            mat.specGain = baseMat.specGain * (1.0'f32 - sBlend) + woundMat.specGain * sBlend
+            mat.texParam = sBlend
+        fb.writePixel(idx, float32(z), shadeEndoscopic(cam, wp, rp, n, mat), segId)
+
+# Exact analytic 3D ray-capsule rasterizer with cylindrical material coords (near-plane clipped for wrist cams!)
+
+proc drawCapsule*(
+  fb: var FrameBuffer,
+  cam: CamParams,
+  p0In, p1In: Vec3,
+  radius: float64,
+  mat0, mat1: Material,
+  segId: byte,
+  minPixelRadius = 0.65,
+  uOffset = 0.0,
+  refDir: Vec3 = Vec3Zero,
+) =
+  let z0Raw = dot(p0In - cam.eye, cam.fwd)
+  let z1Raw = dot(p1In - cam.eye, cam.fwd)
+  if z0Raw <= NearPlane and z1Raw <= NearPlane: return
+
+  # clip segment against camera near plane so wrist-cam shafts extend cleanly off-frame
+  var p0 = p0In; var p1 = p1In
+  var uStart = 0.0; var uEnd = 1.0
+  if z0Raw < NearPlane:
+    let f = (NearPlane - z0Raw) / max(z1Raw - z0Raw, 1e-9)
+    p0 = p0In + (p1In - p0In) * f
+    uStart = f
+  elif z1Raw < NearPlane:
+    let f = (NearPlane - z1Raw) / max(z0Raw - z1Raw, 1e-9)
+    p1 = p1In + (p0In - p1In) * f
+    uEnd = 1.0 - f
+
+  let (u0, v0, z0) = cam.projectPoint(p0)
+  let (u1, v1, z1) = cam.projectPoint(p1)
+  let zMid = 0.5 * (z0 + z1)
+  let effRad = max(radius, (zMid * minPixelRadius) * cam.invFocal)
+  let r0 = effRad * cam.focal / max(z0, NearPlane) + 1.5
+  let r1 = effRad * cam.focal / max(z1, NearPlane) + 1.5
+
+  let w = fb.width; let h = fb.height
+  let xMin = max(0, int(floor(min(u0 - r0, u1 - r1))))
+  let xMax = min(w - 1, int(ceil(max(u0 + r0, u1 + r1))))
+  let yMin = max(0, int(floor(min(v0 - r0, v1 - r1))))
+  let yMax = min(h - 1, int(ceil(max(v0 + r0, v1 + r1))))
+  if xMin > xMax or yMin > yMax: return
+
+  let segDx = u1 - u0; let segDy = v1 - v0
+  let segL2 = segDx * segDx + segDy * segDy
+  let dr = r1 - r0
+  let zMinBound = float32(max(NearPlane, min(z0, z1) - effRad))
+
+  let fullLen = norm(p1In - p0In)
+  let ba = p1 - p0
+  let oa = cam.eye - p0
+  let baba = dot(ba, ba)
+  let baoa = dot(ba, oa)
+  let oaoa = dot(oa, oa)
+  let r2 = effRad * effRad
+  let invR = 1.0 / effRad
+  let sameMat = (mat0.base.r == mat1.base.r and mat0.base.g == mat1.base.g and mat0.base.b == mat1.base.b and mat0.texParam == mat1.texParam)
+
+  # Orthonormal cylindrical basis for seamless azimuthal material coordinates (tU, tV)
+  let cylAx = normalized(p1In - p0In, vec3(0.0, 0.0, 1.0))
+  let refV =
+    if norm2(refDir) > 1e-6 and abs(dot(cylAx, normalized(refDir))) < 0.96: refDir
+    elif abs(cylAx.z) < 0.9: vec3(0.0, 0.0, 1.0)
+    else: vec3(1.0, 0.0, 0.0)
+  let tU = normalized(cross(cylAx, refV), vec3(1.0, 0.0, 0.0))
+  let tV = cross(cylAx, tU)
+  let needCyl = mat0.texKind in {tkVessel, tkBraidedSuture, tkBrushedMetal, tkKnurledJaw, tkMatteCollar}
+
+  for py in yMin .. yMax:
+    let yf = float64(py) + 0.5
+    let rowBase = py * w
+    for px in xMin .. xMax:
+      let idx = rowBase + px
+      if zMinBound >= fb.depth[idx]: continue
+      let xf = float64(px) + 0.5
+      let qx = xf - u0; let qy = yf - v0
+      let t2d = if segL2 > 1e-6: clamp((qx * segDx + qy * segDy) / segL2, 0.0, 1.0) else: 0.0
+      let rLoc = r0 + dr * t2d
+      let ex = qx - t2d * segDx; let ey = qy - t2d * segDy
+      if ex * ex + ey * ey > rLoc * rLoc: continue
+
+      let rd = cam.pixelRay(px, py)
+      var tHit = -1.0
+      var uAlong = 0.0
+
+      if baba > 1e-16:
+        let bard = dot(ba, rd)
+        let rdoa = dot(rd, oa)
+        let a = baba - bard * bard
+        let b = baba * rdoa - baoa * bard
+        let c = baba * oaoa - baoa * baoa - r2 * baba
+        let disc = b * b - a * c
+        if disc >= 0.0:
+          let sq = sqrt(disc)
+          let tCyl = if abs(a) > 1e-16: (-b - sq) / a else: -1.0
+          let y = baoa + tCyl * bard
+          if y > 0.0 and y < baba and tCyl > NearPlane:
+            tHit = tCyl
+            uAlong = y / baba
+          else:
+            let oc = if y <= 0.0: oa else: cam.eye - p1
+            let b2 = dot(rd, oc)
+            let c2 = dot(oc, oc) - r2
+            let h2 = b2 * b2 - c2
+            if h2 >= 0.0:
+              let tCap = -b2 - sqrt(h2)
+              if tCap > NearPlane:
+                tHit = tCap
+                uAlong = if y <= 0.0: 0.0 else: 1.0
+      else:
+        let b2 = dot(rd, oa)
+        let c2 = oaoa - r2
+        let h2 = b2 * b2 - c2
+        if h2 >= 0.0:
+          let tCap = -b2 - sqrt(h2)
+          if tCap > NearPlane:
+            tHit = tCap; uAlong = 0.5
+
+      if tHit <= 0.0: continue
+      let hitP = cam.eye + rd * tHit
+      let zCam = float32(dot(hitP - cam.eye, cam.fwd))
+      if zCam >= fb.depth[idx]: continue
+
+      let axisP = p0 + ba * uAlong
+      let n = (hitP - axisP) * invR
+      let uFull = uStart + (uEnd - uStart) * uAlong
+      var mat = mat0
+      if not sameMat:
+        let uf = float32(uFull)
+        mat.base = lerpRgb(mat0.base, mat1.base, uf)
+        mat.texParam = mat0.texParam * (1.0'f32 - uf) + mat1.texParam * uf
+        mat.emissive = mat0.emissive * (1.0'f32 - uf) + mat1.emissive * uf
+
+      if needCyl:
+        let sMeter = float32(uOffset + uFull * fullLen)
+        let cPhi = float32(dot(n, tU))
+        let sPhi = float32(dot(n, tV))
+        # Material-locked 3D coord on the capsule (cylindrical arc + local azimuthal offset)
+        let matP = vec3(float64(sMeter), float64(cPhi) * radius, float64(sPhi) * radius)
+        fb.writePixel(idx, zCam, shadeEndoscopic(cam, hitP, matP, n, mat, sMeter, cPhi, sPhi, cylAx), segId)
+      else:
+        fb.writePixel(idx, zCam, shadeEndoscopic(cam, hitP, hitP, n, mat), segId)
+
+proc drawCapsule*(
+  fb: var FrameBuffer, cam: CamParams, p0, p1: Vec3, radius: float64,
+  mat: Material, segId: byte, minPixelRadius = 0.65, uOffset = 0.0, refDir: Vec3 = Vec3Zero,
+) {.inline.} =
+  fb.drawCapsule(cam, p0, p1, radius, mat, mat, segId, minPixelRadius, uOffset, refDir)
+
+# Exact analytic 3D spheres (droplets, drawstring tab, anchors) & wispy turbulent smoke plumes
+
+proc drawSphere*(fb: var FrameBuffer, cam: CamParams, center: Vec3, radius: float64, mat: Material, segId: byte, minPixelRadius = 0.9) =
+  let (uc, vc, zc) = cam.projectPoint(center)
+  if zc <= NearPlane: return
+  let effR = max(radius, (zc * minPixelRadius) * cam.invFocal)
+  let pixR = effR * cam.focal / zc + 1.0
+  let w = fb.width; let h = fb.height
+  let xMin = max(0, int(floor(uc - pixR)))
+  let xMax = min(w - 1, int(ceil(uc + pixR)))
+  let yMin = max(0, int(floor(vc - pixR)))
+  let yMax = min(h - 1, int(ceil(vc + pixR)))
+  if xMin > xMax or yMin > yMax: return
+
+  let oc = cam.eye - center
+  let cVal = dot(oc, oc) - effR * effR
+  let invR = 1.0 / effR
+  for py in yMin .. yMax:
+    let rowBase = py * w
+    for px in xMin .. xMax:
+      let rd = cam.pixelRay(px, py)
+      let bVal = dot(rd, oc)
+      let disc = bVal * bVal - cVal
+      if disc < 0.0: continue
+      let t = -bVal - sqrt(disc)
+      if t <= NearPlane: continue
+      let hitP = cam.eye + rd * t
+      let zCam = float32(dot(hitP - cam.eye, cam.fwd))
+      let idx = rowBase + px
+      if zCam >= fb.depth[idx]: continue
+      let n = (hitP - center) * invR
+      fb.writePixel(idx, zCam, shadeEndoscopic(cam, hitP, hitP, n, mat), segId)
+
+proc drawAlphaSphere*(
+  fb: var FrameBuffer, cam: CamParams, center: Vec3, radius: float64,
+  col: Rgb, maxAlpha: float32, segId: byte = SegSmoke, writeSegThresh: float32 = 0.30'f32,
+  wispy = true,
+) =
+  let (uc, vc, zc) = cam.projectPoint(center)
+  if zc <= NearPlane: return
+  let pixR = max(1.5, radius * cam.focal / zc)
+  let w = fb.width; let h = fb.height
+  let xMin = max(0, int(floor(uc - pixR)))
+  let xMax = min(w - 1, int(ceil(uc + pixR)))
+  let yMin = max(0, int(floor(vc - pixR)))
+  let yMax = min(h - 1, int(ceil(vc + pixR)))
+  if xMin > xMax or yMin > yMax: return
+
+  let invR = 1.0 / pixR
+  let invR2 = invR * invR
+  let zTest = float32(max(NearPlane, zc - radius * 0.5))
+  let seedX = float32(center.x * 180.0)
+  let seedY = float32(center.y * 180.0 + center.z * 90.0)
+  for py in yMin .. yMax:
+    let dy = float64(py) + 0.5 - vc
+    let rowBase = py * w
+    for px in xMin .. xMax:
+      let dx = float64(px) + 0.5 - uc
+      let r2 = (dx * dx + dy * dy) * invR2
+      if r2 >= 1.0: continue
+      let idx = rowBase + px
+      if zTest >= fb.depth[idx]: continue
+      var falloff = float32((1.0 - r2) * (1.0 - r2))
+      if wispy:
+        let wisp = 0.55'f32 + 0.72'f32 * vnoise2(float32(dx * invR * 2.4) + seedX, float32(dy * invR * 2.4) + seedY)
+        falloff *= wisp
+      let alpha = clamp(maxAlpha * falloff, 0.0'f32, 0.92'f32)
+      fb.blendPixel(idx, col, alpha)
+      if alpha >= writeSegThresh:
+        fb.seg[idx] = segId
+
+# Translucent Z-tested triangle (crinkled sterile polyurethane Endobag pouch walls)
+
+proc drawAlphaTriangle*(
+  fb: var FrameBuffer, cam: CamParams, p0, p1, p2: Vec3,
+  col: Rgb, baseAlpha: float32, segId: byte = SegBagOrNeedle,
+) =
+  let (u0, v0, z0) = cam.projectPoint(p0)
+  let (u1, v1, z1) = cam.projectPoint(p1)
+  let (u2, v2, z2) = cam.projectPoint(p2)
+  if z0 <= NearPlane or z1 <= NearPlane or z2 <= NearPlane: return
+
+  let area = edgeFn(u0, v0, u1, v1, u2, v2)
+  if abs(area) < 1e-5: return
+  let invArea = 1.0 / area
+
+  let w = fb.width; let h = fb.height
+  let xMin = max(0, int(floor(min3(u0, u1, u2))))
+  let xMax = min(w - 1, int(ceil(max3(u0, u1, u2))))
+  let yMin = max(0, int(floor(min3(v0, v1, v2))))
+  let yMax = min(h - 1, int(ceil(max3(v0, v1, v2))))
+  if xMin > xMax or yMin > yMax: return
+
+  let n = normalized(cross(p1 - p0, p2 - p0))
+  let cent = (p0 + p1 + p2) * (1.0 / 3.0)
+  let viewDir = normalized(cam.eye - cent)
+  let ndotv = abs(dot(n, viewDir))
+  # plastic pouch Fresnel rim: crisper specular highlights at grazing edge, clear in center
+  let rim = float32(1.0 - ndotv)
+  let alphaBase = clamp(baseAlpha + 0.24'f32 * rim * rim, 0.05'f32, 0.70'f32)
+  let shadeBase = rgb(col.r * (0.76'f32 + 0.36'f32 * rim), col.g * (0.78'f32 + 0.34'f32 * rim), col.b * (0.82'f32 + 0.30'f32 * rim))
+  let (iz0, iz1, iz2) = (1.0 / z0, 1.0 / z1, 1.0 / z2)
+
+  for py in yMin .. yMax:
+    let yf = float64(py) + 0.5
+    let rowBase = py * w
+    for px in xMin .. xMax:
+      let xf = float64(px) + 0.5
+      let s0 = edgeFn(u1, v1, u2, v2, xf, yf) * invArea
+      if s0 < -1e-5: continue
+      let s1 = edgeFn(u2, v2, u0, v0, xf, yf) * invArea
+      if s1 < -1e-5: continue
+      let s2 = 1.0 - s0 - s1
+      if s2 < -1e-5: continue
+      let invZ = s0 * iz0 + s1 * iz1 + s2 * iz2
+      if invZ <= 0.0: continue
+      let z = float32(1.0 / invZ)
+      let idx = rowBase + px
+      if z >= fb.depth[idx]: continue
+
+      # Subtle sterile polyurethane crinkle streaks along diagonal surface bands
+      let crinkle = ridgeMed(vnoise2(float32(s0 * 3.8 + s1 * 2.1), float32(s1 * 5.2 - s2 * 1.9)))
+      let a = clamp(alphaBase + 0.16'f32 * crinkle, 0.05'f32, 0.78'f32)
+      let c = lerpRgb(shadeBase, rgb(235, 248, 255), 0.38'f32 * crinkle)
+      fb.blendPixel(idx, c, a)
+      if fb.seg[idx] == SegBackground:
+        fb.seg[idx] = segId
+
+# Shared articulated 3-capsule laparoscopic instrument renderer (brushed steel + stippled collar + serrated jaws)
+
+proc drawInstrument*(
+  fb: var FrameBuffer,
+  cam: CamParams,
+  g: JawGeometry,
+  collarCol, jawCol: Rgb,
+  segId: byte,
+  jawEmissive = 0.0'f32,
+  warmEnv = true,
+) =
+  let collarPos = g.clevis - g.eFwd * 0.014
+  let shaftMat = makeMetalMat(rgb(132, 142, 158), specPow = 58.0'f32, specGain = 0.78'f32, texKind = tkBrushedMetal, bumpAmp = 0.09'f32, warmEnv = warmEnv)
+  var collarMat = makeMetalMat(collarCol, specPow = 28.0'f32, specGain = 0.34'f32, texKind = tkMatteCollar, bumpAmp = 0.11'f32, warmEnv = warmEnv)
+  collarMat.metallic = 0.28'f32
+  let jawMat = makeMetalMat(jawCol, specPow = 66.0'f32, specGain = 0.84'f32, emissive = jawEmissive, texKind = tkKnurledJaw, bumpAmp = 0.14'f32, warmEnv = warmEnv)
+
+  fb.drawCapsule(cam, g.sBack, collarPos, g.profile.shaftRadius, shaftMat, segId, minPixelRadius = 0.9, refDir = g.eOpen)
+  fb.drawCapsule(cam, collarPos, g.clevis, g.profile.shaftRadius * 1.12, collarMat, segId, minPixelRadius = 0.9, refDir = g.eOpen)
+  fb.drawCapsule(cam, g.uBase, g.uTip, max(g.profile.jawRadius * 1.15, 0.00105), jawMat, segId, minPixelRadius = 0.8, refDir = g.eOpen)
+  fb.drawCapsule(cam, g.lBase, g.lTip, max(g.profile.jawRadius * 1.15, 0.00105), jawMat, segId, minPixelRadius = 0.8, refDir = g.eOpen)

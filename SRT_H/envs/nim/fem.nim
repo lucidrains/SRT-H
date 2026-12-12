@@ -16,14 +16,14 @@ type
     tetId*, groupId*: int32
 
   FemMesh* = object
-    pos*, prevPos*, vel*: seq[Vec3]
+    pos*, prevPos*, restPos*, vel*: seq[Vec3]
     invMass*: seq[float64]
     groupId*: seq[int32]
     tets*: seq[Tet]
     surfTris*: seq[SurfTri]
 
 proc clear*(m: var FemMesh) =
-  m.pos.setLen(0); m.prevPos.setLen(0); m.vel.setLen(0)
+  m.pos.setLen(0); m.prevPos.setLen(0); m.restPos.setLen(0); m.vel.setLen(0)
   m.invMass.setLen(0); m.groupId.setLen(0)
   m.tets.setLen(0); m.surfTris.setLen(0)
 
@@ -50,7 +50,7 @@ proc addKuhnGrid*(
       let fy = float64(iy) / float64(ny)
       for iz in 0..nz:
         let p = posFn(fx, fy, float64(iz) / float64(nz))
-        m.pos.add(p); m.prevPos.add(p); m.vel.add(Vec3Zero)
+        m.pos.add(p); m.prevPos.add(p); m.restPos.add(p); m.vel.add(Vec3Zero)
         m.invMass.add(0.0); m.groupId.add(groupId)
 
   var vmass = newSeq[float64](m.pos.len)

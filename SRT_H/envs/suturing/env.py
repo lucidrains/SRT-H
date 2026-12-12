@@ -9,6 +9,11 @@ import numpy as np
 from gymnasium import spaces
 
 from SRT_H.envs.common import (
+    SRT_CAMERA_NAMES,
+    VALID_OBS_MODES,
+    build_obs_space,
+    build_proprio_joint,
+    build_sensor_tactile,
     decode_bimanual_action,
     encode_bimanual_action,
     quat_from_axis_angle,
@@ -16,6 +21,7 @@ from SRT_H.envs.common import (
     quat_normalize,
     quat_rotate,
     quat_to_rot6d,
+    render_obs_views,
 )
 from SRT_H.envs.suturing.engine import SutureConfig, SutureSim
 from SRT_H.envs.suturing.render import default_multiview_cameras, render_camera
@@ -40,15 +46,26 @@ class SuturingEnv(gym.Env):
         render_size: tuple[int, int] = (224, 224),
         pos_step_scale: float = 0.0035,
         randomize_scale: float = 0.0025,
+        obs_mode: str = 'state',
+        obs_image_size: tuple[int, int] = (84, 84),
+        camera_names: tuple[str, ...] = SRT_CAMERA_NAMES,
+        include_depth: bool = False,
+        include_seg: bool = False,
     ):
         super().__init__()
         assert task in ('knot_tying', 'needle_drive', 'full_suture')
+        assert obs_mode in VALID_OBS_MODES, f'invalid obs_mode `{obs_mode}`, expected one of {VALID_OBS_MODES}'
         self.task = task
         self.target_knot = target_knot
         self.max_steps = max_steps
         self.render_size = render_size
         self.pos_step_scale = pos_step_scale
         self.randomize_scale = randomize_scale
+        self.obs_mode = obs_mode
+        self.obs_image_size = (int(obs_image_size[0]), int(obs_image_size[1]))
+        self.camera_names = tuple(camera_names)
+        self.include_depth = bool(include_depth)
+        self.include_seg = bool(include_seg)
 
         if config is None and task == 'knot_tying':
             config = SutureConfig(
@@ -59,13 +76,14 @@ class SuturingEnv(gym.Env):
         self.sim = SutureSim(config or SutureConfig())
         self.rng = np.random.default_rng(0)
 
-        self.joint_dim = 49
+        self.joint_dim = 20 if obs_mode == 'pixels' else 49
         self.tactile_dim = 18
         self.action_space = spaces.Box(-1.0, 1.0, shape = (20,), dtype = np.float32)
-        self.observation_space = spaces.Dict({
-            'joint_state': spaces.Box(-np.inf, np.inf, shape = (self.joint_dim,), dtype = np.float32),
-            'tactile': spaces.Box(-np.inf, np.inf, shape = (self.tactile_dim,), dtype = np.float32),
-        })
+        self.observation_space = build_obs_space(
+            self.joint_dim, self.tactile_dim,
+            obs_mode = obs_mode, obs_image_size = self.obs_image_size,
+            num_views = len(self.camera_names), include_depth = self.include_depth, include_seg = self.include_seg,
+        )
 
         self._step_count = 0
         self._driver_pos = [np.zeros(3), np.zeros(3)]
@@ -169,11 +187,33 @@ class SuturingEnv(gym.Env):
     def compute_relative_action(self, left_target, right_target) -> np.ndarray:
         return encode_bimanual_action(self._driver_pos, self._driver_quat, left_target, right_target, self.pos_step_scale)
 
+    def _render_obs_views(self) -> dict[str, np.ndarray]:
+        w, h = self.obs_image_size
+        return render_obs_views(
+            self.sim, default_multiview_cameras(self.sim, width = w, height = h), self.camera_names,
+            include_depth = self.include_depth, include_seg = self.include_seg,
+            show_anchors = False, show_grid = True,
+        )
+
     def _get_obs(self) -> dict[str, np.ndarray]:
-        tel = self.sim.telemetry()
         d0, d1 = self.sim.driver_state(0), self.sim.driver_state(1)
         spts = self.sim.suture_positions()
 
+        wraps = 0.0
+        if len(spts) >= 4:
+            back_r = d1['pos'] + quat_rotate(d1['quat'], np.array([0.0, 0.0, -0.065]))
+            wraps = shaft_wrap_count(spts, back_r, d1['tip'])
+            if abs(wraps) > abs(self._peak_wraps):
+                self._peak_wraps = wraps
+
+        if self.obs_mode == 'pixels':
+            joint = build_proprio_joint(d0, d1, self._driver_jaw[0], self._driver_jaw[1])
+            tactile = build_sensor_tactile(d0, d1, self.sim.jaw_state(0), self.sim.jaw_state(1))
+            obs = {'joint_state': joint, 'tactile': tactile}
+            obs.update(self._render_obs_views())
+            return obs
+
+        tel = self.sim.telemetry()
         if len(spts) >= 8:
             keypoints = spts[np.linspace(1, len(spts) - 1, 8, dtype = int)].reshape(-1)
             tail_rel = spts[min(self._tail_idx, len(spts) - 1)] - d1['tip']
@@ -186,20 +226,16 @@ class SuturingEnv(gym.Env):
             keypoints, tail_rel,
         ]).astype(np.float32)
 
-        wraps = 0.0
-        if len(spts) >= 4:
-            back_r = d1['pos'] + quat_rotate(d1['quat'], np.array([0.0, 0.0, -0.065]))
-            wraps = shaft_wrap_count(spts, back_r, d1['tip'])
-            if abs(wraps) > abs(self._peak_wraps):
-                self._peak_wraps = wraps
-
         anc = self.sim.anchors()
         n_anc = float(np.sum(anc[:, 6] > 0.5)) if len(anc) > 0 else 0.0
         tactile = np.concatenate([
             d0['force'], d0['torque'], d1['force'], d1['torque'],
             [tel['tip_contact_force'], tel['max_tissue_stress'], tel['pinch_force'], self.sim.wound_gap(), wraps, n_anc],
         ]).astype(np.float32)
-        return {'joint_state': joint, 'tactile': tactile}
+        obs = {'joint_state': joint, 'tactile': tactile}
+        if self.obs_mode == 'state_pixels':
+            obs.update(self._render_obs_views())
+        return obs
 
     def reset(self, *, seed: int | None = None, options: dict | None = None):
         super().reset(seed = seed)
@@ -257,4 +293,6 @@ class SuturingEnv(gym.Env):
 
     def render_multiview(self) -> dict[str, np.ndarray]:
         cams = default_multiview_cameras(self.sim, width = self.render_size[0], height = self.render_size[1])
-        return {k: render_camera(self.sim, c) for k, c in cams.items()}
+        keys = list(cams.keys())
+        imgs = self.sim.render_cameras([cams[k] for k in keys])
+        return {k: imgs[i] for i, k in enumerate(keys)}

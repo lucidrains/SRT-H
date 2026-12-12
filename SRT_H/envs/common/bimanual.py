@@ -71,3 +71,28 @@ def unpack_jaw_state(st, flags) -> dict:
         'slip_events': int(flags[1]),
         'grasped_organ_id': int(flags[2]),
     }
+
+
+def build_proprio_joint(
+    d0: dict,
+    d1: dict,
+    jaw0: float,
+    jaw1: float,
+    tool_onehot: np.ndarray | None = None,
+) -> np.ndarray:
+    """Pure robot proprioception (no privileged anatomy positions or phase counters)."""
+    parts = [
+        d0['pos'], quat_to_rot6d(d0['quat']), [float(jaw0)],
+        d1['pos'], quat_to_rot6d(d1['quat']), [float(jaw1)],
+    ]
+    if tool_onehot is not None:
+        parts.append(tool_onehot)
+    return np.concatenate(parts).astype(np.float32)
+
+
+def build_sensor_tactile(d0: dict, d1: dict, j0: dict, j1: dict) -> np.ndarray:
+    """Pure physical 18-D bimanual wrist F/T + jaw pinch/clamp/shear sensor reading."""
+    return np.concatenate([
+        d0['force'], d0['torque'], [j0['pinch_force'], j0['clamp_force'], j0['shear_force']],
+        d1['force'], d1['torque'], [j1['pinch_force'], j1['clamp_force'], j1['shear_force']],
+    ]).astype(np.float32)

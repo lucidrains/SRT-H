@@ -16,10 +16,12 @@ from SRT_H.envs.appendectomy.render import render_append_quad
 from SRT_H.envs.appendectomy.teachers import AppendDemo, append_expert_action, collect_append_demo, run_unsafe_append_demo
 from SRT_H.envs.common import (
     DemoDataset,
+    act_from_obs,
     build_demo_dataset,
     build_orthogonal_command_embeds,
     build_srt_policy,
     evaluate_hlp_accuracy,
+    resolve_device,
     save_eval_comparison_figure,
     save_storyboard,
     save_video,
@@ -96,14 +98,7 @@ def run_append_rollout(
     frames, pred_phases, is_success, step = [], [], False, 0
 
     for step in range(max_steps):
-        s_t, tac_t = dataset.normalize(obs['joint_state'], obs['tactile'], device)
-        s_t, tac_t = s_t.unsqueeze(0), tac_t.unsqueeze(0)
-        act_t, act_info = model.act(
-            joint_state = s_t,
-            state_tokens = append_obs_to_state_tokens(s_t, tac_t, dim),
-            tactile_input = tac_t.unsqueeze(1),
-            return_info = True,
-        )
+        act_t, act_info = act_from_obs(model, obs, dataset, append_obs_to_state_tokens, dim = dim, device = device)
         cmd = act_info['command']
         p_id = int(cmd.task_indices[0].item()) if (exists(cmd) and exists(cmd.task_indices)) else -1
         p_str = cmd.commands[0] if p_id >= 0 else 'flat ACT (no language command)'
@@ -163,9 +158,7 @@ def collect_chunked_dagger_demos(
         for _ in range(drift_budget):
             if step >= max_steps:
                 break
-            s_t, tac_t = dataset.normalize(obs['joint_state'], obs['tactile'], device)
-            s_t, tac_t = s_t.unsqueeze(0), tac_t.unsqueeze(0)
-            act_t, ia = model.act(joint_state = s_t, state_tokens = append_obs_to_state_tokens(s_t, tac_t, dim), tactile_input = tac_t.unsqueeze(1), return_info = True)
+            act_t, ia = act_from_obs(model, obs, dataset, append_obs_to_state_tokens, dim = dim, device = device)
             pid = int(ia['command'].task_indices[0].item()) if exists(ia['command']) else 0
             obs, _, term, trunc, info = env.step(act_t[0].cpu().numpy().astype(np.float32), right_tool = PHASE_TO_RIGHT_TOOL[pid])
             step += 1
@@ -175,12 +168,14 @@ def collect_chunked_dagger_demos(
         if step >= max_steps or info['is_success'] or _is_unsafe(info['telemetry']):
             continue
 
-        seg_s, seg_t, seg_a, seg_p, seg_ps, seg_rt = [], [], [], [], [], []
+        seg_s, seg_t, seg_a, seg_p, seg_ps, seg_rt, seg_img = [], [], [], [], [], [], []
         while step < max_steps:
             exp_act, exp_p = append_expert_action(env)
             tool = PHASE_TO_RIGHT_TOOL[exp_p]
             seg_s.append(obs['joint_state'].copy())
             seg_t.append(obs['tactile'].copy())
+            if 'images' in obs:
+                seg_img.append(obs['images'].copy())
             seg_a.append(exp_act.copy())
             seg_p.append(exp_p)
             seg_ps.append(APPEND_PHASES[exp_p])
@@ -201,6 +196,7 @@ def collect_chunked_dagger_demos(
                 is_success = True,
                 metrics = info['telemetry'],
                 frames = [],
+                images = np.asarray(seg_img, dtype = np.uint8) if seg_img else None,
             ))
     return demos
 
@@ -208,6 +204,9 @@ def collect_chunked_dagger_demos(
 
 def main(
     out: str = 'append_eval_out',
+    obs_mode: str = 'state',
+    image_size: int = 224,
+    freeze_image_model: bool = True,
     n_train_demos: int = 16,
     n_eval_seeds: int = 8,
     train_steps: int = 900,
@@ -221,11 +220,15 @@ def main(
     device: str = 'cpu',
 ):
     os.makedirs(out, exist_ok = True)
-    train_dev = torch.device(device if device != 'auto' else ('cuda' if torch.cuda.is_available() else 'cpu'))
-    eval_dev = torch.device('cpu')
+    train_dev = resolve_device(device)
+    eval_dev = train_dev if obs_mode != 'state' else torch.device('cpu')
+    use_vision = obs_mode in ('pixels', 'state_pixels')
     t0 = time.perf_counter()
 
-    env = AppendectomyEnv(randomize_scale = randomize_scale, max_steps = 500)
+    env = AppendectomyEnv(
+        randomize_scale = randomize_scale, max_steps = 500,
+        obs_mode = obs_mode, obs_image_size = (image_size, image_size),
+    )
     train_demos = [collect_append_demo(env, seed = s, randomize_scale = randomize_scale) for s in range(n_train_demos)]
     assert all(d.is_success for d in train_demos)
     eval_seeds = [100 + i for i in range(n_eval_seeds)]
@@ -241,12 +244,14 @@ def main(
         task_embeds = task_embeds, corrective_embeds = corr_embeds,
         dim = dim, encoder_depth = depth, decoder_depth = depth,
         action_chunk_len = chunk_len, high_level_freq = 1, low_level_query_freq = chunk_len, temporal_ensemble_k = None,
+        use_vision = use_vision, freeze_image_model = freeze_image_model, max_video_frames = max(4, len(env.camera_names)),
     )
+    tok_fn = None if use_vision else append_obs_to_state_tokens
 
     torch.manual_seed(0)
     srt = build_srt_policy(hierarchical = True, **common_cfg)
-    print(f'[1/4] Training hierarchical SRT ({train_steps} steps on {train_dev})...', flush = True)
-    srt_hist = train_srt_policy(srt, dataset, append_obs_to_state_tokens, hierarchical = True, steps = train_steps, batch_size = batch_size, lr = lr, dim = dim, seed = 0, device = train_dev)
+    print(f'[1/4] Training hierarchical SRT ({obs_mode}, {train_steps} steps on {train_dev})...', flush = True)
+    srt_hist = train_srt_policy(srt, dataset, tok_fn, hierarchical = True, steps = train_steps, batch_size = batch_size, lr = lr, dim = dim, seed = 0, device = train_dev)
     srt.to(eval_dev)
 
     if dagger_steps > 0:
@@ -258,36 +263,36 @@ def main(
             dag_demos = collect_chunked_dagger_demos(srt, env, dataset, train_seeds = list(range(n_train_demos)), dim = dim, device = eval_dev)
             all_demos.extend(dag_demos)
             ds_dag = build_demo_dataset(all_demos, action_chunk_len = chunk_len, pad_left_jaw = 1.0, pad_right_jaw = -1.0, ref_stats = dataset)
-            dag_hist = train_srt_policy(srt, ds_dag, append_obs_to_state_tokens, hierarchical = True, steps = r_steps, batch_size = batch_size, lr = lr * (0.5 if r_idx == 1 else 0.35), dim = dim, seed = r_idx, device = train_dev)
+            dag_hist = train_srt_policy(srt, ds_dag, tok_fn, hierarchical = True, steps = r_steps, batch_size = batch_size, lr = lr * (0.5 if r_idx == 1 else 0.35), dim = dim, seed = r_idx, device = train_dev)
             for k in srt_hist:
                 srt_hist[k].extend(dag_hist[k])
             srt.to(eval_dev)
 
     torch.save(srt.state_dict(), os.path.join(out, 'append_srt_ckpt.pt'))
-    hlp_acc, hlp_gt, hlp_pred = evaluate_hlp_accuracy(srt, heldout_demos, dataset, append_obs_to_state_tokens, dim = dim, device = eval_dev)
+    hlp_acc, hlp_gt, hlp_pred = evaluate_hlp_accuracy(srt, heldout_demos, dataset, tok_fn, dim = dim, device = eval_dev)
     print(f'      Held-out HLP 12-phase accuracy: {100.0 * hlp_acc:.1f}%', flush = True)
 
     torch.manual_seed(0)
     flat = build_srt_policy(hierarchical = False, **common_cfg)
     print(f'[3/4] Training flat ACT baseline ({train_steps + dagger_steps} steps)...', flush = True)
-    flat_hist = train_srt_policy(flat, dataset, append_obs_to_state_tokens, hierarchical = False, steps = train_steps + dagger_steps, batch_size = batch_size, lr = lr, dim = dim, seed = 0, device = train_dev)
+    flat_hist = train_srt_policy(flat, dataset, tok_fn, hierarchical = False, steps = train_steps + dagger_steps, batch_size = batch_size, lr = lr, dim = dim, seed = 0, device = train_dev)
     flat.to(eval_dev)
     torch.save(flat.state_dict(), os.path.join(out, 'append_flat_ckpt.pt'))
 
     print('[4/4] Evaluating closed-loop rollouts & rendering...', flush = True)
     srt.low_level_query_freq, srt.ensembler.k = chunk_len, None
-    res_ol = [run_append_rollout(srt, env, dataset, seed = s, tool_policy = 'hlp', dim = dim, render = (i == 0)) for i, s in enumerate(eval_seeds)]
+    res_ol = [run_append_rollout(srt, env, dataset, seed = s, tool_policy = 'hlp', dim = dim, device = eval_dev, render = (i == 0)) for i, s in enumerate(eval_seeds)]
     srt.low_level_query_freq, srt.ensembler.k = 1, 0.10
-    res_ens = [run_append_rollout(srt, env, dataset, seed = s, tool_policy = 'hlp', dim = dim) for s in eval_seeds]
+    res_ens = [run_append_rollout(srt, env, dataset, seed = s, tool_policy = 'hlp', dim = dim, device = eval_dev) for s in eval_seeds]
     flat.low_level_query_freq, flat.ensembler.k = chunk_len, None
-    res_oracle = [run_append_rollout(flat, env, dataset, seed = s, tool_policy = 'oracle', dim = dim) for s in eval_seeds]
-    res_notool = [run_append_rollout(flat, env, dataset, seed = s, tool_policy = 'fixed_dissector', dim = dim) for s in eval_seeds]
+    res_oracle = [run_append_rollout(flat, env, dataset, seed = s, tool_policy = 'oracle', dim = dim, device = eval_dev) for s in eval_seeds]
+    res_notool = [run_append_rollout(flat, env, dataset, seed = s, tool_policy = 'fixed_dissector', dim = dim, device = eval_dev) for s in eval_seeds]
 
     results = {'SRT\n(Open-Loop)': res_ol, 'SRT\n(Ensembled)': res_ens, 'Flat ACT\n(Oracle Tool)': res_oracle, 'Flat ACT\n(No Tool Sw.)': res_notool}
     best = next((r for r in res_ol if r['is_success']), res_ol[0])
     if not best['frames']:
         srt.low_level_query_freq, srt.ensembler.k = chunk_len, None
-        best = run_append_rollout(srt, env, dataset, seed = best['seed'], tool_policy = 'hlp', dim = dim, render = True)
+        best = run_append_rollout(srt, env, dataset, seed = best['seed'], tool_policy = 'hlp', dim = dim, device = eval_dev, render = True)
 
     frames, pred_ph = best['frames'], best['pred_phases']
     save_video(frames, os.path.join(out, 'append_autonomous_srt.mp4'), fps = 24)

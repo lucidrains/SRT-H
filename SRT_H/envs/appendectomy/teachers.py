@@ -28,6 +28,7 @@ class AppendDemo:
     is_success: bool
     metrics: dict
     frames: list[np.ndarray]
+    images: np.ndarray | None = None
 
 # phase & expert controller
 
@@ -146,7 +147,7 @@ def collect_append_demo(
     obs, last_info = env.reset(seed = seed)
     sim = env.sim
 
-    states, tactiles, actions, phase_ids, phases, right_tools, frames = [], [], [], [], [], [], []
+    states, tactiles, actions, phase_ids, phases, right_tools, frames, images = [], [], [], [], [], [], [], []
     is_success = False
 
     for step_idx in range(env.max_steps):
@@ -156,6 +157,8 @@ def collect_append_demo(
 
         states.append(obs['joint_state'].copy())
         tactiles.append(obs['tactile'].copy())
+        if 'images' in obs:
+            images.append(obs['images'].copy())
         actions.append(act.copy())
         phase_ids.append(phase_id)
         phases.append(phase_str)
@@ -192,6 +195,7 @@ def collect_append_demo(
         is_success = is_success,
         metrics = {'seed': seed, 'steps': len(actions), 'is_success': is_success, **tel_final},
         frames = frames,
+        images = np.asarray(images, dtype = np.uint8) if images else None,
     )
 
 # safety & hemostasis demos

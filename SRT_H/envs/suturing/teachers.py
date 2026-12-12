@@ -32,6 +32,7 @@ class ClosedLoopDemo:
     is_success: bool
     metrics: dict
     frames: list[np.ndarray]
+    images: np.ndarray | None = None
 
 
 @dataclass
@@ -127,7 +128,7 @@ def collect_knot_tie_demo(
     bx, by, bz = float(tip_r0[0]), float(tip_r0[1]), float(tip_r0[2])
     ox0, o_r = bx + 0.022, 0.0115
 
-    states, tactiles, actions, phase_ids, phases, frames = [], [], [], [], [], []
+    states, tactiles, actions, phase_ids, phases, frames, images = [], [], [], [], [], [], []
     done, is_success, step_idx = False, False, 0
 
     def step_to(p_l_tgt, j_l: float, p_r_tgt, j_r: float, pid: int, n: int):
@@ -140,6 +141,8 @@ def collect_knot_tie_demo(
             a = k / n
             act = env.compute_relative_action((p_l0 * (1 - a) + p_l_tgt * a, q_l, j_l), (p_r0 * (1 - a) + p_r_tgt * a, q_r, j_r))
             states.append(obs['joint_state'].copy()); tactiles.append(obs['tactile'].copy())
+            if 'images' in obs:
+                images.append(obs['images'].copy())
             actions.append(act.copy()); phase_ids.append(pid); phases.append(p_str)
             obs, _r, term, trunc, last_info = env.step(act)
             if render_fn is not None and (step_idx % render_stride == 0):
@@ -183,6 +186,7 @@ def collect_knot_tie_demo(
             'tunnel_warnings': int(last_info['telemetry']['tunnel_warnings']),
         },
         frames = frames,
+        images = np.asarray(images, dtype = np.uint8) if images else None,
     )
 
 

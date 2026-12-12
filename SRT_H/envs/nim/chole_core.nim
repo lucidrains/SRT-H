@@ -7,7 +7,7 @@
 
 import std/[math, sequtils]
 import nimpy
-import ./[math3d, fem, contact]
+import ./[math3d, fem, contact, render]
 
 type
   ToolMode = enum
@@ -92,6 +92,7 @@ type
     tissueTears, toolCollisions, dissectSpreadBreaks: int
     bloodLossMl, bileLeakMl, maxGbStress, liverPeakStress: float64
     rngState: uint32
+    fb: FrameBuffer
 
 func defaultParams(): CholeParams =
   CholeParams(
@@ -800,3 +801,111 @@ proc get_telemetry(h: int): (array[9, float64], array[19, int32]) {.exportpy.} =
       s.inst[0].grasp.slipEvents.int32, s.toolCollisions.int32, s.dissectSpreadBreaks.int32,
     ],
   )
+
+# Native Z-buffered endoscopic rendering
+
+proc renderCholeFrame(s: CholeSim, cam: CamParams) =
+  s.fb.ensureSize(cam.width, cam.height)
+  s.fb.clearBackdrop(rgb(54, 24, 30), vignetteScale = 0.68'f32, cavityTexture = true)
+
+  # 1. Deformable FEM organs (liver = 0, gallbladder = 1) with rest-pose biological shaders
+  let organMats = [
+    makeTissueMat(
+      rgb(144, 46, 50), specPow = 24.0'f32, specGain = 0.34'f32, fresnel = 0.18'f32,
+      texAmp = 0.22'f32, texFreq = 210.0'f32, texKind = tkLiver, bumpAmp = 0.28'f32, sss = 0.44'f32,
+    ),
+    makeTissueMat(
+      rgb(70, 152, 92), specPow = 36.0'f32, specGain = 0.48'f32, fresnel = 0.24'f32,
+      texAmp = 0.22'f32, texFreq = 240.0'f32, texKind = tkGallbladder, bumpAmp = 0.30'f32, sss = 0.38'f32,
+    ),
+  ]
+  let organSegs = [SegOrgan0, SegOrgan1]
+  s.fb.drawFemMesh(cam, s.fem, organMats, organSegs)
+
+  # 2. Breakable adhesion fibers (Calot fascia & liver-bed serosa)
+  let calotMat = makeTissueMat(rgb(232, 198, 206), specPow = 14.0'f32, specGain = 0.18'f32, fresnel = 0.12'f32, texAmp = 0.0'f32, texKind = tkNone, bumpAmp = 0.0'f32, sss = 0.40'f32)
+  let bedMat = makeTissueMat(rgb(218, 174, 152), specPow = 14.0'f32, specGain = 0.16'f32, fresnel = 0.12'f32, texAmp = 0.0'f32, texKind = tkNone, bumpAmp = 0.0'f32, sss = 0.38'f32)
+  for f in s.fibers:
+    if not f.intact: continue
+    let pa = s.fiberPos(f.aKind, f.aVessel, f.aIdx)
+    let pb = s.fiberPos(f.bKind, f.bVessel, f.bIdx)
+    if f.kind == fkCalot:
+      s.fb.drawCapsule(cam, pa, pb, 0.00055, calotMat, SegFiber, minPixelRadius = 0.65)
+    else:
+      s.fb.drawCapsule(cam, pa, pb, 0.00042, bedMat, SegFiber, minPixelRadius = 0.55)
+
+  # 3. Tubular vessels (CBD, Cystic Duct, Cystic Artery) with seamless arc-length material coordinates
+  let vesselMats = [
+    makeTissueMat(rgb(188, 156, 62), specPow = 28.0'f32, specGain = 0.38'f32, fresnel = 0.20'f32, texAmp = 0.18'f32, texFreq = 260.0'f32, texKind = tkVessel, bumpAmp = 0.18'f32, sss = 0.34'f32),
+    makeTissueMat(rgb(142, 206, 76), specPow = 30.0'f32, specGain = 0.40'f32, fresnel = 0.22'f32, texAmp = 0.18'f32, texFreq = 280.0'f32, texKind = tkVessel, bumpAmp = 0.18'f32, sss = 0.36'f32),
+    makeTissueMat(rgb(226, 44, 54), specPow = 36.0'f32, specGain = 0.46'f32, fresnel = 0.24'f32, texAmp = 0.16'f32, texFreq = 300.0'f32, texKind = tkVessel, bumpAmp = 0.16'f32, sss = 0.46'f32),
+  ]
+  let vesselSegs = [SegVessel0, SegVessel1, SegVessel2]
+  for vid in VesselId:
+    template vs: Vessel = s.vessels[vid]
+    let vMat = vesselMats[ord(vid)]
+    let vSeg = vesselSegs[ord(vid)]
+    var arcS = 0.0
+    for i in 0 ..< max(0, vs.pos.len - 1):
+      let segLen = norm(vs.pos[i + 1] - vs.pos[i])
+      if not vs.segCut[i]:
+        let pinch = if vs.nodeClipped[i] or vs.nodeClipped[i + 1]: 0.55 else: 1.0
+        s.fb.drawCapsule(cam, vs.pos[i], vs.pos[i + 1], vs.radius * pinch, vMat, vSeg, minPixelRadius = 0.9, uOffset = arcS)
+      arcS += segLen
+
+  # 4. Sleek metallic titanium surgical clips
+  let clipOkMat = makeMetalMat(rgb(218, 228, 244), specPow = 72.0'f32, specGain = 0.88'f32, texKind = tkBrushedMetal, bumpAmp = 0.06'f32, warmEnv = true)
+  let clipBadMat = makeMetalMat(rgb(255, 110, 90), specPow = 44.0'f32, specGain = 0.60'f32, texKind = tkBrushedMetal, bumpAmp = 0.06'f32, warmEnv = true)
+  for c in s.clips:
+    let p = s.vessels[c.vesselId].pos[c.nodeIdx]
+    let ax = normalized(c.axis, vec3(0.0, 1.0, 0.0))
+    let cMat = if c.vesselId == vCbd: clipBadMat else: clipOkMat
+    s.fb.drawCapsule(cam, p - ax * 0.0029, p + ax * 0.0029, 0.00085, cMat, SegFastener, minPixelRadius = 1.0)
+
+  # 5. Wet glossy fluid droplets (blood & bile)
+  let bloodMat = makeTissueMat(rgb(228, 20, 30), specPow = 54.0'f32, specGain = 0.72'f32, fresnel = 0.28'f32, texAmp = 0.0'f32, texKind = tkNone, bumpAmp = 0.0'f32, sss = 0.45'f32)
+  let bileMat = makeTissueMat(rgb(198, 218, 40), specPow = 44.0'f32, specGain = 0.58'f32, fresnel = 0.24'f32, texAmp = 0.0'f32, texKind = tkNone, bumpAmp = 0.0'f32, sss = 0.38'f32)
+  for dr in s.droplets:
+    if dr.kind == dkBlood:
+      s.fb.drawSphere(cam, dr.pos, 0.0011, bloodMat, SegBlood, minPixelRadius = 1.0)
+    else:
+      s.fb.drawSphere(cam, dr.pos, 0.0011, bileMat, SegBileEnteric, minPixelRadius = 1.0)
+
+  # 6. Articulated 3-capsule bimanual instruments (brushed steel + serrated jaws + warm tissue bounce)
+  for a in 0..1:
+    template d: Instrument = s.inst[a]
+    let (collarCol, jawCol) =
+      if a == 0: (rgb(56, 148, 245), rgb(202, 218, 236))
+      else:
+        case d.toolMode
+        of tmDissector: (rgb(242, 178, 48), rgb(224, 208, 178))
+        of tmClipApplier: (rgb(44, 212, 236), rgb(210, 236, 248))
+        of tmScissors: (rgb(238, 68, 138), rgb(236, 238, 246))
+    let segId = if a == 0: SegToolLeft else: SegToolRight
+    s.fb.drawInstrument(cam, d.lastGeom, collarCol, jawCol, segId, warmEnv = true)
+    if a == 1 and d.toolMode == tmClipApplier and d.jawAngle > 0.35:
+      s.fb.drawCapsule(cam, d.lastGeom.uTip, d.lastGeom.lTip, 0.00055, clipOkMat, SegFastener, minPixelRadius = 0.8)
+
+proc render_camera(
+  h: int, ex, ey, ez, tx, ty, tz, ux, uy, uz, fovDeg: float64,
+  width, height: int, includeDepthSeg: bool,
+): (seq[byte], seq[byte], seq[byte]) {.exportpy.} =
+  let s = sims[h]
+  let cam = makeCam(vec3(ex, ey, ez), vec3(tx, ty, tz), vec3(ux, uy, uz), fovDeg, width, height)
+  s.renderCholeFrame(cam)
+  if includeDepthSeg:
+    (s.fb.rgb, s.fb.packDepthBytes(), s.fb.seg)
+  else:
+    (s.fb.rgb, @[], @[])
+
+proc render_cameras(
+  h: int, camSpecs: openArray[float64], width, height: int, includeDepthSeg: bool,
+): (seq[byte], seq[byte], seq[byte]) {.exportpy.} =
+  let s = sims[h]
+  let nCams = camSpecs.len div 10
+  var outRgb, outDepth, outSeg: seq[byte]
+  for k in 0 ..< nCams:
+    let cam = parseCamSpec(camSpecs, k * 10, width, height)
+    s.renderCholeFrame(cam)
+    s.fb.appendFrame(includeDepthSeg, outRgb, outDepth, outSeg)
+  (outRgb, outDepth, outSeg)

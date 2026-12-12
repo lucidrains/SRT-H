@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Sequence
 
 import numpy as np
 
-from SRT_H.envs.common import quat_normalize, unpack_jaw_state
+from SRT_H.envs.common import CameraSpec, quat_normalize, render_nim_camera, render_nim_cameras, unpack_jaw_state
 
 _CORE = None
 
@@ -215,3 +216,31 @@ class SutureSim:
         if len(left_edge) == 0 or len(right_edge) == 0:
             return 0.0
         return float(right_edge[:, 0].min() - left_edge[:, 0].max())
+
+    def render_camera(
+        self,
+        cam: CameraSpec,
+        *,
+        show_anchors: bool = True,
+        show_grid: bool = True,
+        include_depth: bool = False,
+        include_seg: bool = False,
+    ) -> np.ndarray | dict[str, np.ndarray]:
+        return render_nim_camera(
+            self._core, self._handle, cam, bool(show_anchors), bool(show_grid),
+            include_depth = include_depth, include_seg = include_seg,
+        )
+
+    def render_cameras(
+        self,
+        cams: Sequence[CameraSpec],
+        *,
+        show_anchors: bool = True,
+        show_grid: bool = True,
+        include_depth: bool = False,
+        include_seg: bool = False,
+    ) -> np.ndarray | dict[str, np.ndarray]:
+        return render_nim_cameras(
+            self._core, self._handle, cams, bool(show_anchors), bool(show_grid),
+            include_depth = include_depth, include_seg = include_seg,
+        )

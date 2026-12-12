@@ -20,18 +20,42 @@ $ srt-dagger --env LunarLanderContinuous-v3
 
 - [Pranoy](https://github.com/pranoyr) for catching an issue with the L1 loss weighting for the task loss!
 
-## Surgical Simulator (crude mockup)
+## Surgical Simulator
 
-Crude [Nim](https://nim-lang.org/install.html) XPBD mockups of deformable surgical tasks (compiled on import via `nimporter-plus`) for quick end-to-end testing of the hierarchical policy.
+Headless [Nim](https://nim-lang.org/install.html) XPBD deformable surgical environments (compiled on import via `nimporter-plus`) with a native zero-GPU Z-buffered endoscopic renderer (rest-pose procedural biological textures, analytic bump mapping, subsurface scattering, PBR surgical steel, braided suture, metric `float32` depth, and 16-class semantic segmentation) for end-to-end testing of the hierarchical SRT-H policy.
+
+Three bimanual surgical environments are included:
+- `cholecystectomy` — gallbladder retraction, hepatocystic dissection, cystic duct/artery clipping & division, CBD safety
+- `appendectomy` — mesoappendix dissection, RF electrocautery with thermal blanching & smoke plumes, Endoloop ligation, translucent Endobag specimen extraction
+- `suturing` — Cosserat suture thread with Capstan friction, bimanual instrument knot tying, curved needle driving & wound closure
 
 ```python
 from SRT_H.envs import make_env
 
-env = make_env('cholecystectomy') # gallbladder removal; also 'appendectomy', 'suturing'
+# Privileged state mode (default)
+env = make_env('cholecystectomy') # also 'appendectomy', 'suturing'
+
+# Non-privileged visuomotor mode: 4-view RGB (stereo endoscope + L/R wrist cams) + proprioception + 18-D F/T
+vis_env = make_env(
+    'cholecystectomy',
+    obs_mode = 'pixels',
+    obs_image_size = (64, 64),
+    include_depth = True,
+    include_seg = True,
+)
+obs, info = vis_env.reset(seed = 0)
+# obs['images']: (4, 64, 64, 3) uint8, obs['depth']: (4, 64, 64) float32, obs['segmentation']: (4, 64, 64) uint8
+```
+
+End-to-end visuomotor SRT-H evaluation:
+
+```bash
+$ python -m SRT_H.envs.cholecystectomy.eval_srt --obs_mode pixels --image_size 224
 ```
 
 <a href="./assets/cholecystectomy.mp4"><img src="./assets/cholecystectomy.webp" width="420px"></img></a>
 <a href="./assets/appendectomy.mp4"><img src="./assets/appendectomy.webp" width="420px"></img></a>
+<a href="./assets/suturing.mp4"><img src="./assets/suturing.webp" width="420px"></img></a>
 
 ## Citations
 
