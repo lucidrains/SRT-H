@@ -40,7 +40,14 @@ from SRT_H.envs.common.camera import (
     unpack_render_buffers,
     wrist_camera,
 )
-from SRT_H.envs.common.distill import AsymmetricSRTEnv, collect_pixel_norm_stats, distill_visuomotor_srt, train_state_teacher_dagger
+from SRT_H.envs.common.distill import (
+    AsymmetricSRTEnv,
+    AuxiliaryStateHead,
+    collect_pixel_norm_stats,
+    distill_visuomotor_srt,
+    run_state_to_vision_distillation,
+    train_state_teacher_dagger,
+)
 from SRT_H.envs.common.eval_utils import build_orthogonal_command_embeds, save_storyboard, save_video
 from SRT_H.envs.common.math3d import (
     jaw_approach_target,
@@ -67,6 +74,7 @@ from SRT_H.envs.common.srt_runner import (
     images_to_video_tensor,
     model_uses_vision,
     resolve_device,
+    run_srt_rollout,
     save_eval_comparison_figure,
     train_srt_policy,
 )

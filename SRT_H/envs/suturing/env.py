@@ -76,7 +76,10 @@ class SuturingEnv(gym.Env):
         self.sim = SutureSim(config or SutureConfig())
         self.rng = np.random.default_rng(0)
 
-        self.joint_dim = 20 if obs_mode == 'pixels' else 49
+        self.proprio_base_dim = 20
+        self.num_right_tools = 0
+        self.privileged_state_slice = slice(22, None)
+        self.joint_dim = self.proprio_base_dim if obs_mode == 'pixels' else 49
         self.tactile_dim = 18
         self.action_space = spaces.Box(-1.0, 1.0, shape = (20,), dtype = np.float32)
         self.observation_space = build_obs_space(

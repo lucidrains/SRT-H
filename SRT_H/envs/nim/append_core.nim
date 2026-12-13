@@ -612,8 +612,16 @@ proc executeRightToolAction(s: AppendSim, g1: JawGeometry, cecumStress: float64,
     let dn = norm(dir)
     if dn > 1e-6:
       let u = dir / dn
-      if vs.invMass[hit.segIdx] > 0.0: vs.vel[hit.segIdx] -= u * 0.025
-      if vs.invMass[hit.segIdx + 1] > 0.0: vs.vel[hit.segIdx + 1] += u * 0.025
+      for k in [hit.segIdx - 1, hit.segIdx]:
+        if k >= 0 and k < vs.pos.len and vs.invMass[k] > 0.0:
+          let sc = if k == hit.segIdx: 1.0 else: 0.65
+          vs.pos[k] -= u * (0.0022 * sc)
+          vs.vel[k] -= u * (0.16 * sc)
+      for k in [hit.segIdx + 1, hit.segIdx + 2]:
+        if k >= 0 and k < vs.pos.len and vs.invMass[k] > 0.0:
+          let sc = if k == hit.segIdx + 1: 1.0 else: 0.65
+          vs.pos[k] += u * (0.0022 * sc)
+          vs.vel[k] += u * (0.16 * sc)
     s.recomputeVesselLeaks(hit.vid)
 
 # XPBD constraint solvers
@@ -1158,7 +1166,7 @@ proc renderAppendFrame(s: AppendSim, cam: CamParams) =
 
   # 2. Connective fibers (mesoappendix window & leaf)
   let winMat = makeTissueMat(rgb(240, 208, 214), specPow = 14.0'f32, specGain = 0.18'f32, fresnel = 0.12'f32, texAmp = 0.0'f32, texKind = tkNone, bumpAmp = 0.0'f32, sss = 0.40'f32)
-  let leafMat = makeTissueMat(rgb(228, 202, 148), specPow = 14.0'f32, specGain = 0.16'f32, fresnel = 0.12'f32, texAmp = 0.0'f32, texKind = tkNone, bumpAmp = 0.0'f32, sss = 0.36'f32)
+  let leafMat = makeTissueMat(rgb(246, 228, 220), specPow = 16.0'f32, specGain = 0.22'f32, fresnel = 0.14'f32, texAmp = 0.0'f32, texKind = tkNone, bumpAmp = 0.0'f32, sss = 0.40'f32)
   for f in s.fibers:
     if not f.intact: continue
     let pa = s.fiberPos(f.aKind, f.aVessel, f.aIdx)
@@ -1166,7 +1174,7 @@ proc renderAppendFrame(s: AppendSim, cam: CamParams) =
     if f.kind == fkMesoWindow:
       s.fb.drawCapsule(cam, pa, pb, 0.00055, winMat, SegFiber, minPixelRadius = 0.65)
     else:
-      s.fb.drawCapsule(cam, pa, pb, 0.00042, leafMat, SegFiber, minPixelRadius = 0.55)
+      s.fb.drawCapsule(cam, pa, pb, 0.00058, leafMat, SegFiber, minPixelRadius = 0.80)
 
   # 3. Tubular vessels (Ileocolic Artery, Appendiceal Base, thermally-blanching/charring Appendiceal Artery)
   let ileoMat = makeTissueMat(rgb(198, 34, 46), specPow = 34.0'f32, specGain = 0.44'f32, fresnel = 0.22'f32, texAmp = 0.16'f32, texFreq = 280.0'f32, texKind = tkVessel, bumpAmp = 0.18'f32, sss = 0.46'f32)
@@ -1190,7 +1198,9 @@ proc renderAppendFrame(s: AppendSim, cam: CamParams) =
         else:
           proc artMat(k: int): Material =
             let coag = float32(vs.nodeCoag[k])
-            var c = lerpRgb(rgb(234, 44, 54), rgb(198, 172, 128), coag)
+            var c =
+              if vs.nodeCoagulated[k]: rgb(244, 242, 230)
+              else: lerpRgb(rgb(234, 44, 54), rgb(242, 118, 92), min(1.0'f32, coag / 0.85'f32))
             var em = 0.0'f32
             if vs.nodeTemp[k] > 65.0:
               let hot = float32(min(1.0, (vs.nodeTemp[k] - 65.0) / 35.0))
@@ -1205,8 +1215,9 @@ proc renderAppendFrame(s: AppendSim, cam: CamParams) =
       arcS += segLen
 
   # 4. Pretied braided Roeder-knot Endoloops
-  let loopOkMat = makeTissueMat(rgb(206, 152, 255), specPow = 36.0'f32, specGain = 0.48'f32, fresnel = 0.22'f32, texAmp = 0.20'f32, texKind = tkBraidedSuture, bumpAmp = 0.22'f32, sss = 0.10'f32)
+  let loopOkMat = makeTissueMat(rgb(192, 82, 255), specPow = 38.0'f32, specGain = 0.52'f32, fresnel = 0.24'f32, texAmp = 0.20'f32, texKind = tkBraidedSuture, bumpAmp = 0.22'f32, sss = 0.10'f32)
   let loopBadMat = makeTissueMat(rgb(255, 110, 90), specPow = 36.0'f32, specGain = 0.48'f32, fresnel = 0.22'f32, texAmp = 0.20'f32, texKind = tkBraidedSuture, bumpAmp = 0.22'f32, sss = 0.10'f32)
+  let unfiredLassoMat = makeMetalMat(rgb(196, 212, 234), specPow = 42.0'f32, specGain = 0.50'f32, texKind = tkBrushedMetal, bumpAmp = 0.06'f32, warmEnv = true)
   for lp in s.loops:
     template vs: Vessel = s.vessels[lp.vesselId]
     let nidx = lp.nodeIdx
@@ -1215,7 +1226,7 @@ proc renderAppendFrame(s: AppendSim, cam: CamParams) =
     let refV = if abs(ax.y) < 0.9: vec3(0.0, 1.0, 0.0) else: vec3(1.0, 0.0, 0.0)
     let uB = normalized(cross(ax, refV))
     let vB = cross(ax, uB)
-    let rad = 0.0052 * (1.0 - 0.52 * lp.tightness)
+    let rad = 0.0052 * (1.0 - 0.50 * lp.tightness)
     let lMat = if lp.vesselId == vIleocolicArtery: loopBadMat else: loopOkMat
     const nSeg = 12
     var prevP = pC + uB * rad
@@ -1223,12 +1234,12 @@ proc renderAppendFrame(s: AppendSim, cam: CamParams) =
     for k in 1 .. nSeg:
       let th = 2.0 * PI * float64(k) / float64(nSeg)
       let curP = pC + (uB * cos(th) + vB * sin(th)) * rad
-      s.fb.drawCapsule(cam, prevP, curP, 0.00058, lMat, SegFastener, minPixelRadius = 0.75, uOffset = arcL)
+      s.fb.drawCapsule(cam, prevP, curP, 0.00078, lMat, SegFastener, minPixelRadius = 1.0, uOffset = arcL)
       arcL += norm(curP - prevP)
       prevP = curP
     let tail0 = pC + uB * rad
-    let tail1 = tail0 + uB * 0.0045 + vec3(0.0, -0.002, -0.002)
-    s.fb.drawCapsule(cam, tail0, tail1, 0.00050, lMat, SegFastener, minPixelRadius = 0.7)
+    let tail1 = tail0 + uB * 0.0052 + vec3(0.0, -0.0022, -0.0022)
+    s.fb.drawCapsule(cam, tail0, tail1, 0.00068, lMat, SegFastener, minPixelRadius = 0.9)
 
   # 5. Opaque Endobag metallic wire rim & drawstring pull-tab
   let (axB, uBag, vBag) = s.bag.bagBasis()
@@ -1292,7 +1303,7 @@ proc renderAppendFrame(s: AppendSim, cam: CamParams) =
       for k in 1 .. nL:
         let th = 2.0 * PI * float64(k) / float64(nL)
         let curL = lCent + (zDir * cos(th) + yDir * sin(th)) * 0.0046
-        s.fb.drawCapsule(cam, prevL, curL, 0.00048, loopOkMat, SegFastener, minPixelRadius = 0.7, uOffset = arcL)
+        s.fb.drawCapsule(cam, prevL, curL, 0.00044, unfiredLassoMat, SegFastener, minPixelRadius = 0.65, uOffset = arcL)
         arcL += norm(curL - prevL)
         prevL = curL
 

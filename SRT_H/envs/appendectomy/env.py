@@ -96,7 +96,10 @@ class AppendectomyEnv(gym.Env):
         self.include_seg = bool(include_seg)
         self.rng = np.random.default_rng(0)
 
-        self.joint_dim = 24 if obs_mode == 'pixels' else 81
+        self.proprio_base_dim = 20
+        self.num_right_tools = 4
+        self.privileged_state_slice = slice(25, None)
+        self.joint_dim = self.proprio_base_dim + self.num_right_tools if obs_mode == 'pixels' else 81
         self.tactile_dim = 18
         self.action_space = spaces.Box(-1.0, 1.0, shape = (20,), dtype = np.float32)
         self.observation_space = build_obs_space(
@@ -187,6 +190,13 @@ class AppendectomyEnv(gym.Env):
         leaf_frac = tel['leaf_fibers_intact'] / max(1, tel['leaf_fibers_total'])
 
         fibs = self.sim.fibers()
+        win_mask = fibs['intact'] & (fibs['kind'] == 0)
+        if np.any(win_mask):
+            w_mids = fibs['ab'][win_mask].mean(axis = 1)
+            win_pt = w_mids[int(np.argmin(w_mids[:, 0]))]
+        else:
+            win_pt = 0.5 * (base_pts[7] + art_pts[7])
+
         leaf_mask = fibs['intact'] & (fibs['kind'] == 1)
         if np.any(leaf_mask):
             mids = fibs['ab'][leaf_mask].mean(axis = 1)
@@ -213,7 +223,7 @@ class AppendectomyEnv(gym.Env):
             app_com - d0['tip'], app_tip - d0['tip'],
             app_com - d1['tip'], leaf_pt - d1['tip'],
             bag['interior_pos'] - app_com, bag['tab_pos'] - d1['tip'],
-            0.5 * (base_pts[7] + art_pts[7]) - d1['tip'],
+            win_pt - d1['tip'],
             (base_pts[[4, 7, 10, 12]] - d1['tip'][None, :]).reshape(-1),
             (art_pts[[5, 8, 9, 11]] - d1['tip'][None, :]).reshape(-1),
             progress,

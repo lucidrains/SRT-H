@@ -18,7 +18,7 @@ from SRT_H.envs import (
     run_hemostasis_demo,
     run_unsafe_append_demo,
 )
-from SRT_H.envs.appendectomy.eval_srt import append_obs_to_state_tokens, run_append_rollout
+from SRT_H.envs.appendectomy.eval_srt import run_append_rollout
 from SRT_H.envs.common import (
     build_demo_dataset,
     build_orthogonal_command_embeds,
@@ -152,11 +152,11 @@ def test_determinism_speed_and_srt_integration():
         low_level_query_freq = 8,
         temporal_ensemble_k = None,
     )
-    hist = train_srt_policy(srt, ds, append_obs_to_state_tokens, hierarchical = True, steps = 25, batch_size = 16, lr = 2e-3, dim = 64, seed = 0)
+    hist = train_srt_policy(srt, ds, hierarchical = True, steps = 25, batch_size = 16, lr = 2e-3, seed = 0)
     assert hist['low_level'][-1] < hist['low_level'][0]
     assert hist['high_level'][-1] < hist['high_level'][0]
 
-    res = run_append_rollout(srt, env, ds, seed = 100, tool_policy = 'hlp', dim = 64, max_steps = 24)
+    res = run_append_rollout(srt, env, ds, seed = 100, tool_policy = 'hlp', max_steps = 24)
     assert res['steps'] == 24 and len(res['pred_phases']) == 24
     assert all(0 <= p < len(APPEND_PHASES) for p in res['pred_phases'])
 

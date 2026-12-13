@@ -35,7 +35,9 @@ from SRT_H.envs import (
     run_unsafe_cut_demo,
 )
 from SRT_H.envs.appendectomy.engine import TOOL_CAUTERY as APPEND_TOOL_CAUTERY
+from SRT_H.envs.appendectomy.env import PHASE_TO_RIGHT_TOOL as APPEND_PHASE_TO_RIGHT_TOOL
 from SRT_H.envs.appendectomy.eval_srt import run_append_rollout
+from SRT_H.envs.appendectomy.teachers import append_expert_action
 from SRT_H.envs.cholecystectomy.eval_srt import run_chole_rollout
 from SRT_H.envs.common import (
     SEG_BAG_OR_NEEDLE,
@@ -57,6 +59,7 @@ from SRT_H.envs.common import (
     evaluate_hlp_accuracy,
     images_to_video_tensor,
     quat_rotate,
+    run_state_to_vision_distillation,
     train_srt_policy,
     vessel_jaw_quat,
 )
@@ -265,8 +268,8 @@ def test_4_end_to_end_visuomotor_srt_h_training_and_rollout():
     # Freeze EfficientNet backbone for fast CPU training check and verify both losses decrease
     srt.low_level_policy.freeze_image_model = True
     hist = train_srt_policy(
-        srt, ds, None, hierarchical = True,
-        steps = 16, batch_size = 12, lr = 2e-3, dim = 48, seed = 0,
+        srt, ds, hierarchical = True,
+        steps = 16, batch_size = 12, lr = 2e-3, seed = 0,
     )
     assert float(np.mean(hist['low_level'][-4:])) < float(np.mean(hist['low_level'][:4]))
     assert float(np.mean(hist['high_level'][-4:])) < float(np.mean(hist['high_level'][:4]))
@@ -277,10 +280,10 @@ def test_4_end_to_end_visuomotor_srt_h_training_and_rollout():
         phase_ids = demo.phase_ids[::16], phases = demo.phases[::16], right_tools = demo.right_tools[::16],
         is_success = demo.is_success, metrics = demo.metrics, frames = [], images = demo.images[::16],
     )
-    acc, gt, pred = evaluate_hlp_accuracy(srt, [sub_demo], ds, None, dim = 48)
+    acc, gt, pred = evaluate_hlp_accuracy(srt, [sub_demo], ds)
     assert 0.0 <= acc <= 1.0 and len(gt) == len(pred)
 
-    rollout = run_chole_rollout(srt, env, ds, seed = 100, tool_policy = 'hlp', dim = 48, max_steps = 12)
+    rollout = run_chole_rollout(srt, env, ds, seed = 100, tool_policy = 'hlp', max_steps = 12)
     assert rollout['steps'] == 12 and len(rollout['pred_phases']) == 12
     assert all(0 <= p < len(CHOLE_PHASES) for p in rollout['pred_phases'])
 
@@ -300,7 +303,7 @@ def test_4_end_to_end_visuomotor_srt_h_training_and_rollout():
         action_chunk_len = 4, high_level_freq = 2, low_level_query_freq = 4, temporal_ensemble_k = None,
         use_vision = True, image_model = eff, video_encoder = _TinyVideoEncoder(dim = 48), max_video_frames = 4,
     )
-    res_a = run_append_rollout(srt_a, env_a, ds_a, seed = 0, tool_policy = 'hlp', dim = 48, max_steps = 8)
+    res_a = run_append_rollout(srt_a, env_a, ds_a, seed = 0, tool_policy = 'hlp', max_steps = 8)
     assert res_a['steps'] == 8
 
     env_s = make_env('suturing', task = 'knot_tying', obs_mode = 'pixels', obs_image_size = (64, 64), max_steps = 320)
@@ -317,5 +320,52 @@ def test_4_end_to_end_visuomotor_srt_h_training_and_rollout():
         action_chunk_len = 4, high_level_freq = 2, low_level_query_freq = 4, temporal_ensemble_k = None,
         use_vision = True, image_model = eff, video_encoder = _TinyVideoEncoder(dim = 48), max_video_frames = 4,
     )
-    res_s = run_closed_loop_rollout(srt_s, env_s, ds_s, seed = 0, dim = 48, max_steps = 8)
+    res_s = run_closed_loop_rollout(srt_s, env_s, ds_s, seed = 0, max_steps = 8)
     assert res_s['steps'] == 8
+
+
+def test_5_appendectomy_state_to_vision_dagger_distillation_smoke(tmp_path):
+    """Verify the shared state-to-vision DAgger distillation pipeline end-to-end on Appendectomy."""
+    dev = torch.device('mps') if torch.backends.mps.is_available() else torch.device('cpu')
+    te = build_orthogonal_command_embeds(len(APPEND_PHASES), dim = 32, seed = 42)
+    ce = build_orthogonal_command_embeds(len(APPEND_CORRECTIVE_COMMANDS), dim = 32, seed = 99)
+
+    out = run_state_to_vision_distillation(
+        make_env_fn = lambda **kw: make_env('appendectomy', randomize_scale = 0.002, **kw),
+        collect_demo_fn = lambda env, s: collect_append_demo(env, seed = s, randomize_scale = 0.002, speed_frac = 1.0),
+        expert_fn = lambda env: append_expert_action(env, speed_frac = 1.0),
+        rollout_fn = lambda m, e, ds, **kw: run_append_rollout(m, e, ds, tool_policy = 'hlp', **kw),
+        task_commands = APPEND_PHASES,
+        corrective_commands = APPEND_CORRECTIVE_COMMANDS,
+        task_embeds = te,
+        corrective_embeds = ce,
+        phase_to_right_tool = APPEND_PHASE_TO_RIGHT_TOOL,
+        out = str(tmp_path),
+        prefix = 'append',
+        eval_seeds = [100],
+        n_train_demos = 1,
+        distill_seeds = [0],
+        image_size = 224,
+        dim = 48,
+        depth = 1,
+        train_max_steps = 280,
+        eval_max_steps = 280,
+        pixel_eval_max_steps = 4,
+        teacher_eval_weight = 0.6,
+        teacher_kwargs = dict(pretrain_steps = 16, pretrain_epochs = 2, cycles = 1, collect_steps = 8, epochs = 2, batch_size = 8),
+        distill_kwargs = dict(pretrain_steps = 8, pretrain_epochs = 2, cycles = 1, collect_steps = 4, epochs = 2, batch_size = 4, buffer_size = 32),
+        train_device = dev,
+        eval_device = dev,
+    )
+
+    student = out['student']
+    assert out['dataset'].obs_mean.shape == (24,) and out['dataset'].tac_mean.shape == (18,)
+    assert len(out['srt_hist']['total']) > 0 and all(np.isfinite(out['srt_hist']['total']))
+    assert len(out['srt_hist']['aux']) > 0 and all(np.isfinite(out['srt_hist']['aux']))
+    assert 0.0 <= out['hlp_acc'] <= 1.0
+    assert out['best']['steps'] == 4 and all(0 <= p < len(APPEND_PHASES) for p in out['best']['pred_phases'])
+    assert (tmp_path / 'append_teacher_ckpt.pt').exists() and (tmp_path / 'append_srt_ckpt.pt').exists()
+    # verify all temporary training hooks were cleaned up
+    assert len(student.high_level_policy.transformer._forward_hooks) == 0
+    assert len(student.low_level_policy.encoder._forward_hooks) == 0
+    assert len(student.low_level_policy.decoder._forward_hooks) == 0

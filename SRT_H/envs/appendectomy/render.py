@@ -18,15 +18,27 @@ def default_append_cameras(sim: AppendSim, width: int = 320, height: int = 240) 
     }
 
 
-def srt_append_cameras(sim: AppendSim, width: int = 128, height: int = 128) -> dict[str, CameraSpec]:
+def srt_append_cameras(
+    sim: AppendSim,
+    width: int = 128,
+    height: int = 128,
+    *,
+    endo_left_pos: tuple[float, float, float] = (0.003, -0.106, 0.052),
+    endo_right_pos: tuple[float, float, float] = (0.013, -0.106, 0.052),
+    endo_target: tuple[float, float, float] = (0.008, 0.004, 0.037),
+    endo_fov_deg: float = 45.0,
+    wrist_fov_deg: float = 56.0,
+    wrist_back_dist: float = 0.024,
+    wrist_offset: tuple[float, float, float] = (0.0, -0.016, 0.011),
+) -> dict[str, CameraSpec]:
     """Canonical 4-camera SRT-H rig: stereo laparoscope + left/right wrist cameras."""
     d0 = sim.instrument_state(0)
     d1 = sim.instrument_state(1)
     return {
-        'endo_left': CameraSpec([0.003, -0.124, 0.054], [0.008, 0.006, 0.036], fov_deg = 50.0, width = width, height = height, name = 'Endoscope Left'),
-        'endo_right': CameraSpec([0.013, -0.124, 0.054], [0.008, 0.006, 0.036], fov_deg = 50.0, width = width, height = height, name = 'Endoscope Right'),
-        'wrist_left': wrist_camera(d0, width = width, height = height, name = 'Left Wrist Cam', fov_deg = 56.0, back_dist = 0.024, offset = (0.0, -0.016, 0.011)),
-        'wrist_right': wrist_camera(d1, width = width, height = height, name = 'Right Wrist Cam', fov_deg = 56.0, back_dist = 0.024, offset = (0.0, -0.016, 0.011)),
+        'endo_left': CameraSpec(list(endo_left_pos), list(endo_target), fov_deg = endo_fov_deg, width = width, height = height, name = 'Endoscope Left'),
+        'endo_right': CameraSpec(list(endo_right_pos), list(endo_target), fov_deg = endo_fov_deg, width = width, height = height, name = 'Endoscope Right'),
+        'wrist_left': wrist_camera(d0, width = width, height = height, name = 'Left Wrist Cam', fov_deg = wrist_fov_deg, back_dist = wrist_back_dist, offset = wrist_offset),
+        'wrist_right': wrist_camera(d1, width = width, height = height, name = 'Right Wrist Cam', fov_deg = wrist_fov_deg, back_dist = wrist_back_dist, offset = wrist_offset),
     }
 
 

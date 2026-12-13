@@ -242,7 +242,7 @@ def test_6_closed_loop_knot_teacher_and_hierarchical_srt_rollout():
     """Verify env.step()-only knot teacher succeeds on randomized seeds & hierarchical SRT runs closed-loop."""
     from SRT_H.envs.common import build_demo_dataset, build_orthogonal_command_embeds, build_srt_policy, train_srt_policy
     from SRT_H.envs.suturing import KNOT_TIE_PHASES, collect_knot_tie_demo
-    from SRT_H.envs.suturing.eval_srt import CORRECTIVE_COMMANDS, obs_to_state_tokens, run_closed_loop_rollout
+    from SRT_H.envs.suturing.eval_srt import CORRECTIVE_COMMANDS, run_closed_loop_rollout
 
     env = SuturingEnv(task = 'knot_tying', target_knot = 'overhand', randomize_scale = 0.0025, max_steps = 320)
     demos = []
@@ -277,11 +277,11 @@ def test_6_closed_loop_knot_teacher_and_hierarchical_srt_rollout():
         low_level_query_freq = 1,
         temporal_ensemble_k = 0.05,
     )
-    hist = train_srt_policy(srt, ds, obs_to_state_tokens, hierarchical = True, steps = 20, batch_size = 16, lr = 2e-3, dim = 64, jaw_oversample = 0.0, seed = 0)
+    hist = train_srt_policy(srt, ds, hierarchical = True, steps = 20, batch_size = 16, lr = 2e-3, jaw_oversample = 0.0, seed = 0)
     assert hist['low_level'][-1] < hist['low_level'][0]
     assert hist['high_level'][-1] < hist['high_level'][0]
 
-    rollout = run_closed_loop_rollout(srt, env, ds, seed=100, dim=64, max_steps=20)
+    rollout = run_closed_loop_rollout(srt, env, ds, seed = 100, max_steps = 20)
     assert rollout['steps'] == 20
     assert len(rollout['pred_phases']) == 20
     assert all(0 <= p < len(KNOT_TIE_PHASES) for p in rollout['pred_phases'])

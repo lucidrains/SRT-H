@@ -92,7 +92,10 @@ class CholecystectomyEnv(gym.Env):
         self.include_seg = bool(include_seg)
         self.rng = np.random.default_rng(0)
 
-        self.joint_dim = 23 if obs_mode == 'pixels' else 68
+        self.proprio_base_dim = 20
+        self.num_right_tools = 3
+        self.privileged_state_slice = slice(24, None)
+        self.joint_dim = self.proprio_base_dim + self.num_right_tools if obs_mode == 'pixels' else 68
         self.tactile_dim = 18
         self.action_space = spaces.Box(-1.0, 1.0, shape = (20,), dtype = np.float32)
         self.observation_space = build_obs_space(

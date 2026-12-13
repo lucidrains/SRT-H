@@ -447,3 +447,60 @@ def test_srt_hierarchical_cholecystectomy_train_infer_and_rollout():
 
     assert queried_ll == [True, False, True, False, True, False]
 
+
+def test_state_tokenizer_and_srt_learned_state_tokens():
+    from SRT_H.SRT_H import ACT, HighLevelPolicy, SRT, StateTokenizer, compute_action_norm_stats
+
+    task_cmds = ['phase a', 'phase b', 'phase c', 'phase d']
+    task_embeds = torch.nn.functional.normalize(torch.randn(len(task_cmds), 32), dim = -1)
+    actions = torch.randn(4, 4, 20)
+    stats = compute_action_norm_stats(actions)
+
+    dim = 48
+    tokenizer = StateTokenizer(dim_joint = 81, dim = dim, dim_tactile = 18, num_tokens = 8)
+    low_level = ACT(
+        dim = dim,
+        dim_joint_state = 81,
+        dim_tactile_input = 18,
+        dim_lang_condition = 32,
+        action_chunk_len = 4,
+        dim_action = 20,
+        action_norm_stats = stats,
+        flow_policy = False,
+        image_model = torch.nn.Identity(),
+        heads = 4,
+        dim_head = 16,
+        encoder_depth = 1,
+        decoder_depth = 1,
+    )
+    high_level = HighLevelPolicy(
+        dim_language_embed = 32,
+        transformer = dict(dim = dim, attn_dim_head = 16, heads = 4, depth = 1),
+        use_video_encoder = False,
+        dim_joint_state = 81,
+        dim_tactile_input = 18,
+        attn_pool_heads = 4,
+        attn_pool_dim_head = 16,
+    )
+    srt = SRT(
+        low_level_policy = low_level,
+        high_level_policy = high_level,
+        state_tokenizer = tokenizer,
+        task_commands = task_cmds,
+        task_command_embeds = task_embeds,
+        use_faiss = False,
+    )
+
+    joint = torch.randn(4, 81)
+    tactile = torch.randn(4, 1, 18)
+    labels = torch.randint(0, len(task_cmds), (4,))
+
+    loss = srt(joint_state = joint, tactile_input = tactile, actions = actions, task_labels = labels)
+    loss.backward()
+    assert all(p.grad is not None and p.grad.abs().sum() > 0 for p in tokenizer.parameters())
+
+    srt.eval()
+    srt.reset_rollout()
+    act, info = srt.act(joint_state = joint[:1], tactile_input = tactile[:1], return_info = True)
+    assert act.shape == (1, 20) and info['command'].commands[0] in task_cmds
+

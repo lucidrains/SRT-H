@@ -282,11 +282,12 @@ class DETRActionDecoder(Module):
         dim,
         dim_action,
         action_chunk_len,
-        action_loss_fn = nn.L1Loss()
+        action_loss_fn = nn.L1Loss(),
+        action_queries_init_std: float = 1e-2
     ):
         super().__init__()
 
-        self.action_queries = Parameter(torch.randn(action_chunk_len, dim) * 1e-2)
+        self.action_queries = Parameter(torch.randn(action_chunk_len, dim) * action_queries_init_std)
         self.decoder = decoder
         self.decoder_embed_to_actions = nn.Linear(dim, dim_action)
 
@@ -539,6 +540,7 @@ class ACT(Module):
         flow_policy = True,
         xm_candidates = 2,
         action_norm_stats: Tensor | None = None,
+        action_norm_eps: float = 1e-6,
         image_model: Module | None = None,
         image_model_dim_emb = None,
         freeze_image_model = True,
@@ -690,12 +692,13 @@ class ACT(Module):
 
         assert not exists(action_norm_stats) or action_norm_stats.shape == (2, dim_action), f'action norm stats must have shape (2, num_actions) - 2 for mean and std'
 
+        self.action_norm_eps = action_norm_eps
         self.register_buffer('action_norm_stats', action_norm_stats)
 
     def _to_decoder_actions(self, actions):
         if exists(self.action_norm_stats):
             action_mean, action_std = self.action_norm_stats
-            actions = (actions - action_mean) / action_std.clamp(min = 1e-6)
+            actions = (actions - action_mean) / action_std.clamp(min = self.action_norm_eps)
 
         if self.use_freq_aware_fm:
             actions = freq_aware_fm_forward_transform(actions, self.freq_aware_fm_freq_coeff_cutoff)
@@ -1169,12 +1172,52 @@ def gather_command_embeds(bank: Tensor, labels: Tensor) -> Tensor:
         return bank[labels]
     return bank[torch.arange(labels.shape[0], device = labels.device), labels]
 
+class StateTokenizer(Module):
+    def __init__(
+        self,
+        dim_joint: int,
+        dim: int,
+        *,
+        dim_tactile: int = 0,
+        num_tokens: int = 8,
+        hidden_mult: int = 2,
+        pos_emb_init_std: float = 1e-2
+    ):
+        super().__init__()
+        dim_in = dim_joint + dim_tactile
+        dim_hidden = dim * hidden_mult
+
+        self.net = Sequential(
+            nn.LayerNorm(dim_in),
+            Linear(dim_in, dim_hidden),
+            nn.SiLU(),
+            Linear(dim_hidden, num_tokens * dim),
+            Rearrange('b (n d) -> b n d', n = num_tokens),
+            nn.LayerNorm(dim)
+        )
+        self.pos_emb = Parameter(torch.randn(num_tokens, dim) * pos_emb_init_std)
+
+    def forward(
+        self,
+        joint_state: Tensor,
+        tactile_input: Tensor | None = None
+    ) -> Tensor:
+        if exists(tactile_input):
+            if tactile_input.ndim == 3:
+                tactile_input = reduce(tactile_input, 'b n d -> b d', 'mean')
+            x = cat((joint_state, tactile_input), dim = -1)
+        else:
+            x = joint_state
+
+        return self.net(x) + self.pos_emb
+
 class SRT(Module):
     def __init__(
         self,
         low_level_policy: ACT,
         high_level_policy: HighLevelPolicy | None = None,
         *,
+        state_tokenizer: Module | None = None,
         task_commands: CommandsIndexer | list[str] | None = None,
         corrective_commands: CommandsIndexer | list[str] | None = None,
         task_command_embeds: Tensor | None = None,
@@ -1192,6 +1235,7 @@ class SRT(Module):
 
         self.low_level_policy = low_level_policy
         self.high_level_policy = high_level_policy
+        self.state_tokenizer = state_tokenizer
         self.lang_model = default(lang_model, getattr(low_level_policy, 'lang_condition_model', None))
 
         self.task_indexer = maybe_build_indexer(task_commands, task_command_embeds, self.lang_model, use_faiss)
@@ -1222,6 +1266,8 @@ class SRT(Module):
 
     def _split_obs(self, obs: dict) -> tuple[dict, dict]:
         ll = dict(obs)
+        if not exists(ll.get('video')) and not exists(ll.get('state_tokens')) and exists(self.state_tokenizer):
+            ll['state_tokens'] = self.state_tokenizer(ll['joint_state'], ll.get('tactile_input'))
         hl_video = default(ll.pop('high_level_video', None), ll.get('video'))
         hl_tokens = default(ll.pop('high_level_state_tokens', None), None if exists(hl_video) else ll.get('state_tokens'))
         hl = dict(video = hl_video, state_tokens = hl_tokens, joint_state = ll.get('joint_state'), tactile_input = ll.get('tactile_input'))

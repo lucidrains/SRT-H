@@ -32,12 +32,18 @@ class AppendDemo:
 
 # phase & expert controller
 
-def live_append_phase(tel: dict) -> int:
+def live_append_phase(
+    tel: dict,
+    *,
+    min_retraction_mm: float = 1.8,
+    max_window_fibers_intact: int = 1,
+    target_base_loops: int = 3,
+) -> int:
     if tel['base_cut']:
         return 10 if not tel['appendix_in_bag'] else 11
-    if not tel['left_grasping'] or (tel['window_fibers_intact'] == tel['window_fibers_total'] and tel['app_retraction_mm'] < 1.8):
+    if not tel['left_grasping'] or (tel['window_fibers_intact'] == tel['window_fibers_total'] and tel['app_retraction_mm'] < min_retraction_mm):
         return 0
-    if tel['window_fibers_intact'] > 0:
+    if tel['window_fibers_intact'] > max_window_fibers_intact:
         return 1
     if not tel['artery_prox_sealed']:
         return 2
@@ -47,44 +53,72 @@ def live_append_phase(tel: dict) -> int:
         return 4
     if tel['leaf_fibers_intact'] > 0:
         return 5
-    if tel['base_loops'] < 3:
+    if tel['base_loops'] < target_base_loops:
         return 6 + tel['base_loops']
     return 9
 
-def append_expert_action(env: AppendectomyEnv, *, speed_frac: float = 0.42) -> tuple[np.ndarray, int]:
+def append_expert_action(
+    env: AppendectomyEnv,
+    *,
+    speed_frac: float = 0.42,
+    bite_depth_left: float = 0.0085,
+    bite_depth_right: float = 0.0080,
+    bite_depth_cautery: float = 0.0085,
+    bite_depth_scissors: float = 0.0110,
+    grasp_tip_mix: float = 0.45,
+    hold_offset: tuple[float, float, float] = (0.036, -0.004, 0.041),
+    counter_traction_offset: tuple[float, float, float] = (0.002, -0.005, 0.004),
+    withdraw_offset: tuple[float, float, float] = (0.022, -0.018, -0.018),
+    park_offset: tuple[float, float, float] = (-0.004, -0.016, 0.015),
+    bag_approach_offset: tuple[float, float, float] = (-0.010, -0.014, -0.008),
+    bag_extract_offset: tuple[float, float, float] = (0.008, -0.003, 0.014),
+    grasp_dist_thresh: float = 0.0052,
+    regrasp_dist_thresh: float = 0.0045,
+    dissect_dist_thresh: float = 0.0055,
+    leaf_clearance_x: float = 0.0025,
+    leaf_stage_offset: tuple[float, float, float] = (0.005, -0.007, -0.003),
+    leaf_cut_dist_thresh: float = 0.0060,
+    bag_grasp_dist_thresh: float = 0.0045,
+    jaw_spread_thresh: float = 0.5,
+    jaw_grasp_thresh: float = 0.45,
+    quat_interp_alpha: float = 0.5,
+) -> tuple[np.ndarray, int]:
     sim = env.sim
     tel = sim.telemetry()
     phase = live_append_phase(tel)
     q_l, q_r = env._inst_quat[0].copy(), env._inst_quat[1].copy()
-    l_bite_off = quat_rotate(q_l, np.array([0.0, 0.0, 0.0085]))
-    r_bite_off = quat_rotate(q_r, np.array([0.0, 0.0, 0.0080]))
+    l_bite_off = quat_rotate(q_l, np.array([0.0, 0.0, bite_depth_left]))
+    r_bite_off = quat_rotate(q_r, np.array([0.0, 0.0, bite_depth_right]))
     bite_l = env._inst_pos[0] + l_bite_off
     bite_r = env._inst_pos[1] + r_bite_off
 
     app_com, app_tip, _ = sim.appendix_pose()
-    grasp_pt = 0.55 * app_com + 0.45 * app_tip
-    hold_pt = np.array([0.036, -0.004, 0.041]) + env._anatomy_offset
+    grasp_pt = (1.0 - grasp_tip_mix) * app_com + grasp_tip_mix * app_tip
+    hold_pt = np.asarray(hold_offset, dtype = np.float64) + env._anatomy_offset
     bag = sim.endobag_state()
 
     # left arm
 
     if phase == 0:
         tl_tgt = grasp_pt if not tel['left_grasping'] else hold_pt
-        jl = 0.0 if (tel['left_grasping'] or np.linalg.norm(bite_l - grasp_pt) < 0.0040) else 1.0
-    elif phase < 10:
+        jl = 0.0 if (tel['left_grasping'] or np.linalg.norm(bite_l - grasp_pt) < grasp_dist_thresh) else 1.0
+    elif phase < 5:
         tl_tgt, jl = hold_pt, 0.0
+    elif phase < 10:
+        # elevate appendix anterior-superiorly after artery cut to expose mesoappendix leaf & keep base clear of ileocolic
+        tl_tgt, jl = hold_pt + np.asarray(counter_traction_offset, dtype = np.float64), 0.0
     elif phase == 10:
         tl_tgt = bag['interior_pos'] + (bite_l - app_com) if tel['left_grasping'] else grasp_pt
-        jl = 0.0 if (tel['left_grasping'] or np.linalg.norm(bite_l - grasp_pt) < 0.0045) else 1.0
+        jl = 0.0 if (tel['left_grasping'] or np.linalg.norm(bite_l - grasp_pt) < regrasp_dist_thresh) else 1.0
     else:
         # withdraw left grasper clear of bag drawstring tab
-        tl_tgt, jl = bag['mouth_pos'] + np.array([+0.022, -0.018, -0.018]), 1.0
+        tl_tgt, jl = bag['mouth_pos'] + np.asarray(withdraw_offset, dtype = np.float64), 1.0
 
     # right arm
 
     tr_tgt, jr, q_r_des = bite_r.copy(), 1.0, q_r.copy()
     if phase == 0:
-        tr_tgt = np.array([-0.004, -0.016, 0.015]) + env._anatomy_offset
+        tr_tgt = np.asarray(park_offset, dtype = np.float64) + env._anatomy_offset
     elif phase in (1, 5):
         fibs = sim.fibers()
         mask = fibs['intact'] & (fibs['kind'] == (0 if phase == 1 else 1))
@@ -92,36 +126,38 @@ def append_expert_action(env: AppendectomyEnv, *, speed_frac: float = 0.42) -> t
             mids = fibs['ab'][mask].mean(axis = 1)
             tr_tgt = mids[int(np.argmin(mids[:, 0]))]
             if phase == 1:
-                # maryland blunt dissection: insert closed, spread open (0 -> 1) across fascia
-                near = np.linalg.norm(bite_r - tr_tgt) < 0.0055
-                jr = 1.0 if (near and (env._step_count % 4 >= 2)) else 0.0
+                # maryland blunt dissection: insert closed, spread open (0 -> 1) across fascia (Markovian)
+                near = np.linalg.norm(bite_r - tr_tgt) < dissect_dist_thresh
+                jr = 1.0 if (near and env._inst_jaw[1] < jaw_spread_thresh) else 0.0
             else:
-                # scissor tips for mesoappendix leaf fibers; stay open until close to avoid early base clip
-                r_bite_off = quat_rotate(q_r, np.array([0.0, 0.0, 0.0110]))
+                # scissor tips for mesoappendix leaf fibers; clear base laterally before closing onto leaf
+                r_bite_off = quat_rotate(q_r, np.array([0.0, 0.0, bite_depth_scissors]))
                 tip_r = env._inst_pos[1] + r_bite_off
-                if float(np.linalg.norm(tip_r - tr_tgt)) > 0.0055:
-                    tr_tgt = np.array([tr_tgt[0], tr_tgt[1] - 0.007, tr_tgt[2] - 0.003]) if (tip_r[0] < 0.010 and tip_r[1] > tr_tgt[1] - 0.005) else tr_tgt
+                base_end_x = float(sim.vessel_state(1)['pos'][-1, 0])
+                if tip_r[0] < base_end_x + leaf_clearance_x:
+                    sx, sy, sz = leaf_stage_offset
+                    tr_tgt = np.array([max(tr_tgt[0], base_end_x + sx), tr_tgt[1] + sy, tr_tgt[2] + sz])
                     jr = 1.0
                 else:
-                    jr = 0.0
+                    jr = 0.0 if float(np.linalg.norm(tip_r - tr_tgt)) < leaf_cut_dist_thresh else 1.0
     elif phase in (2, 3, 4, 6, 7, 8, 9):
         vid = 2 if phase <= 4 else 1
         pts = sim.vessel_state(vid)['pos']
         node_i = 8 if phase == 4 else (9 if phase == 9 else {2: 6, 3: 11, 6: 4, 7: 7, 8: 12}[phase])
         q_r_des = vessel_jaw_quat(pts, node_i)
-        bite_depth = 0.0085 if phase in (2, 3) else 0.0080
+        bite_depth = bite_depth_cautery if phase in (2, 3) else bite_depth_right
         tgt = 0.5 * (pts[8] + pts[9]) if phase == 4 else (0.5 * (pts[9] + pts[10]) if phase == 9 else pts[node_i])
         tr_tgt, jr, r_bite_off = jaw_approach_target(env._inst_pos[1], q_r, tgt, q_r_des, bite_depth = bite_depth)
     elif phase == 10:
-        tr_tgt, jr = bag['tab_pos'] + np.array([-0.010, -0.014, -0.008]), 1.0
+        tr_tgt, jr = bag['tab_pos'] + np.asarray(bag_approach_offset, dtype = np.float64), 1.0
     else:
         tab = bag['tab_pos']
         if not tel['right_grasping_bag']:
-            tr_tgt, jr = tab, 0.0 if np.linalg.norm(bite_r - tab) < 0.0045 else 1.0
+            tr_tgt, jr = tab, 0.0 if (np.linalg.norm(bite_r - tab) < bag_grasp_dist_thresh and env._inst_jaw[1] > jaw_grasp_thresh) else 1.0
         elif not tel['bag_closed']:
             tr_tgt, jr = tab, 0.0
         else:
-            tr_tgt, jr = tab + np.array([0.008, -0.003, 0.014]), 0.0
+            tr_tgt, jr = tab + np.asarray(bag_extract_offset, dtype = np.float64), 0.0
 
     max_step = env.pos_step_scale * speed_frac
 
@@ -132,7 +168,7 @@ def append_expert_action(env: AppendectomyEnv, *, speed_frac: float = 0.42) -> t
 
     return env.compute_relative_action(
         (clamp_step(env._inst_pos[0], tl_tgt - l_bite_off), q_l, jl),
-        (clamp_step(env._inst_pos[1], tr_tgt - r_bite_off), quat_nlerp(q_r, q_r_des, 0.5), jr),
+        (clamp_step(env._inst_pos[1], tr_tgt - r_bite_off), quat_nlerp(q_r, q_r_des, quat_interp_alpha), jr),
     ), phase
 
 def collect_append_demo(
@@ -140,6 +176,7 @@ def collect_append_demo(
     *,
     seed: int = 0,
     randomize_scale: float = 0.0025,
+    speed_frac: float = 0.42,
     render_fn: Callable[[AppendSim, list[str]], np.ndarray] | None = None,
     render_stride: int = 2,
 ) -> AppendDemo:
@@ -151,7 +188,7 @@ def collect_append_demo(
     is_success = False
 
     for step_idx in range(env.max_steps):
-        act, phase_id = append_expert_action(env)
+        act, phase_id = append_expert_action(env, speed_frac = speed_frac)
         tool = PHASE_TO_RIGHT_TOOL[phase_id]
         phase_str = APPEND_PHASES[phase_id]
 

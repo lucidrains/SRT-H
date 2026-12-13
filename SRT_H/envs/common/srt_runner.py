@@ -11,17 +11,19 @@ from einops import rearrange
 from torch import Tensor, nn
 from torch.nn import Module
 
-from SRT_H.SRT_H import ACT, AcceptVideoSwin, EfficientNetImageModel, HighLevelPolicy, SRT, compute_action_norm_stats
-
-TokenFn = Callable[[Tensor, Tensor, int], Tensor]
+from SRT_H.SRT_H import (
+    ACT,
+    AcceptVideoSwin,
+    EfficientNetImageModel,
+    HighLevelPolicy,
+    SRT,
+    StateTokenizer,
+    compute_action_norm_stats,
+    default,
+    exists,
+)
 
 # helpers
-
-def exists(v):
-    return v is not None
-
-def default(v, d):
-    return v if exists(v) else d
 
 def resolve_device(device: str) -> torch.device:
     if device != 'auto':
@@ -32,12 +34,21 @@ def resolve_device(device: str) -> torch.device:
         return torch.device('mps')
     return torch.device('cpu')
 
-def images_to_video_tensor(images: np.ndarray | Tensor, device: torch.device | None = None) -> Tensor:
-    """Convert `(v, h, w, 3)` or `(b, v, h, w, 3)` uint8/float images to `(b, 3, v, h, w)` float32 in `[0, 1]`."""
+def add_video_time_pos_emb(feats: Tensor, wrapper) -> Tensor:
+    if wrapper.add_time_pos_emb:
+        feats = feats + rearrange(wrapper.pos_emb[:feats.shape[1]], 't d -> 1 t 1 d')
+    return feats
+
+def images_to_video_tensor(
+    images: np.ndarray | Tensor,
+    device: torch.device | None = None,
+    *,
+    uint8_max: float = 255.0,
+) -> Tensor:
     t = torch.as_tensor(images)
     if t.ndim == 4:
         t = rearrange(t, 'v h w c -> 1 v h w c')
-    scale = (1.0 / 255.0) if t.dtype == torch.uint8 else 1.0
+    scale = (1.0 / uint8_max) if t.dtype == torch.uint8 else 1.0
     if exists(device):
         t = t.to(device, non_blocking = True)
     return rearrange(t.float() * scale, 'b v h w c -> b c v h w').contiguous()
@@ -53,20 +64,61 @@ def act_from_obs(
     model: SRT,
     obs: dict[str, np.ndarray],
     dataset: DemoDataset,
-    token_fn: TokenFn | None = None,
     *,
-    dim: int = 128,
     device: torch.device = torch.device('cpu'),
 ):
-    """Single-step inference helper supporting both visuomotor (`video`) and state-token policies."""
     s_t, tac_t = dataset.normalize(obs['joint_state'], obs['tactile'], device)
-    s_t, tac_t = s_t.unsqueeze(0), tac_t.unsqueeze(0)
-    obs_kw = (
-        dict(video = images_to_video_tensor(obs['images'], device = device))
-        if model_uses_vision(model, dataset, obs)
-        else dict(state_tokens = token_fn(s_t, tac_t, dim))
-    )
-    return model.act(**obs_kw, joint_state = s_t, tactile_input = tac_t.unsqueeze(1), return_info = True)
+    s_t = rearrange(s_t, 'd -> 1 d')
+    tac_t = rearrange(tac_t, 'd -> 1 1 d')
+    obs_kw = dict(video = images_to_video_tensor(obs['images'], device = device)) if model_uses_vision(model, dataset, obs) else dict()
+    return model.act(**obs_kw, joint_state = s_t, tactile_input = tac_t, return_info = True)
+
+@torch.no_grad()
+def run_srt_rollout(
+    model: SRT,
+    env,
+    dataset: DemoDataset,
+    *,
+    seed: int,
+    seed_offset: int = 0,
+    max_steps: int = 460,
+    device: torch.device = torch.device('cpu'),
+    right_tool_fn: Callable[[int, dict], int] | None = None,
+    render: bool = False,
+    render_stride: int = 2,
+    render_step_fn: Callable[[int, int, str, int | None, dict], np.ndarray] | None = None,
+    render_final_fn: Callable[[bool, int, dict], np.ndarray] | None = None,
+) -> dict:
+    model.eval()
+    model.reset_rollout()
+    torch.manual_seed(seed + seed_offset)
+
+    obs, last_info = env.reset(seed = seed)
+    frames, pred_phases, is_success, step = [], [], False, 0
+
+    for step in range(max_steps):
+        act_t, act_info = act_from_obs(model, obs, dataset, device = device)
+        cmd = act_info['command']
+        p_id = int(cmd.task_indices[0].item()) if (exists(cmd) and exists(cmd.task_indices)) else -1
+        p_str = cmd.commands[0] if p_id >= 0 else 'flat ACT (no language command)'
+        pred_phases.append(p_id)
+
+        r_tool = right_tool_fn(p_id, last_info) if exists(right_tool_fn) else None
+        step_kw = dict(right_tool = r_tool) if exists(r_tool) else dict()
+        obs, _, term, trunc, last_info = env.step(act_t[0].cpu().numpy().astype(np.float32), **step_kw)
+
+        if render and exists(render_step_fn) and (step % render_stride == 0):
+            frames.append(render_step_fn(step, p_id, p_str, r_tool, last_info))
+
+        if term or trunc:
+            is_success = bool(last_info['is_success'])
+            break
+
+    if render and exists(render_final_fn):
+        frames.append(render_final_fn(is_success, step + 1, last_info))
+
+    tel = last_info.get('telemetry', {})
+    return {'seed': seed, 'is_success': is_success, 'steps': step + 1, 'pred_phases': pred_phases, 'frames': frames, 'info': last_info, **tel}
 
 
 @dataclass
@@ -97,6 +149,9 @@ def build_demo_dataset(
     *,
     pad_left_jaw: float = 1.0,
     pad_right_jaw: float = 1.0,
+    norm_eps: float = 1e-2,
+    jaw_flip_threshold: float = 0.5,
+    jaw_action_indices: tuple[int, ...] = (9, 19),
     ref_stats: DemoDataset | None = None,
 ) -> DemoDataset:
     all_s = np.concatenate([d.states for d in demos], axis = 0)
@@ -110,10 +165,10 @@ def build_demo_dataset(
         action_norm_stats = ref_stats.action_norm_stats
     else:
         obs_mean = torch.tensor(all_s.mean(axis = 0), dtype = torch.float32)
-        obs_std = torch.tensor(np.maximum(all_s.std(axis = 0), 1e-2), dtype = torch.float32)
+        obs_std = torch.tensor(np.maximum(all_s.std(axis = 0), norm_eps), dtype = torch.float32)
         tac_mean = torch.tensor(all_t.mean(axis = 0), dtype = torch.float32)
-        tac_std = torch.tensor(np.maximum(all_t.std(axis = 0), 1e-2), dtype = torch.float32)
-        action_norm_stats = compute_action_norm_stats(torch.tensor(all_a, dtype = torch.float32), eps = 1e-2)
+        tac_std = torch.tensor(np.maximum(all_t.std(axis = 0), norm_eps), dtype = torch.float32)
+        action_norm_stats = compute_action_norm_stats(torch.tensor(all_a, dtype = torch.float32), eps = norm_eps)
 
     pad = np.array([
         0, 0, 0, 1, 0, 0, 0, 1, 0, pad_left_jaw,
@@ -127,7 +182,7 @@ def build_demo_dataset(
         for i in range(T):
             end = i + action_chunk_len
             ch = d.actions[i:end] if end <= T else np.concatenate([d.actions[i:T], np.repeat(pad[None, :], end - T, axis = 0)], axis = 0)
-            if np.ptp(ch[:, 9]) > 0.5 or np.ptp(ch[:, 19]) > 0.5:
+            if any(np.ptp(ch[:, idx]) > jaw_flip_threshold for idx in jaw_action_indices):
                 jaw_flips.append(g_idx)
             s_list.append(d.states[i])
             t_list.append(d.tactiles[i])
@@ -172,6 +227,8 @@ def build_srt_policy(
     task_embeds: Tensor,
     corrective_embeds: Tensor,
     dim: int = 128,
+    dim_action: int = 20,
+    dim_style_vector: int = 16,
     encoder_depth: int = 3,
     decoder_depth: int = 3,
     heads: int = 4,
@@ -185,6 +242,14 @@ def build_srt_policy(
     video_encoder: Module | None = None,
     freeze_image_model: bool = True,
     max_video_frames: int = 8,
+    dropout_video_frame_prob: float = 0.03,
+    hlp_depth: int = 2,
+    hlp_vision_ff_mult: int = 2,
+    hlp_state_ff_mult: int = 4,
+    num_state_tokens: int = 8,
+    state_tokenizer_hidden_mult: int = 2,
+    tactile_self_attn_depth: int = 1,
+    tactile_image_fusion_cross_attn_depth: int = 1,
     flow_policy: bool = False,
     use_freq_aware_fm: bool = False,
     video_moss_kwargs: dict | None = None,
@@ -192,20 +257,28 @@ def build_srt_policy(
     dim_lang = task_embeds.shape[-1]
 
     if use_vision:
-        image_model = image_model if exists(image_model) else EfficientNetImageModel()
+        image_model = default(image_model, EfficientNetImageModel())
         image_model_dim = getattr(image_model, 'dim', dim)
         if freeze_image_model:
             for p in image_model.parameters():
                 p.requires_grad_(False)
+        state_tokenizer = None
     else:
         image_model = nn.Identity()
         image_model_dim = dim
+        state_tokenizer = StateTokenizer(
+            dim_joint = dim_joint,
+            dim = dim,
+            dim_tactile = dim_tactile,
+            num_tokens = num_state_tokens,
+            hidden_mult = state_tokenizer_hidden_mult,
+        )
 
     low_level = ACT(
         dim = dim,
         dim_joint_state = dim_joint,
-        dim_action = 20,
-        dim_style_vector = 16,
+        dim_action = dim_action,
+        dim_style_vector = dim_style_vector,
         action_chunk_len = action_chunk_len,
         dim_tactile_input = dim_tactile,
         dim_lang_condition = dim_lang if hierarchical else None,
@@ -214,7 +287,7 @@ def build_srt_policy(
         image_model_dim_emb = image_model_dim,
         freeze_image_model = freeze_image_model if use_vision else True,
         max_num_image_frames = max_video_frames,
-        dropout_video_frame_prob = 0.03 if use_vision else 0.0,
+        dropout_video_frame_prob = dropout_video_frame_prob if use_vision else 0.0,
         video_moss_kwargs = video_moss_kwargs if use_vision else None,
         flow_policy = flow_policy,
         use_freq_aware_fm = use_freq_aware_fm,
@@ -224,12 +297,17 @@ def build_srt_policy(
         encoder_kwargs = dict(rotary_pos_emb = True) if use_vision else dict(),
         heads = heads,
         dim_head = dim_head,
-        tactile_self_attn_depth = 1,
-        tactile_image_fusion_cross_attn_depth = 1,
+        tactile_self_attn_depth = tactile_self_attn_depth,
+        tactile_image_fusion_cross_attn_depth = tactile_image_fusion_cross_attn_depth,
     )
 
     if not hierarchical:
-        return SRT(low_level_policy = low_level, low_level_query_freq = low_level_query_freq, temporal_ensemble_k = temporal_ensemble_k)
+        return SRT(
+            low_level_policy = low_level,
+            state_tokenizer = state_tokenizer,
+            low_level_query_freq = low_level_query_freq,
+            temporal_ensemble_k = temporal_ensemble_k,
+        )
 
     hlp_dim = dim
     if use_vision:
@@ -239,7 +317,14 @@ def build_srt_policy(
 
     high_level = HighLevelPolicy(
         dim_language_embed = dim_lang,
-        transformer = dict(dim = hlp_dim, depth = 1 if use_vision else 2, heads = heads, attn_dim_head = dim_head, ff_mult = 2 if use_vision else 4),
+        transformer = dict(
+            dim = hlp_dim,
+            depth = hlp_depth,
+            heads = heads,
+            attn_dim_head = dim_head,
+            ff_mult = hlp_vision_ff_mult if use_vision else hlp_state_ff_mult,
+            rotary_pos_emb = use_vision,
+        ),
         video_encoder = video_encoder if use_vision else None,
         use_video_encoder = use_vision,
         dim_joint_state = dim_joint,
@@ -251,6 +336,7 @@ def build_srt_policy(
     return SRT(
         low_level_policy = low_level,
         high_level_policy = high_level,
+        state_tokenizer = state_tokenizer,
         task_commands = task_commands,
         corrective_commands = corrective_commands,
         task_command_embeds = task_embeds,
@@ -286,22 +372,24 @@ def _precompute_frozen_feats(
 def train_srt_policy(
     model: SRT,
     dataset: DemoDataset,
-    token_fn: TokenFn | None = None,
     *,
     hierarchical: bool,
     steps: int = 1200,
     batch_size: int = 64,
     lr: float = 6e-4,
+    weight_decay: float = 1e-4,
+    min_lr_scale: float = 0.05,
+    temperature: float = 0.1,
+    max_grad_norm: float = 1.0,
     obs_noise_std: float = 0.015,
     pixel_jitter_std: float = 0.02,
-    dim: int = 128,
     jaw_oversample: float = 0.20,
     cache_frozen_vision: bool = True,
     seed: int = 0,
     device: torch.device = torch.device('cpu'),
 ) -> dict[str, list[float]]:
     use_vision = exists(dataset.images)
-    assert use_vision or exists(token_fn), 'pass `token_fn` for state-only datasets or provide `dataset.images` for visuomotor training'
+    assert use_vision or exists(model.state_tokenizer), 'state-only training requires `model.state_tokenizer`'
 
     torch.manual_seed(seed)
     np.random.seed(seed)
@@ -349,8 +437,8 @@ def train_srt_policy(
     jaw_pool = dataset.jaw_flip_indices if len(dataset.jaw_flip_indices) > 0 else np.arange(n_samples)
     rng = np.random.default_rng(seed)
 
-    opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr = lr, weight_decay = 1e-4)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max = max(steps, 1), eta_min = lr * 0.05)
+    opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr = lr, weight_decay = weight_decay)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max = max(steps, 1), eta_min = lr * min_lr_scale)
 
     n_jaw = int(batch_size * jaw_oversample) if len(dataset.jaw_flip_indices) > 0 else 0
     n_unif = (batch_size - n_jaw) // 2
@@ -373,38 +461,36 @@ def train_srt_policy(
             s_b = s_b + torch.randn_like(s_b) * obs_noise_std
             t_b = t_b + torch.randn_like(t_b) * obs_noise_std
 
-        kwargs: dict = dict(joint_state = s_b, tactile_input = t_b.unsqueeze(1), actions = a_b, return_loss_breakdown = True)
+        kwargs: dict = dict(joint_state = s_b, tactile_input = rearrange(t_b, 'b d -> b 1 d'), actions = a_b, return_loss_breakdown = True)
         if exists(ll_feats):
             ll_f = ll_feats[idx_np].to(device = device, dtype = torch.float32)
             if pixel_jitter_std > 0.0:
                 ll_f = ll_f + torch.randn_like(ll_f) * pixel_jitter_std
-            ll_wrap = model.low_level_policy.accept_video_wrapper
-            if ll_wrap.add_time_pos_emb:
-                ll_f = ll_f + rearrange(ll_wrap.pos_emb[:ll_f.shape[1]], 't d -> 1 t 1 d')
+            ll_f = add_video_time_pos_emb(ll_f, model.low_level_policy.accept_video_wrapper)
             kwargs['state_tokens'] = rearrange(model.low_level_policy.to_state_tokens(ll_f), 'b t n d -> b (t n) d')
             if exists(hl_feats):
                 hl_f = hl_feats[idx_np].to(device = device, dtype = torch.float32)
                 if pixel_jitter_std > 0.0:
                     hl_f = hl_f + torch.randn_like(hl_f) * pixel_jitter_std
-                hl_wrap = model.high_level_policy.accept_video_wrapper.model
-                if hl_wrap.add_time_pos_emb:
-                    hl_f = hl_f + rearrange(hl_wrap.pos_emb[:hl_f.shape[1]], 't d -> 1 t 1 d')
+                hl_f = add_video_time_pos_emb(hl_f, model.high_level_policy.accept_video_wrapper.model)
                 kwargs['high_level_state_tokens'] = rearrange(hl_f, 'b t n d -> b (t n) d')
         elif use_vision:
             vid_b = images_to_video_tensor(images_cpu[idx_np], device = device)
             if pixel_jitter_std > 0.0:
                 vid_b = (vid_b + torch.randn_like(vid_b) * pixel_jitter_std).clamp_(0.0, 1.0)
             kwargs['video'] = vid_b
-        else:
-            kwargs['state_tokens'] = token_fn(s_b, t_b, dim)
 
         if hierarchical:
-            kwargs.update(task_labels = p_b, is_corrective_labels = torch.zeros(batch_size, dtype = torch.long, device = device), temperature = 0.1)
+            kwargs.update(
+                task_labels = p_b,
+                is_corrective_labels = torch.zeros(batch_size, dtype = torch.long, device = device),
+                temperature = temperature,
+            )
 
         opt.zero_grad()
         loss, brk = model(**kwargs)
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
         opt.step()
         sched.step()
 
@@ -423,9 +509,7 @@ def evaluate_hlp_accuracy(
     model: SRT,
     demos: list,
     dataset: DemoDataset,
-    token_fn: TokenFn | None = None,
     *,
-    dim: int = 128,
     batch_size: int = 64,
     device: torch.device = torch.device('cpu'),
 ) -> tuple[float, list[int], list[int]]:
@@ -441,12 +525,8 @@ def evaluate_hlp_accuracy(
         for start in range(0, n, eff_bs):
             end = min(n, start + eff_bs)
             s, t = s_all[start:end], t_all[start:end]
-            obs_kw = (
-                dict(video = images_to_video_tensor(demo.images[start:end], device = device))
-                if use_vision
-                else dict(state_tokens = token_fn(s, t, dim))
-            )
-            cmd = model.predict_command(**obs_kw, joint_state = s, tactile_input = t.unsqueeze(1), snap_to_index = True)
+            obs_kw = dict(video = images_to_video_tensor(demo.images[start:end], device = device)) if use_vision else dict()
+            cmd = model.predict_command(**obs_kw, joint_state = s, tactile_input = rearrange(t, 'b d -> b 1 d'), snap_to_index = True)
             preds_chunks.append(cmd.task_indices.cpu().numpy())
         preds = np.concatenate(preds_chunks, axis = 0)
         gt = demo.phase_ids

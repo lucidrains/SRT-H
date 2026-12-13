@@ -9,17 +9,16 @@ import time
 import fire
 import numpy as np
 import torch
-from torch import Tensor
 
 from SRT_H.SRT_H import SRT
 from SRT_H.envs.common import (
     DemoDataset,
-    act_from_obs,
     build_demo_dataset,
     build_orthogonal_command_embeds,
     build_srt_policy,
     evaluate_hlp_accuracy,
     resolve_device,
+    run_srt_rollout,
     save_eval_comparison_figure,
     save_storyboard,
     save_video,
@@ -38,25 +37,6 @@ CORRECTIVE_COMMANDS: list[str] = [
 PHASE_SHORT = ['0: Position', '1: Wrap 1x', '2: Approach', '3: Grasp', '4: Cinch', '5: Release']
 
 
-def obs_to_state_tokens(norm_joint: Tensor, norm_tactile: Tensor, dim: int = 128) -> Tensor:
-    """Pack surgical drivers & 8 suture keypoints into 10 spatial tokens `(B, 10, dim)`."""
-    b, device, dtype = norm_joint.shape[0], norm_joint.device, norm_joint.dtype
-    kpts = norm_joint[:, 22:46].view(b, 8, 3)
-    tail_rel, glob_tac = norm_joint[:, 46:49], norm_tactile[:, 12:18]
-    arc_s = torch.linspace(-1.0, 1.0, 8, device = device, dtype = dtype).view(1, 8, 1).expand(b, 8, 1)
-    kp_feat = torch.cat([kpts, kpts - norm_joint[:, 0:3].unsqueeze(1), kpts - norm_joint[:, 11:14].unsqueeze(1), arc_s, glob_tac.unsqueeze(1).expand(b, 8, 6)], dim = -1)
-
-    tokens = torch.zeros((b, 10, dim), device = device, dtype = dtype)
-    t0 = torch.cat([norm_joint[:, 0:11], norm_tactile[:, 0:6], glob_tac, tail_rel], dim = -1)
-    t1 = torch.cat([norm_joint[:, 11:22], norm_tactile[:, 6:12], glob_tac, tail_rel], dim = -1)
-    tokens[:, 0, :t0.shape[-1]] = t0; tokens[:, 0, dim - 10] = 1.0
-    tokens[:, 1, :t1.shape[-1]] = t1; tokens[:, 1, dim - 9] = 1.0
-    tokens[:, 2:10, :kp_feat.shape[-1]] = kp_feat
-    for i in range(8):
-        tokens[:, 2 + i, dim - 8 + i] = 1.0
-    return tokens
-
-
 @torch.no_grad()
 def run_closed_loop_rollout(
     model: SRT,
@@ -64,53 +44,40 @@ def run_closed_loop_rollout(
     dataset: DemoDataset,
     *,
     seed: int,
-    dim: int = 128,
     max_steps: int = 290,
     device: torch.device = torch.device('cpu'),
     render: bool = False,
     render_stride: int = 2,
     label: str = 'SRT Autonomous',
 ) -> dict:
-    model.eval()
-    model.reset_rollout()
-    torch.manual_seed(seed + 1000)
+    def render_step(step: int, p_id: int, p_str: str, _tool, info: dict):
+        return render_multiview_quad(env.sim, panel_w = 320, panel_h = 240, hud_lines = [
+            f'{label} | Seed {seed} | Step {step:3d}',
+            f'HLP[{p_id}]: {p_str}' if p_id >= 0 else f'Policy: {p_str}',
+            f'Peak wraps: {info["peak_wraps"]:+.2f} | Tunnels: {info["telemetry"]["tunnel_warnings"]}',
+        ])
 
-    obs, last_info = env.reset(seed = seed)
-    frames, pred_phases, is_success, step = [], [], False, 0
-
-    for step in range(max_steps):
-        act_t, act_info = act_from_obs(model, obs, dataset, obs_to_state_tokens, dim = dim, device = device)
-        cmd = act_info['command']
-        p_id = int(cmd.task_indices[0].item()) if (cmd is not None and cmd.task_indices is not None) else -1
-        p_str = cmd.commands[0] if p_id >= 0 else 'flat ACT (no language command)'
-        pred_phases.append(p_id)
-
-        obs, _r, term, trunc, last_info = env.step(act_t[0].cpu().numpy().astype(np.float32))
-        if render and (step % render_stride == 0):
-            frames.append(render_multiview_quad(env.sim, panel_w = 320, panel_h = 240, hud_lines = [
-                f'{label} | Seed {seed} | Step {step:3d}',
-                f'HLP[{p_id}]: {p_str}' if p_id >= 0 else f'Policy: {p_str}',
-                f'Wraps: {obs["tactile"][16]:+.2f} (peak {last_info["peak_wraps"]:+.2f}) | Tunnels: {last_info["telemetry"]["tunnel_warnings"]}',
-            ]))
-        if term or trunc:
-            is_success = bool(last_info['is_success'])
-            break
-
+    res = run_srt_rollout(
+        model, env, dataset,
+        seed = seed, seed_offset = 1000, max_steps = max_steps, device = device,
+        render = render, render_stride = render_stride, render_step_fn = render_step,
+    )
+    last_info = res['info']
     kf = last_info.get('knot') or classify_knot(env.sim.suture_positions())
     if render:
-        frames.append(render_multiview_quad(env.sim, panel_w = 320, panel_h = 240, hud_lines = [
-            f'{"SUCCESS" if is_success else "FAILED"}: {kf.knot_type} (|Delta(-1)|={kf.alexander_det})',
-            f'Seed {seed} | Steps={step + 1} | Knot r={kf.knot_radius * 1000:.2f}mm | Tunnels={last_info["telemetry"]["tunnel_warnings"]}',
+        res['frames'].append(render_multiview_quad(env.sim, panel_w = 320, panel_h = 240, hud_lines = [
+            f'{"SUCCESS" if res["is_success"] else "FAILED"}: {kf.knot_type} (|Delta(-1)|={kf.alexander_det})',
+            f'Seed {seed} | Steps={res["steps"]} | Knot r={kf.knot_radius * 1000:.2f}mm | Tunnels={last_info["telemetry"]["tunnel_warnings"]}',
         ]))
 
     return {
-        'seed': seed, 'is_success': is_success, 'steps': step + 1,
+        'seed': seed, 'is_success': res['is_success'], 'steps': res['steps'],
         'knot_type': kf.knot_type, 'alexander_det': int(kf.alexander_det),
         'knot_radius_mm': float(kf.knot_radius * 1000.0),
         'peak_wraps': float(last_info.get('peak_wraps', 0.0)),
         'tail_grasped': bool(last_info.get('tail_grasped', False)),
         'tunnel_warnings': int(last_info['telemetry']['tunnel_warnings']),
-        'pred_phases': pred_phases, 'frames': frames,
+        'pred_phases': res['pred_phases'], 'frames': res['frames'],
     }
 
 
@@ -126,6 +93,8 @@ def main(
     lr: float = 6e-4,
     dim: int = 128,
     chunk_len: int = 8,
+    ensemble_k: float = 0.05,
+    jaw_oversample: float = 0.0,
     randomize_scale: float = 0.0025,
     device: str = 'cpu',
 ):
@@ -152,37 +121,36 @@ def main(
         dim_joint = env.joint_dim, dim_tactile = env.tactile_dim, action_norm_stats = dataset.action_norm_stats,
         task_commands = KNOT_TIE_PHASES, corrective_commands = CORRECTIVE_COMMANDS,
         task_embeds = task_embeds, corrective_embeds = corr_embeds,
-        dim = dim, action_chunk_len = chunk_len, high_level_freq = 2, low_level_query_freq = 1, temporal_ensemble_k = 0.05,
+        dim = dim, action_chunk_len = chunk_len, high_level_freq = 2, low_level_query_freq = 1, temporal_ensemble_k = ensemble_k,
         use_vision = use_vision, freeze_image_model = freeze_image_model, max_video_frames = max(4, len(env.camera_names)),
     )
-    tok_fn = None if use_vision else obs_to_state_tokens
 
     torch.manual_seed(0)
     srt = build_srt_policy(hierarchical = True, **common_cfg)
-    srt_hist = train_srt_policy(srt, dataset, tok_fn, hierarchical = True, steps = train_steps, batch_size = batch_size, lr = lr, dim = dim, jaw_oversample = 0.0, seed = 0, device = train_dev)
+    srt_hist = train_srt_policy(srt, dataset, hierarchical = True, steps = train_steps, batch_size = batch_size, lr = lr, jaw_oversample = jaw_oversample, seed = 0, device = train_dev)
     srt.to(eval_dev)
     torch.save(srt.state_dict(), os.path.join(out, 'srt_ckpt.pt'))
-    hlp_acc, hlp_gt, hlp_pred = evaluate_hlp_accuracy(srt, heldout_demos, dataset, tok_fn, dim = dim, device = eval_dev)
+    hlp_acc, hlp_gt, hlp_pred = evaluate_hlp_accuracy(srt, heldout_demos, dataset, device = eval_dev)
 
     torch.manual_seed(0)
     flat = build_srt_policy(hierarchical = False, **common_cfg)
-    flat_hist = train_srt_policy(flat, dataset, tok_fn, hierarchical = False, steps = train_steps, batch_size = batch_size, lr = lr, dim = dim, jaw_oversample = 0.0, seed = 0, device = train_dev)
+    flat_hist = train_srt_policy(flat, dataset, hierarchical = False, steps = train_steps, batch_size = batch_size, lr = lr, jaw_oversample = jaw_oversample, seed = 0, device = train_dev)
     flat.to(eval_dev)
     torch.save(flat.state_dict(), os.path.join(out, 'flat_ckpt.pt'))
 
-    srt.low_level_query_freq, srt.ensembler.k = 1, 0.05
-    res_ens = [run_closed_loop_rollout(srt, env, dataset, seed = s, dim = dim, device = eval_dev, render = (i == 0), label = 'Hierarchical SRT') for i, s in enumerate(eval_seeds)]
+    srt.low_level_query_freq, srt.ensembler.k = 1, ensemble_k
+    res_ens = [run_closed_loop_rollout(srt, env, dataset, seed = s, device = eval_dev, render = (i == 0), label = 'Hierarchical SRT') for i, s in enumerate(eval_seeds)]
     srt.low_level_query_freq, srt.ensembler.k = chunk_len, None
-    res_ol = [run_closed_loop_rollout(srt, env, dataset, seed = s, dim = dim, device = eval_dev) for s in eval_seeds]
+    res_ol = [run_closed_loop_rollout(srt, env, dataset, seed = s, device = eval_dev) for s in eval_seeds]
     srt.low_level_query_freq, srt.ensembler.k = 1, None
-    res_rec = [run_closed_loop_rollout(srt, env, dataset, seed = s, dim = dim, device = eval_dev) for s in eval_seeds]
-    res_flat = [run_closed_loop_rollout(flat, env, dataset, seed = s, dim = dim, device = eval_dev) for s in eval_seeds]
+    res_rec = [run_closed_loop_rollout(srt, env, dataset, seed = s, device = eval_dev) for s in eval_seeds]
+    res_flat = [run_closed_loop_rollout(flat, env, dataset, seed = s, device = eval_dev) for s in eval_seeds]
 
     results = {'SRT\nEnsembled': res_ens, 'SRT\nOpen-Loop': res_ol, 'SRT\nNo-Ensemble': res_rec, 'Flat ACT\nEnsembled': res_flat}
     best = next((r for r in res_ens if r['is_success']), res_ens[0])
     if not best['frames']:
-        srt.low_level_query_freq, srt.ensembler.k = 1, 0.05
-        best = run_closed_loop_rollout(srt, env, dataset, seed = best['seed'], dim = dim, device = eval_dev, render = True, label = 'Hierarchical SRT')
+        srt.low_level_query_freq, srt.ensembler.k = 1, ensemble_k
+        best = run_closed_loop_rollout(srt, env, dataset, seed = best['seed'], device = eval_dev, render = True, label = 'Hierarchical SRT')
 
     frames, pred_ph = best['frames'], best['pred_phases']
     save_video(frames, os.path.join(out, 'srt_autonomous_knot.mp4'), fps = 24)

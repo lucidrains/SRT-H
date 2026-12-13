@@ -20,37 +20,22 @@ $ srt-dagger --env LunarLanderContinuous-v3
 
 - [Pranoy](https://github.com/pranoyr) for catching an issue with the L1 loss weighting for the task loss!
 
-## Surgical Simulator
+## Mock Surgical Simulator
 
-Headless [Nim](https://nim-lang.org/install.html) XPBD deformable surgical environments (compiled on import via `nimporter-plus`) with a native zero-GPU Z-buffered endoscopic renderer (rest-pose procedural biological textures, analytic bump mapping, subsurface scattering, PBR surgical steel, braided suture, metric `float32` depth, and 16-class semantic segmentation) for end-to-end testing of the hierarchical SRT-H policy.
-
-Three bimanual surgical environments are included:
-- `cholecystectomy` — gallbladder retraction, hepatocystic dissection, cystic duct/artery clipping & division, CBD safety
-- `appendectomy` — mesoappendix dissection, RF electrocautery with thermal blanching & smoke plumes, Endoloop ligation, translucent Endobag specimen extraction
-- `suturing` — Cosserat suture thread with Capstan friction, bimanual instrument knot tying, curved needle driving & wound closure
+Toy [Nim](https://nim-lang.org/install.html) mockup environments (`cholecystectomy`, `appendectomy`, `suturing`) with a simple CPU multi-view renderer, solely for end-to-end sanity testing of the hierarchical SRT-H policy.
 
 ```python
 from SRT_H.envs import make_env
 
-# Privileged state mode (default)
-env = make_env('cholecystectomy') # also 'appendectomy', 'suturing'
-
-# Non-privileged visuomotor mode: 4-view RGB (stereo endoscope + L/R wrist cams) + proprioception + 18-D F/T
-vis_env = make_env(
-    'cholecystectomy',
-    obs_mode = 'pixels',
-    obs_image_size = (64, 64),
-    include_depth = True,
-    include_seg = True,
-)
-obs, info = vis_env.reset(seed = 0)
-# obs['images']: (4, 64, 64, 3) uint8, obs['depth']: (4, 64, 64) float32, obs['segmentation']: (4, 64, 64) uint8
+env = make_env('cholecystectomy', obs_mode = 'pixels', obs_image_size = (64, 64)) # also 'appendectomy', 'suturing'
+obs, info = env.reset(seed = 0)
 ```
 
-End-to-end visuomotor SRT-H evaluation:
+Example state-to-vision DAgger distillation runs:
 
 ```bash
-$ python -m SRT_H.envs.cholecystectomy.eval_srt --obs_mode pixels --image_size 224
+$ python -m SRT_H.envs.cholecystectomy.eval_srt --obs_mode pixels --image_size 224 --distill_from_state --device auto
+$ python -m SRT_H.envs.appendectomy.eval_srt --obs_mode pixels --image_size 224 --distill_from_state --device auto
 ```
 
 <a href="./assets/cholecystectomy.mp4"><img src="./assets/cholecystectomy.webp" width="420px"></img></a>
