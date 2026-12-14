@@ -5,7 +5,7 @@ pytest := if path_exists(".venv/bin/pytest") == "true" { ".venv/bin/pytest" } el
 nim_dir := "SRT_H/envs/nim"
 nim_cache := nim_dir / "__pycache__"
 
-env_tests := "tests/test_cholecystectomy_env.py tests/test_appendectomy_env.py tests/test_suturing_env.py tests/test_visuomotor_renderer.py"
+env_tests := "tests/test_cholecystectomy_env.py tests/test_appendectomy_env.py tests/test_inguinal_hernia_env.py tests/test_ventral_hernia_env.py tests/test_suturing_env.py tests/test_visuomotor_renderer.py"
 core_tests := "tests/test_model.py tests/test_dagger.py"
 
 # list available recipes
@@ -14,7 +14,7 @@ default:
 
 # typecheck all nim physics modules
 check-nim:
-    for mod in math3d fem contact render chole_core append_core suture_core; do \
+    for mod in math3d fem contact cloth render chole_core append_core hernia_core ventral_core suture_core; do \
         nim check --hints:off "{{nim_dir}}/${mod}.nim"; \
     done
 
@@ -24,7 +24,7 @@ clean-nim:
 
 # clean and rebuild all nim simulator extensions
 build-nim: clean-nim
-    {{python}} -c "import nimporter_plus; from SRT_H.envs.nim import chole_core, append_core, suture_core"
+    {{python}} -c "import nimporter_plus; from SRT_H.envs.nim import chole_core, append_core, hernia_core, ventral_core, suture_core"
 
 # run cholecystectomy physics & policy tests
 test-chole *args:
@@ -33,6 +33,14 @@ test-chole *args:
 # run appendectomy physics & policy tests
 test-append *args:
     {{pytest}} tests/test_appendectomy_env.py -v {{args}}
+
+# run inguinal hernia (TAPP indirect/direct) physics & policy tests
+test-hernia *args:
+    {{pytest}} tests/test_inguinal_hernia_env.py -v {{args}}
+
+# run ventral hernia (IPOM-Plus) physics & policy tests
+test-ventral *args:
+    {{pytest}} tests/test_ventral_hernia_env.py -v {{args}}
 
 # run suturing physics & policy tests
 test-suture *args:

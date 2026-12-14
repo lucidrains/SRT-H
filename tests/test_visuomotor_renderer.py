@@ -25,14 +25,25 @@ from SRT_H.envs import (
     APPEND_PHASES,
     CHOLE_CORRECTIVE_COMMANDS,
     CHOLE_PHASES,
+    HERNIA_CORRECTIVE_COMMANDS,
+    HERNIA_PHASES,
+    HERNIA_PHASE_TO_RIGHT_TOOL,
     KNOT_TIE_PHASES,
-    TOOL_CLIP_APPLIER,
     TOOL_DISSECTOR,
+    VENTRAL_CORRECTIVE_COMMANDS,
+    VENTRAL_PHASES,
+    VENTRAL_PHASE_TO_RIGHT_TOOL,
     collect_append_demo,
     collect_chole_demo,
+    collect_hernia_demo,
     collect_knot_tie_demo,
+    collect_ventral_demo,
+    hernia_expert_action,
     make_env,
     run_unsafe_cut_demo,
+    run_unsafe_hernia_demo,
+    run_unsafe_ventral_demo,
+    ventral_expert_action,
 )
 from SRT_H.envs.appendectomy.engine import TOOL_CAUTERY as APPEND_TOOL_CAUTERY
 from SRT_H.envs.appendectomy.env import PHASE_TO_RIGHT_TOOL as APPEND_PHASE_TO_RIGHT_TOOL
@@ -44,12 +55,17 @@ from SRT_H.envs.common import (
     SEG_BILE_ENTERIC,
     SEG_BLOOD,
     SEG_FASTENER,
+    SEG_MEMBRANE,
+    SEG_MESH,
+    SEG_NERVE,
     SEG_ORGAN_0,
     SEG_ORGAN_1,
+    SEG_ORGAN_2,
     SEG_SMOKE,
     SEG_SUTURE,
     SEG_TOOL_LEFT,
     SEG_TOOL_RIGHT,
+    SEG_VESSEL_0,
     SEG_VESSEL_1,
     SEG_VESSEL_2,
     SRT_CAMERA_NAMES,
@@ -63,6 +79,8 @@ from SRT_H.envs.common import (
     train_srt_policy,
     vessel_jaw_quat,
 )
+from SRT_H.envs.inguinal_hernia.eval_srt import run_hernia_rollout
+from SRT_H.envs.ventral_hernia.eval_srt import run_ventral_rollout
 from SRT_H.envs.suturing.eval_srt import CORRECTIVE_COMMANDS as SUTURE_CORR, run_closed_loop_rollout
 
 
@@ -174,6 +192,46 @@ def test_2_surgical_semantics_visible_across_all_three_envs():
     assert obs_s['images'].shape == (4, 84, 84, 3)
     segs_s = set(np.unique(obs_s['segmentation'][0]).tolist())
     assert {SEG_ORGAN_0, SEG_ORGAN_1, SEG_BAG_OR_NEEDLE, SEG_SUTURE, SEG_TOOL_LEFT, SEG_TOOL_RIGHT}.issubset(segs_s)
+
+    # 4. Inguinal Hernia (TAPP): abdominal wall, Cooper's ligament, porous mesh, translucent peritoneum,
+    #    neurovascular landmarks + inguinal nerves, and unsafe Triangle of Doom blood droplets + helical tacks
+    env_h = make_env(
+        'inguinal_hernia', randomize_scale = 0.0,
+        obs_mode = 'pixels', obs_image_size = (84, 84),
+        include_depth = True, include_seg = True,
+    )
+    obs_h, _ = env_h.reset(seed = 0)
+    assert obs_h['joint_state'].shape == (23,)
+    assert obs_h['tactile'].shape == (18,)
+    assert obs_h['images'].shape == (4, 84, 84, 3)
+    segs_h = set(np.unique(obs_h['segmentation'][0]).tolist())
+    assert {SEG_ORGAN_0, SEG_MESH, SEG_MEMBRANE, SEG_TOOL_LEFT, SEG_TOOL_RIGHT}.issubset(segs_h)
+
+    sim_hb, _ = run_unsafe_hernia_demo(seed = 0)
+    cam_h = env_h._all_cameras(160, 120)['endo_main']
+    buf_h = sim_hb.render_camera(cam_h, include_depth = True, include_seg = True)
+    segs_hb = set(np.unique(buf_h['seg']).tolist())
+    assert {SEG_ORGAN_0, SEG_ORGAN_1, SEG_ORGAN_2, SEG_VESSEL_0, SEG_VESSEL_1, SEG_VESSEL_2, SEG_NERVE, SEG_MESH, SEG_BLOOD, SEG_FASTENER}.issubset(segs_hb)
+
+    # 5. Ventral Hernia (IPOM-Plus): abdominal wall, adherent small bowel & omentum, bilateral epigastrics,
+    #    composite mesh, enterotomy enteric leak + arterial epigastric bleed + helical tacks
+    env_v = make_env(
+        'ventral_hernia', randomize_scale = 0.0,
+        obs_mode = 'pixels', obs_image_size = (84, 84),
+        include_depth = True, include_seg = True,
+    )
+    obs_v, _ = env_v.reset(seed = 0)
+    assert obs_v['joint_state'].shape == (24,)
+    assert obs_v['tactile'].shape == (18,)
+    assert obs_v['images'].shape == (4, 84, 84, 3)
+    segs_v = set(np.unique(obs_v['segmentation'][0]).tolist())
+    assert {SEG_ORGAN_0, SEG_ORGAN_1, SEG_ORGAN_2, SEG_VESSEL_1, SEG_MESH, SEG_TOOL_LEFT, SEG_TOOL_RIGHT}.issubset(segs_v)
+
+    sim_vb, _ = run_unsafe_ventral_demo(seed = 0)
+    cam_v = env_v._all_cameras(160, 120)['endo_main']
+    buf_v = sim_vb.render_camera(cam_v, include_depth = True, include_seg = True)
+    segs_vb = set(np.unique(buf_v['seg']).tolist())
+    assert {SEG_ORGAN_0, SEG_ORGAN_1, SEG_VESSEL_1, SEG_MESH, SEG_BLOOD, SEG_BILE_ENTERIC, SEG_FASTENER}.issubset(segs_vb)
 
 
 def test_3_native_multiview_render_throughput():
@@ -323,6 +381,24 @@ def test_4_end_to_end_visuomotor_srt_h_training_and_rollout():
     res_s = run_closed_loop_rollout(srt_s, env_s, ds_s, seed = 0, max_steps = 8)
     assert res_s['steps'] == 8
 
+    env_h = make_env('inguinal_hernia', obs_mode = 'pixels', obs_image_size = (64, 64), max_steps = 460)
+    demo_h = collect_hernia_demo(env_h, seed = 0, randomize_scale = 0.0)
+    assert demo_h.is_success and demo_h.images is not None
+    assert demo_h.states.shape[1] == 23
+    ds_h = build_demo_dataset([demo_h], action_chunk_len = 4, pad_left_jaw = -1.0, pad_right_jaw = 1.0)
+    srt_h = build_srt_policy(
+        hierarchical = True, dim_joint = env_h.joint_dim, dim_tactile = env_h.tactile_dim,
+        action_norm_stats = ds_h.action_norm_stats,
+        task_commands = HERNIA_PHASES, corrective_commands = HERNIA_CORRECTIVE_COMMANDS,
+        task_embeds = build_orthogonal_command_embeds(len(HERNIA_PHASES), dim = 32, seed = 42),
+        corrective_embeds = build_orthogonal_command_embeds(len(HERNIA_CORRECTIVE_COMMANDS), dim = 32, seed = 99),
+        dim = 48, encoder_depth = 1, decoder_depth = 1, heads = 4, dim_head = 16,
+        action_chunk_len = 4, high_level_freq = 2, low_level_query_freq = 4, temporal_ensemble_k = None,
+        use_vision = True, image_model = eff, video_encoder = _TinyVideoEncoder(dim = 48), max_video_frames = 4,
+    )
+    res_h = run_hernia_rollout(srt_h, env_h, ds_h, seed = 0, tool_policy = 'hlp', max_steps = 8)
+    assert res_h['steps'] == 8
+
 
 def test_5_appendectomy_state_to_vision_dagger_distillation_smoke(tmp_path):
     """Verify the shared state-to-vision DAgger distillation pipeline end-to-end on Appendectomy."""
@@ -366,6 +442,98 @@ def test_5_appendectomy_state_to_vision_dagger_distillation_smoke(tmp_path):
     assert out['best']['steps'] == 4 and all(0 <= p < len(APPEND_PHASES) for p in out['best']['pred_phases'])
     assert (tmp_path / 'append_teacher_ckpt.pt').exists() and (tmp_path / 'append_srt_ckpt.pt').exists()
     # verify all temporary training hooks were cleaned up
+    assert len(student.high_level_policy.transformer._forward_hooks) == 0
+    assert len(student.low_level_policy.encoder._forward_hooks) == 0
+    assert len(student.low_level_policy.decoder._forward_hooks) == 0
+
+
+def test_6_inguinal_hernia_state_to_vision_dagger_distillation_smoke(tmp_path):
+    """Verify the shared state-to-vision DAgger distillation pipeline end-to-end on InguinalHerniaEnv."""
+    dev = torch.device('mps') if torch.backends.mps.is_available() else torch.device('cpu')
+    te = build_orthogonal_command_embeds(len(HERNIA_PHASES), dim = 32, seed = 42)
+    ce = build_orthogonal_command_embeds(len(HERNIA_CORRECTIVE_COMMANDS), dim = 32, seed = 99)
+
+    out = run_state_to_vision_distillation(
+        make_env_fn = lambda **kw: make_env('inguinal_hernia', randomize_scale = 0.002, **kw),
+        collect_demo_fn = lambda env, s: collect_hernia_demo(env, seed = s, randomize_scale = 0.002, speed_frac = 0.85),
+        expert_fn = lambda env: hernia_expert_action(env, speed_frac = 0.85),
+        rollout_fn = lambda m, e, ds, **kw: run_hernia_rollout(m, e, ds, tool_policy = 'hlp', **kw),
+        task_commands = HERNIA_PHASES,
+        corrective_commands = HERNIA_CORRECTIVE_COMMANDS,
+        task_embeds = te,
+        corrective_embeds = ce,
+        phase_to_right_tool = HERNIA_PHASE_TO_RIGHT_TOOL,
+        out = str(tmp_path),
+        prefix = 'hernia',
+        eval_seeds = [100],
+        n_train_demos = 1,
+        distill_seeds = [0],
+        image_size = 224,
+        dim = 48,
+        depth = 1,
+        train_max_steps = 300,
+        eval_max_steps = 300,
+        pixel_eval_max_steps = 4,
+        teacher_eval_weight = 0.6,
+        teacher_kwargs = dict(pretrain_steps = 16, pretrain_epochs = 2, cycles = 1, collect_steps = 8, epochs = 2, batch_size = 8),
+        distill_kwargs = dict(pretrain_steps = 8, pretrain_epochs = 2, cycles = 1, collect_steps = 4, epochs = 2, batch_size = 4, buffer_size = 32),
+        train_device = dev,
+        eval_device = dev,
+    )
+
+    student = out['student']
+    assert out['dataset'].obs_mean.shape == (23,) and out['dataset'].tac_mean.shape == (18,)
+    assert len(out['srt_hist']['total']) > 0 and all(np.isfinite(out['srt_hist']['total']))
+    assert len(out['srt_hist']['aux']) > 0 and all(np.isfinite(out['srt_hist']['aux']))
+    assert 0.0 <= out['hlp_acc'] <= 1.0
+    assert out['best']['steps'] == 4 and all(0 <= p < len(HERNIA_PHASES) for p in out['best']['pred_phases'])
+    assert (tmp_path / 'hernia_teacher_ckpt.pt').exists() and (tmp_path / 'hernia_srt_ckpt.pt').exists()
+    assert len(student.high_level_policy.transformer._forward_hooks) == 0
+    assert len(student.low_level_policy.encoder._forward_hooks) == 0
+    assert len(student.low_level_policy.decoder._forward_hooks) == 0
+
+
+def test_7_ventral_hernia_state_to_vision_dagger_distillation_smoke(tmp_path):
+    """Verify the shared state-to-vision DAgger distillation pipeline end-to-end on VentralHerniaEnv (IPOM-Plus)."""
+    dev = torch.device('mps') if torch.backends.mps.is_available() else torch.device('cpu')
+    te = build_orthogonal_command_embeds(len(VENTRAL_PHASES), dim = 32, seed = 42)
+    ce = build_orthogonal_command_embeds(len(VENTRAL_CORRECTIVE_COMMANDS), dim = 32, seed = 99)
+
+    out = run_state_to_vision_distillation(
+        make_env_fn = lambda **kw: make_env('ventral_hernia', randomize_scale = 0.002, **kw),
+        collect_demo_fn = lambda env, s: collect_ventral_demo(env, seed = s, randomize_scale = 0.002, speed_frac = 0.85),
+        expert_fn = lambda env: ventral_expert_action(env, speed_frac = 0.85),
+        rollout_fn = lambda m, e, ds, **kw: run_ventral_rollout(m, e, ds, tool_policy = 'hlp', **kw),
+        task_commands = VENTRAL_PHASES,
+        corrective_commands = VENTRAL_CORRECTIVE_COMMANDS,
+        task_embeds = te,
+        corrective_embeds = ce,
+        phase_to_right_tool = VENTRAL_PHASE_TO_RIGHT_TOOL,
+        out = str(tmp_path),
+        prefix = 'ventral',
+        eval_seeds = [100],
+        n_train_demos = 1,
+        distill_seeds = [0],
+        image_size = 224,
+        dim = 48,
+        depth = 1,
+        train_max_steps = 320,
+        eval_max_steps = 320,
+        pixel_eval_max_steps = 4,
+        teacher_eval_weight = 0.6,
+        teacher_kwargs = dict(pretrain_steps = 16, pretrain_epochs = 2, cycles = 1, collect_steps = 8, epochs = 2, batch_size = 8),
+        distill_kwargs = dict(pretrain_steps = 8, pretrain_epochs = 2, cycles = 1, collect_steps = 4, epochs = 2, batch_size = 4, buffer_size = 32),
+        train_device = dev,
+        eval_device = dev,
+    )
+
+    student = out['student']
+    assert out['dataset'].obs_mean.shape == (24,) and out['dataset'].tac_mean.shape == (18,)
+    assert len(out['srt_hist']['total']) > 0 and all(np.isfinite(out['srt_hist']['total']))
+    assert len(out['srt_hist']['aux']) > 0 and all(np.isfinite(out['srt_hist']['aux']))
+    assert 0.0 <= out['hlp_acc'] <= 1.0
+    assert out['best']['steps'] == 4 and all(0 <= p < len(VENTRAL_PHASES) for p in out['best']['pred_phases'])
+    assert (tmp_path / 'ventral_teacher_ckpt.pt').exists() and (tmp_path / 'ventral_srt_ckpt.pt').exists()
     assert len(student.high_level_policy.transformer._forward_hooks) == 0
     assert len(student.low_level_policy.encoder._forward_hooks) == 0
     assert len(student.low_level_policy.decoder._forward_hooks) == 0

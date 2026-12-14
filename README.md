@@ -22,12 +22,12 @@ $ srt-dagger --env LunarLanderContinuous-v3
 
 ## Mock Surgical Simulator
 
-Toy [Nim](https://nim-lang.org/install.html) mockup environments (`cholecystectomy`, `appendectomy`, `suturing`) with a simple CPU multi-view renderer, solely for end-to-end sanity testing of the hierarchical SRT-H policy.
+Toy [Nim](https://nim-lang.org/install.html) mockup environments (`cholecystectomy`, `appendectomy`, `inguinal_hernia`, `ventral_hernia`, `suturing`) with a simple CPU multi-view renderer, solely for end-to-end sanity testing of the hierarchical SRT-H policy.
 
 ```python
 from SRT_H.envs import make_env
 
-env = make_env('cholecystectomy', obs_mode = 'pixels', obs_image_size = (64, 64)) # also 'appendectomy', 'suturing'
+env = make_env('cholecystectomy', obs_mode = 'pixels', obs_image_size = (64, 64)) # also 'appendectomy', 'inguinal_hernia', 'ventral_hernia', 'suturing'
 obs, info = env.reset(seed = 0)
 ```
 
@@ -36,10 +36,14 @@ Example state-to-vision DAgger distillation runs:
 ```bash
 $ python -m SRT_H.envs.cholecystectomy.eval_srt --obs_mode pixels --image_size 224 --distill_from_state --device auto
 $ python -m SRT_H.envs.appendectomy.eval_srt --obs_mode pixels --image_size 224 --distill_from_state --device auto
+$ python -m SRT_H.envs.inguinal_hernia.eval_srt --obs_mode pixels --image_size 224 --distill_from_state --device auto
+$ python -m SRT_H.envs.ventral_hernia.eval_srt --obs_mode pixels --image_size 224 --distill_from_state --device auto
 ```
 
 <a href="./assets/cholecystectomy.mp4"><img src="./assets/cholecystectomy.webp" width="420px"></img></a>
 <a href="./assets/appendectomy.mp4"><img src="./assets/appendectomy.webp" width="420px"></img></a>
+<a href="./assets/inguinal_hernia.mp4"><img src="./assets/inguinal_hernia.webp" width="420px"></img></a>
+<a href="./assets/ventral_hernia.mp4"><img src="./assets/ventral_hernia.webp" width="420px"></img></a>
 <a href="./assets/suturing.mp4"><img src="./assets/suturing.webp" width="420px"></img></a>
 
 ## Citations

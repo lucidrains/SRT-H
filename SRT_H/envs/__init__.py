@@ -37,6 +37,27 @@ from SRT_H.envs.cholecystectomy import (
     srt_chole_cameras,
 )
 from SRT_H.envs.common import SEG_NAMES, SRT_CAMERA_NAMES
+from SRT_H.envs.inguinal_hernia import (
+    HERNIA_CORRECTIVE_COMMANDS,
+    HERNIA_DIRECT,
+    HERNIA_INDIRECT,
+    HERNIA_PHASES,
+    HerniaConfig,
+    HerniaDemo,
+    HerniaSim,
+    InguinalHerniaEnv,
+    PHASE_TO_RIGHT_TOOL as HERNIA_PHASE_TO_RIGHT_TOOL,
+    TOOL_DISSECTOR as HERNIA_TOOL_DISSECTOR,
+    TOOL_NAMES as HERNIA_TOOL_NAMES,
+    TOOL_SCISSORS as HERNIA_TOOL_SCISSORS,
+    TOOL_TACKER as HERNIA_TOOL_TACKER,
+    VALID_HERNIA_TYPES,
+    collect_hernia_demo,
+    hernia_expert_action,
+    render_hernia_quad,
+    run_unsafe_hernia_demo,
+    srt_hernia_cameras,
+)
 from SRT_H.envs.suturing import (
     KNOT_TIE_PHASES,
     ClosedLoopDemo,
@@ -49,12 +70,33 @@ from SRT_H.envs.suturing import (
     render_multiview_quad,
     srt_suture_cameras,
 )
+from SRT_H.envs.ventral_hernia import (
+    PHASE_TO_RIGHT_TOOL as VENTRAL_PHASE_TO_RIGHT_TOOL,
+    TOOL_DISSECTOR as VENTRAL_TOOL_DISSECTOR,
+    TOOL_NAMES as VENTRAL_TOOL_NAMES,
+    TOOL_NEEDLE_DRIVER as VENTRAL_TOOL_NEEDLE_DRIVER,
+    TOOL_SCISSORS as VENTRAL_TOOL_SCISSORS,
+    TOOL_TACKER as VENTRAL_TOOL_TACKER,
+    VENTRAL_CORRECTIVE_COMMANDS,
+    VENTRAL_PHASES,
+    VentralConfig,
+    VentralDemo,
+    VentralHerniaEnv,
+    VentralSim,
+    collect_ventral_demo,
+    render_ventral_quad,
+    run_unsafe_ventral_demo,
+    srt_ventral_cameras,
+    ventral_expert_action,
+)
 
 DEFAULT_ENV = 'cholecystectomy'
 
 ENV_REGISTRY = {
     'cholecystectomy': CholecystectomyEnv,
     'appendectomy': AppendectomyEnv,
+    'inguinal_hernia': InguinalHerniaEnv,
+    'ventral_hernia': VentralHerniaEnv,
     'suturing': SuturingEnv,
 }
 

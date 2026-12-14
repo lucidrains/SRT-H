@@ -103,6 +103,10 @@ func profileEndoloop*(jawLen = 0.013, shaftLen = 0.085): JawProfile =
 func profileNeedleDriver*(jawLen = 0.012, shaftLen = 0.080): JawProfile =
   makeProfile(jawLen, shaftLen, 0.0022, 0.00095, 0.0018, 0.00085, 0.02, 0.42, 0.90, 0.72, 10.0, 0.30, 0.0015, jawLen, 0.25, 0.18)
 
+func profileTacker*(jawLen = 0.011, shaftLen = 0.085): JawProfile =
+  ## 5 mm laparoscopic helical tacker (ProTack / AbsorbaTack cylindrical barrel + distal coil tip).
+  makeProfile(jawLen, shaftLen, 0.0025, 0.0014, 0.0022, 0.0005, 0.01, 0.05, 0.32, 0.24, 14.0, 0.20, 0.0010, jawLen + 0.0015)
+
 # inline math, aabb & friction primitives
 
 {.push inline.}

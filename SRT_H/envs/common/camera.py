@@ -35,6 +35,9 @@ SEG_TOOL_RIGHT = 12
 SEG_BLOOD = 13
 SEG_BILE_ENTERIC = 14
 SEG_SMOKE = 15
+SEG_MESH = 16
+SEG_MEMBRANE = 17
+SEG_NERVE = 18
 
 SEG_NAMES: dict[int, str] = {
     SEG_BACKGROUND: 'background',
@@ -53,6 +56,9 @@ SEG_NAMES: dict[int, str] = {
     SEG_BLOOD: 'blood',
     SEG_BILE_ENTERIC: 'bile_enteric',
     SEG_SMOKE: 'smoke',
+    SEG_MESH: 'mesh',
+    SEG_MEMBRANE: 'membrane',
+    SEG_NERVE: 'nerve',
 }
 
 SRT_CAMERA_NAMES: tuple[str, ...] = ('endo_left', 'endo_right', 'wrist_left', 'wrist_right')

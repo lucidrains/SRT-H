@@ -10,20 +10,20 @@
 ##   crinkled translucent Endobag film, metric depth (float32), and 16-class segmentation IDs.
 
 import std/math
-import ./[math3d, fem, contact]
+import ./[math3d, fem, contact, cloth]
 
 # semantic segmentation class IDs (shared across all surgical envs)
 
 const
   SegBackground*  = 0'u8
-  SegOrgan0*      = 1'u8  # liver / cecum / wound lip 0
-  SegOrgan1*      = 2'u8  # gallbladder / appendix / wound lip 1
-  SegOrgan2*      = 3'u8  # mesoappendix bed
-  SegVessel0*     = 4'u8  # CBD / ileocolic artery
-  SegVessel1*     = 5'u8  # cystic duct / appendiceal base
-  SegVessel2*     = 6'u8  # cystic artery / appendiceal artery
+  SegOrgan0*      = 1'u8  # liver / cecum / wound lip 0 / abdominal wall
+  SegOrgan1*      = 2'u8  # gallbladder / appendix / wound lip 1 / hernia sac
+  SegOrgan2*      = 3'u8  # mesoappendix bed / Cooper's ligament
+  SegVessel0*     = 4'u8  # CBD / ileocolic artery / external iliac artery
+  SegVessel1*     = 5'u8  # cystic duct / appendiceal base / inferior epigastric vessels
+  SegVessel2*     = 6'u8  # cystic artery / appendiceal artery / spermatic cord (vas + gonadal)
   SegFiber*       = 7'u8  # adhesion / fascia / serosal fibers
-  SegFastener*    = 8'u8  # titanium clips / Roeder endoloops
+  SegFastener*    = 8'u8  # titanium clips / Roeder endoloops / helical tacks
   SegBagOrNeedle* = 9'u8  # laparoscopic endobag / curved needle
   SegSuture*      = 10'u8 # Cosserat suture thread / piercing anchors
   SegToolLeft*    = 11'u8 # left surgical instrument
@@ -31,6 +31,9 @@ const
   SegBlood*       = 13'u8 # arterial blood droplets
   SegBileEnteric* = 14'u8 # bile / enteric fluid droplets
   SegSmoke*       = 15'u8 # electrocautery smoke plumes
+  SegMesh*        = 16'u8 # macroporous polypropylene surgical mesh
+  SegMembrane*    = 17'u8 # translucent peritoneal membrane / flap
+  SegNerve*       = 18'u8 # inguinal / pelvic nerves (Triangle of Pain)
 
   NearPlane* = 0.0035
   FarDepth*  = 1.0e9'f32
@@ -51,6 +54,11 @@ type
     tkBrushedMetal  # longitudinal brushed surgical steel + tissue environment bounce
     tkKnurledJaw    # atraumatic transverse jaw serrations + metallic reflection
     tkMatteCollar   # micro-stippled satin elastomer tool-ID sleeve
+    tkMuscleWall    # striated transversalis / rectus abdominal wall muscle & aponeurosis
+    tkLigament      # pearlescent white-ivory fibrous Cooper's ligament / iliopubic tract
+    tkNerve         # glistening pale-yellow myelinated inguinal nerve fascicles
+    tkPeritoneum    # delicate translucent peritoneal serosal membrane with fine capillaries
+    tkSurgicalMesh  # knitted macroporous polypropylene surgical mesh with blue guide lines
 
   Rgb* = object
     r*, g*, b*: float32
@@ -566,6 +574,74 @@ func shadeEndoscopic*(
     else:
       bumpStrength = 0.0'f32
 
+  of tkMuscleWall:
+    # Striated abdominal wall / transversalis fascia: myofibril bands + glistening aponeurosis
+    let
+      f1 = fBase * 0.85'f32
+      f2 = fBase * 1.90'f32
+    let o1 = sampleOct1(rx * f1, ry * f1, rz * f1, f1, pixWorld, 0.14'f32)
+    let o2 = sampleOct2(rx * f2 + o1.v * 0.65'f32, ry * f2, rz * f2 - o1.v * 0.55'f32 + 1.9'f32, f2, pixWorld)
+    let stria = 0.5'f32 + 0.5'f32 * fastCos01((rx * 180.0'f32 + rz * 72.0'f32) + o1.v * 0.55'f32)
+    let deepMusc = rgb(base.r * 0.78'f32, base.g * 0.68'f32, base.b * 0.72'f32)
+    let fascSheen = rgb(min(255.0'f32, base.r * 1.18'f32), min(255.0'f32, base.g * 1.24'f32), min(255.0'f32, base.b * 1.22'f32))
+    base = lerpRgb(deepMusc, fascSheen, clamp(o1.v * 0.50'f32 + stria * 0.34'f32 + o2.v * 0.16'f32, 0.0'f32, 1.0'f32))
+    base = lerpRgb(base, rgb(228, 206, 204), 0.24'f32 * smoothstepf(0.68'f32, 0.88'f32, o1.v) * o1.lod)
+    base = lerpRgb(base, rgb(146, 28, 38), 0.42'f32 * ridgeThin(o2.v) * o2.lod)
+    specGain *= (0.85'f32 + 0.32'f32 * stria)
+    let sl = fastSin01((rx * 180.0'f32 + rz * 72.0'f32) + o1.v * 0.55'f32) * 0.34'f32 * o1.lod
+    gx = o1.gx * 0.40'f32 * o1.lod + o2.gx * 0.45'f32 * o2.lod + sl
+    gy = o1.gy * 0.40'f32 * o1.lod + o2.gy * 0.45'f32 * o2.lod
+    gz = o1.gz * 0.40'f32 * o1.lod + o2.gz * 0.45'f32 * o2.lod + sl * 0.40'f32
+
+  of tkLigament:
+    # Pearlescent ivory-white Cooper's ligament: tight longitudinal collagen sheen
+    let f1 = fBase * 0.90'f32
+    let o1 = sampleOct1(rx * f1, ry * f1, rz * f1, f1, pixWorld, 0.12'f32)
+    let fib = 0.5'f32 + 0.5'f32 * fastCos01(rz * 320.0'f32 + o1.v * 0.40'f32)
+    let ivory = rgb(min(255.0'f32, base.r * 1.06'f32), min(255.0'f32, base.g * 1.06'f32), min(255.0'f32, base.b * 1.04'f32))
+    let shadeL = rgb(base.r * 0.84'f32, base.g * 0.82'f32, base.b * 0.80'f32)
+    base = lerpRgb(shadeL, ivory, clamp(0.45'f32 * o1.v + 0.55'f32 * fib, 0.0'f32, 1.0'f32))
+    specGain *= (0.90'f32 + 0.38'f32 * fib)
+    gx = o1.gx * 0.25'f32 * o1.lod
+    gy = o1.gy * 0.25'f32 * o1.lod
+    gz = o1.gz * 0.25'f32 * o1.lod + fastSin01(rz * 320.0'f32 + o1.v * 0.40'f32) * 0.42'f32 * o1.lod
+
+  of tkNerve:
+    # Glistening pale-yellow myelinated inguinal nerve trunk with fine longitudinal epineurial bands
+    let lodN = clamp(1.35'f32 - 360.0'f32 * pixWorld * 1.9'f32, 0.0'f32, 1.0'f32)
+    let band = fastCos01(cylU * 140.0'f32 + cylCPhi * 2.0'f32) * 0.12'f32 * lodN
+    let modv = 1.0'f32 + band
+    base = rgb(min(255.0'f32, base.r * modv), min(255.0'f32, base.g * modv), min(255.0'f32, base.b * modv))
+    specGain *= (0.95'f32 + 0.30'f32 * abs(band))
+    gx = float32(n.y) * band * 0.40'f32
+    gy = float32(-n.x) * band * 0.40'f32
+    gz = 0.0'f32
+
+  of tkPeritoneum:
+    # Delicate translucent pink-rose peritoneal serosal sheet with fine branching micro-vessels
+    let
+      f1 = fBase * 0.85'f32
+      f2 = fBase * 1.85'f32
+    let o1 = sampleOct1(rx * f1 + 0.7'f32, ry * f1, rz * f1 - 1.2'f32, f1, pixWorld, 0.14'f32)
+    let o2 = sampleOct2(rx * f2 + (o1.v - 0.5'f32) * 1.2'f32, ry * f2, rz * f2 - (o1.v - 0.5'f32) * 1.1'f32, f2, pixWorld)
+    let cap = ridgeThin(o2.v) * o2.lod
+    let paleSer = rgb(min(255.0'f32, base.r * 1.12'f32), min(255.0'f32, base.g * 1.16'f32), min(255.0'f32, base.b * 1.14'f32))
+    let deepSer = rgb(base.r * 0.84'f32, base.g * 0.76'f32, base.b * 0.80'f32)
+    base = lerpRgb(deepSer, paleSer, smoothstepf(0.20'f32, 0.80'f32, o1.v))
+    base = lerpRgb(base, rgb(186, 36, 48), 0.58'f32 * cap)
+    specGain *= (0.90'f32 + 0.35'f32 * cap)
+    gx = o1.gx * 0.35'f32 * o1.lod + o2.gx * 0.40'f32 * o2.lod
+    gy = o1.gy * 0.35'f32 * o1.lod + o2.gy * 0.40'f32 * o2.lod
+    gz = o1.gz * 0.35'f32 * o1.lod + o2.gz * 0.40'f32 * o2.lod
+
+  of tkSurgicalMesh:
+    # Knitted polypropylene monofilament strand shading (alpha-cutout handled in drawClothMesh)
+    let knit = 0.5'f32 + 0.5'f32 * fastCos01((rx + rz) * 820.0'f32)
+    let modv = 0.88'f32 + 0.24'f32 * knit
+    base = rgb(min(255.0'f32, base.r * modv), min(255.0'f32, base.g * modv), min(255.0'f32, base.b * modv))
+    specGain *= (0.85'f32 + 0.45'f32 * knit)
+    bumpStrength = 0.0'f32
+
   if bumpStrength > 1e-5'f32:
     n = perturbNormal(n, gx, gy, gz, bumpStrength)
 
@@ -952,7 +1028,7 @@ proc drawCapsule*(
     else: vec3(1.0, 0.0, 0.0)
   let tU = normalized(cross(cylAx, refV), vec3(1.0, 0.0, 0.0))
   let tV = cross(cylAx, tU)
-  let needCyl = mat0.texKind in {tkVessel, tkBraidedSuture, tkBrushedMetal, tkKnurledJaw, tkMatteCollar}
+  let needCyl = mat0.texKind in {tkVessel, tkNerve, tkBraidedSuture, tkBrushedMetal, tkKnurledJaw, tkMatteCollar}
 
   for py in yMin .. yMax:
     let yf = float64(py) + 0.5
@@ -1184,3 +1260,184 @@ proc drawInstrument*(
   fb.drawCapsule(cam, collarPos, g.clevis, g.profile.shaftRadius * 1.12, collarMat, segId, minPixelRadius = 0.9, refDir = g.eOpen)
   fb.drawCapsule(cam, g.uBase, g.uTip, max(g.profile.jawRadius * 1.15, 0.00105), jawMat, segId, minPixelRadius = 0.8, refDir = g.eOpen)
   fb.drawCapsule(cam, g.lBase, g.lTip, max(g.profile.jawRadius * 1.15, 0.00105), jawMat, segId, minPixelRadius = 0.8, refDir = g.eOpen)
+
+# Laparoscopic helical tacker (5 mm cylindrical barrel + recessed coil tip) & deployed spiral tacks
+
+proc drawHelicalTacker*(
+  fb: var FrameBuffer,
+  cam: CamParams,
+  g: JawGeometry,
+  collarCol: Rgb,
+  segId: byte,
+  firing = false,
+  warmEnv = true,
+) =
+  let collarPos = g.clevis - g.eFwd * 0.015
+  let tipEnd = g.clevis + g.eFwd * g.profile.jawLength
+  let coilStart = g.clevis + g.eFwd * (g.profile.jawLength - 0.0032)
+  let shaftMat = makeMetalMat(rgb(138, 148, 164), specPow = 58.0'f32, specGain = 0.78'f32, texKind = tkBrushedMetal, bumpAmp = 0.09'f32, warmEnv = warmEnv)
+  var collarMat = makeMetalMat(collarCol, specPow = 28.0'f32, specGain = 0.36'f32, texKind = tkMatteCollar, bumpAmp = 0.11'f32, warmEnv = warmEnv)
+  collarMat.metallic = 0.28'f32
+  let barrelMat = makeMetalMat(rgb(212, 224, 238), specPow = 68.0'f32, specGain = 0.86'f32, texKind = tkBrushedMetal, bumpAmp = 0.08'f32, warmEnv = warmEnv)
+  let coilCol = if firing: rgb(110, 255, 224) else: rgb(180, 232, 252)
+  let coilMat = makeMetalMat(coilCol, specPow = 74.0'f32, specGain = 0.90'f32, emissive = (if firing: 0.42'f32 else: 0.0'f32), texKind = tkBrushedMetal, bumpAmp = 0.06'f32, warmEnv = warmEnv)
+
+  fb.drawCapsule(cam, g.sBack, collarPos, g.profile.shaftRadius, shaftMat, segId, minPixelRadius = 0.9, refDir = g.eOpen)
+  fb.drawCapsule(cam, collarPos, g.clevis, g.profile.shaftRadius * 1.15, collarMat, segId, minPixelRadius = 0.9, refDir = g.eOpen)
+  fb.drawCapsule(cam, g.clevis, coilStart, g.profile.shaftRadius * 0.96, barrelMat, segId, minPixelRadius = 0.9, refDir = g.eOpen)
+  fb.drawCapsule(cam, coilStart, tipEnd, g.profile.jawRadius * 1.05, coilMat, segId, minPixelRadius = 0.9, refDir = g.eOpen)
+
+proc drawHelicalTack*(
+  fb: var FrameBuffer,
+  cam: CamParams,
+  center, normal: Vec3,
+  isUnsafe = false,
+  warmEnv = true,
+) =
+  ## Renders a gleaming titanium/absorbable laparoscopic spiral helical tack flush on mesh or flap.
+  let ax = normalized(normal, vec3(0.0, -1.0, 0.0))
+  let refV = if abs(ax.z) < 0.9: vec3(0.0, 0.0, 1.0) else: vec3(1.0, 0.0, 0.0)
+  let uB = normalized(cross(ax, refV))
+  let vB = cross(ax, uB)
+  let tackCol = if isUnsafe: rgb(255, 76, 76) else: rgb(172, 238, 255)
+  let tMat = makeMetalMat(tackCol, specPow = 72.0'f32, specGain = 0.92'f32, emissive = (if isUnsafe: 0.28'f32 else: 0.08'f32), texKind = tkBrushedMetal, bumpAmp = 0.06'f32, warmEnv = warmEnv)
+  const nSeg = 8
+  let rad = 0.0019
+  var prevP = center + uB * rad + ax * 0.0005
+  for k in 1 .. nSeg:
+    let th = 2.0 * PI * float64(k) / float64(nSeg)
+    let curP = center + (uB * cos(th) + vB * sin(th)) * rad + ax * (0.0005 - 0.0003 * float64(k) / float64(nSeg))
+    fb.drawCapsule(cam, prevP, curP, 0.00048, tMat, SegFastener, minPixelRadius = 0.85)
+    prevP = curP
+  fb.drawSphere(cam, center + ax * 0.0004, 0.00075, tMat, SegFastener, minPixelRadius = 1.0)
+
+# Double-sided deformable XPBD cloth / translucent membrane / macroporous surgical mesh rasterizer
+
+proc drawClothMesh*(
+  fb: var FrameBuffer,
+  cam: CamParams,
+  c: ClothMesh,
+  mat: Material,
+  segId: byte,
+  isPorousMesh = false,
+  translucentAlpha: float32 = 1.0'f32,
+  poresU: float32 = 10.0'f32,
+  poresV: float32 = 7.0'f32,
+  stripeCol: Rgb = rgb(36, 118, 236),
+) =
+  ## Renders a deformable 2D ClothMesh with smooth double-sided normals and rest-pose UVs.
+  ## - `isPorousMesh = true`: knitted polypropylene mesh with true alpha-cutout pores & blue orientation lines
+  ## - `translucentAlpha < 0.99`: Z-tested translucent biological membrane (e.g. peritoneal flap)
+  let nv = c.pos.len
+  if nv == 0 or c.tris.len == 0: return
+  let hasUv = c.uv.len == nv
+  let hasRest = c.restPos.len == nv
+
+  # 1. Area-weighted smooth per-vertex normals
+  fb.vNorms.setLen(nv)
+  for i in 0 ..< nv: fb.vNorms[i] = Vec3Zero
+  for tri in c.tris:
+    let (i0, i1, i2) = (tri[0], tri[1], tri[2])
+    let fn = cross(c.pos[i1] - c.pos[i0], c.pos[i2] - c.pos[i0])
+    fb.vNorms[i0] += fn
+    fb.vNorms[i1] += fn
+    fb.vNorms[i2] += fn
+  for i in 0 ..< nv:
+    fb.vNorms[i] = normalized(fb.vNorms[i], vec3(0.0, -1.0, 0.0))
+
+  # 2. Project vertices once
+  fb.projU.setLen(nv)
+  fb.projV.setLen(nv)
+  fb.projZ.setLen(nv)
+  for i in 0 ..< nv:
+    let (u, v, z) = cam.projectPoint(c.pos[i])
+    fb.projU[i] = u
+    fb.projV[i] = v
+    fb.projZ[i] = z
+
+  let
+    w = fb.width
+    h = fb.height
+  let isTranslucent = (not isPorousMesh) and (translucentAlpha < 0.99'f32)
+
+  for tri in c.tris:
+    let (i0, i1, i2) = (tri[0], tri[1], tri[2])
+    let (z0, z1, z2) = (fb.projZ[i0], fb.projZ[i1], fb.projZ[i2])
+    if z0 <= NearPlane or z1 <= NearPlane or z2 <= NearPlane: continue
+
+    let (u0, v0) = (fb.projU[i0], fb.projV[i0])
+    let (u1, v1) = (fb.projU[i1], fb.projV[i1])
+    let (u2, v2) = (fb.projU[i2], fb.projV[i2])
+
+    let area = edgeFn(u0, v0, u1, v1, u2, v2)
+    if abs(area) < 1e-5: continue
+    let invArea = 1.0 / area
+
+    let xMin = max(0, int(floor(min3(u0, u1, u2))))
+    let xMax = min(w - 1, int(ceil(max3(u0, u1, u2))))
+    let yMin = max(0, int(floor(min3(v0, v1, v2))))
+    let yMax = min(h - 1, int(ceil(max3(v0, v1, v2))))
+    if xMin > xMax or yMin > yMax: continue
+
+    let (p0, p1, p2) = (c.pos[i0], c.pos[i1], c.pos[i2])
+    let (r0, r1, r2) = if hasRest: (c.restPos[i0], c.restPos[i1], c.restPos[i2]) else: (p0, p1, p2)
+    let (n0, n1, n2) = (fb.vNorms[i0], fb.vNorms[i1], fb.vNorms[i2])
+    let (iz0, iz1, iz2) = (1.0 / z0, 1.0 / z1, 1.0 / z2)
+    let (uv0, uv1, uv2) = if hasUv: (c.uv[i0], c.uv[i1], c.uv[i2]) else: ([0.0, 0.0], [1.0, 0.0], [0.0, 1.0])
+
+    for py in yMin .. yMax:
+      let yf = float64(py) + 0.5
+      let rowBase = py * w
+      for px in xMin .. xMax:
+        let xf = float64(px) + 0.5
+        let s0 = edgeFn(u1, v1, u2, v2, xf, yf) * invArea
+        if s0 < -1e-5: continue
+        let s1 = edgeFn(u2, v2, u0, v0, xf, yf) * invArea
+        if s1 < -1e-5: continue
+        let s2 = 1.0 - s0 - s1
+        if s2 < -1e-5: continue
+
+        let invZ = s0 * iz0 + s1 * iz1 + s2 * iz2
+        if invZ <= 0.0: continue
+        let z = 1.0 / invZ
+        let idx = rowBase + px
+        if float32(z) >= fb.depth[idx]: continue
+
+        let w0 = s0 * iz0 * z
+        let w1 = s1 * iz1 * z
+        let w2 = 1.0 - w0 - w1
+        let wp = p0 * w0 + p1 * w1 + p2 * w2
+        let rp = r0 * w0 + r1 * w1 + r2 * w2
+        let n = normalized(n0 * w0 + n1 * w1 + n2 * w2, vec3(0.0, -1.0, 0.0))
+
+        if isPorousMesh:
+          let uu = float32(uv0[0] * w0 + uv1[0] * w1 + uv2[0] * w2)
+          let vv = float32(uv0[1] * w0 + uv1[1] * w1 + uv2[1] * w2)
+          let
+            cu = uu * poresU
+            cv = vv * poresV
+          let fu = abs((cu - floor(cu)) - 0.5'f32) * 2.0'f32
+          let fv = abs((cv - floor(cv)) - 0.5'f32) * 2.0'f32
+          let strand = max(fu, fv)
+          let isBorder = uu < 0.055'f32 or uu > 0.945'f32 or vv < 0.075'f32 or vv > 0.925'f32
+          let isCenterStripe = abs(vv - 0.5'f32) < 0.055'f32 or abs(uu - 0.5'f32) < 0.038'f32
+          let strandThresh = if isBorder: 0.42'f32 else: 0.60'f32
+          if strand < strandThresh:
+            # Open macroporous window: subtle polymer veil lets underlying anatomy shine through!
+            fb.blendPixel(idx, rgb(216, 232, 246), 0.10'f32)
+            continue
+          var mLoc = mat
+          if isBorder or isCenterStripe:
+            mLoc.base = stripeCol
+          let cShaded = shadeEndoscopic(cam, wp, rp, n, mLoc)
+          fb.writePixel(idx, float32(z), cShaded, segId)
+        elif isTranslucent:
+          let cShaded = shadeEndoscopic(cam, wp, rp, n, mat)
+          let viewDir = normalized(cam.eye - wp)
+          let rim = float32(1.0 - abs(dot(n, viewDir)))
+          let a = clamp(translucentAlpha + 0.24'f32 * rim * rim, 0.12'f32, 0.92'f32)
+          fb.blendPixel(idx, cShaded, a)
+          if a >= 0.30'f32:
+            fb.seg[idx] = segId
+        else:
+          fb.writePixel(idx, float32(z), shadeEndoscopic(cam, wp, rp, n, mat), segId)
