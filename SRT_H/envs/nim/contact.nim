@@ -31,6 +31,7 @@ type
   JawGeometry* = object
     clevis*, prevClevis*: Vec3
     eFwd*, eOpen*, eHinge*: Vec3
+    eShaft*, prevEShaft*: Vec3
     halfAng*, prevHalfAng*, jawAngle*: float64
     uBase*, uTip*, prevUBase*, prevUTip*: Vec3
     lBase*, lTip*, prevLBase*, prevLTip*: Vec3
@@ -248,6 +249,8 @@ func buildJawGeometry*(
   jawAngle, prevJawAngle: float64,
   profile: JawProfile,
   openAxisLocal = vec3(0.0, 1.0, 0.0),
+  shaftDir = Vec3Zero,
+  prevShaftDir = Vec3Zero,
 ): JawGeometry =
   let eFwd = normalized(qRot(quat, vec3(0.0, 0.0, 1.0)))
   let eOpen = normalized(qRot(quat, openAxisLocal))
@@ -259,9 +262,13 @@ func buildJawGeometry*(
   let pOpen = normalized(qRot(prevQuat, openAxisLocal))
   let pAng = jawHalfAngle(profile, prevJawAngle)
 
+  let eShaft = if norm2(shaftDir) > 0.25: normalized(shaftDir, eFwd) else: eFwd
+  let prevEShaft = if norm2(prevShaftDir) > 0.25: normalized(prevShaftDir, pFwd) else: pFwd
+
   JawGeometry(
     clevis: pos, prevClevis: prevPos,
     eFwd: eFwd, eOpen: eOpen, eHinge: eHinge,
+    eShaft: eShaft, prevEShaft: prevEShaft,
     halfAng: ang, prevHalfAng: pAng, jawAngle: clamp(jawAngle, 0.0, 1.0),
     uBase: pos + eOpen * coff,
     uTip: pos + eOpen * coff + eFwd * (jl * cos(ang)) + eOpen * (jl * sin(ang)),
@@ -271,10 +278,10 @@ func buildJawGeometry*(
     lTip: pos - eOpen * coff + eFwd * (jl * cos(ang)) - eOpen * (jl * sin(ang)),
     prevLBase: prevPos - pOpen * coff,
     prevLTip: prevPos - pOpen * coff + pFwd * (jl * cos(pAng)) - pOpen * (jl * sin(pAng)),
-    sBack: pos - eFwd * profile.shaftLength,
-    sFront: pos - eFwd * 0.0022,
-    prevSBack: prevPos - pFwd * profile.shaftLength,
-    prevSFront: prevPos - pFwd * 0.0022,
+    sBack: pos - eShaft * profile.shaftLength,
+    sFront: pos - eShaft * 0.0022,
+    prevSBack: prevPos - prevEShaft * profile.shaftLength,
+    prevSFront: prevPos - prevEShaft * 0.0022,
     profile: profile,
   )
 

@@ -6,14 +6,28 @@ import gymnasium as gym
 import numpy as np
 from gymnasium import spaces
 
-from SRT_H.envs.appendectomy.engine import AppendConfig, AppendSim, TOOL_CAUTERY, TOOL_DISSECTOR, TOOL_ENDOLOOP, TOOL_SCISSORS
+from SRT_H.envs.appendectomy.engine import (
+    AppendConfig,
+    AppendSim,
+    TOOL_CAUTERY,
+    TOOL_DISSECTOR,
+    TOOL_ENDOLOOP,
+    TOOL_SCISSORS,
+    VALID_APPEND_VARIANTS,
+)
 from SRT_H.envs.appendectomy.render import default_append_cameras, render_append_camera, render_append_quad, srt_append_cameras
 from SRT_H.envs.common import (
+    DvrkArmConfig,
+    OpticsConfig,
     SRT_CAMERA_NAMES,
+    TactileSensorModel,
     VALID_OBS_MODES,
+    build_arm_telemetry,
     build_obs_space,
     build_proprio_joint,
     build_sensor_tactile,
+    configure_sim_arms,
+    configure_sim_optics,
     decode_bimanual_action,
     encode_bimanual_action,
     quat_from_axis_angle,
@@ -22,6 +36,9 @@ from SRT_H.envs.common import (
     quat_rotate,
     quat_to_rot6d,
     render_obs_views,
+    resolve_arm_config,
+    resolve_optics_config,
+    sync_commanded_poses,
 )
 
 # helpers
@@ -64,6 +81,12 @@ PHASE_TO_RIGHT_TOOL: dict[int, int] = {
     10: TOOL_DISSECTOR, 11: TOOL_DISSECTOR,
 }
 
+# Anatomical RLQ laparoscopic trocar RCM port locations (m) and nominal insertion axes
+DEFAULT_PORTS: tuple[tuple[tuple[float, float, float], tuple[float, float, float]], ...] = (
+    ((0.095, -0.098, 0.082), (-0.55, 0.72, -0.42)),
+    ((-0.008, -0.112, -0.018), (0.05, 0.94, 0.33)),
+)
+
 # env
 
 class AppendectomyEnv(gym.Env):
@@ -76,19 +99,29 @@ class AppendectomyEnv(gym.Env):
         render_size: tuple[int, int] = (320, 240),
         pos_step_scale: float = 0.0040,
         randomize_scale: float = 0.0025,
+        anatomy_variant: str = 'classic',
         obs_mode: str = 'state',
         obs_image_size: tuple[int, int] = (84, 84),
         camera_names: tuple[str, ...] = SRT_CAMERA_NAMES,
         include_depth: bool = False,
         include_seg: bool = False,
+        arm_config: str | DvrkArmConfig = 'nominal',
+        optics_config: str | OpticsConfig | None = None,
     ):
         super().__init__()
         assert obs_mode in VALID_OBS_MODES, f'invalid obs_mode `{obs_mode}`, expected one of {VALID_OBS_MODES}'
+        assert anatomy_variant in VALID_APPEND_VARIANTS, f'invalid anatomy_variant `{anatomy_variant}`, expected one of {VALID_APPEND_VARIANTS}'
         self.sim = AppendSim(default(config, AppendConfig()))
+        self.arm_config = resolve_arm_config(arm_config)
+        self.optics_config = resolve_optics_config(optics_config, self.arm_config)
+        self._tactile_sensor = TactileSensorModel(self.arm_config)
+        self._wrist_cam_jitters: list[dict[str, np.ndarray]] | None = None
         self.max_steps = max_steps
         self.render_size = render_size
         self.pos_step_scale = pos_step_scale
         self.randomize_scale = randomize_scale
+        self.anatomy_variant = anatomy_variant
+        self._episode_anatomy_variant = 'classic' if anatomy_variant == 'random' else anatomy_variant
         self.obs_mode = obs_mode
         self.obs_image_size = (int(obs_image_size[0]), int(obs_image_size[1]))
         self.camera_names = tuple(camera_names)
@@ -114,6 +147,7 @@ class AppendectomyEnv(gym.Env):
         self._inst_jaw = [1.0, 1.0]
         self._right_tool = TOOL_DISSECTOR
         self._anatomy_offset = np.zeros(3)
+        self._app_grasp_rest = np.array([0.032, 0.0015, 0.031], dtype = np.float64)
 
     def set_right_tool(self, tool_mode: int):
         self._right_tool = int(tool_mode)
@@ -131,6 +165,10 @@ class AppendectomyEnv(gym.Env):
         off[1] *= 0.5
         self._anatomy_offset = off
         r = self.randomize_scale
+        if self.anatomy_variant == 'random':
+            self._episode_anatomy_variant = ('classic', 'retrocecal', 'pelvic')[int(self.rng.integers(0, 3))]
+        else:
+            self._episode_anatomy_variant = self.anatomy_variant
 
         self.sim.init_anatomy(
             offset = tuple(float(x) for x in off),
@@ -139,13 +177,24 @@ class AppendectomyEnv(gym.Env):
             app_scale = float(1.0 + self.rng.uniform(-0.04, 0.04) * float(r > 0)),
             bag_x_jitter = float(self.rng.uniform(-0.5 * r, 0.5 * r)),
             bag_z_jitter = float(self.rng.uniform(-0.4 * r, 0.4 * r)),
+            anatomy_variant = self._episode_anatomy_variant,
         )
+        self._wrist_cam_jitters = configure_sim_arms(
+            self.sim, DEFAULT_PORTS, self.arm_config, self.rng, anatomy_offset = off,
+        )
+        self._tactile_sensor.reset(self.rng)
+        configure_sim_optics(self.sim, self.optics_config, self.rng)
 
         q_left = quat_from_z_dir(np.array([-0.55, 0.72, -0.42]))
         q_right = quat_from_axis_angle([1.0, 0.0, 0.0], -np.deg2rad(68.0))
         app_com, app_tip, _ = self.sim.appendix_pose()
         grasp_init = 0.55 * app_com + 0.45 * app_tip
-        p_left = (grasp_init + np.array([0.010, -0.014, 0.008])) - quat_rotate(q_left, np.array([0.0, 0.0, 0.013]))
+        self._app_grasp_rest = grasp_init.copy()
+        if self._episode_anatomy_variant == 'classic':
+            p_left = (grasp_init + np.array([0.010, -0.014, 0.008])) - quat_rotate(q_left, np.array([0.0, 0.0, 0.013]))
+        else:
+            # Variant-invariant neutral staging pose matching classic home so visual policies cannot cheat via proprioception
+            p_left = (np.array([0.042, -0.0125, 0.039]) + off) - quat_rotate(q_left, np.array([0.0, 0.0, 0.013]))
         p_right = (np.array([-0.004, -0.016, 0.015]) + off) - quat_rotate(q_right, np.array([0.0, 0.0, 0.013]))
 
         self._set_inst_immediate(0, p_left, q_left, 1.0, 0)
@@ -156,8 +205,8 @@ class AppendectomyEnv(gym.Env):
         return encode_bimanual_action(self._inst_pos, self._inst_quat, left_target, right_target, self.pos_step_scale)
 
     def _all_cameras(self, width: int, height: int):
-        cams = default_append_cameras(self.sim, width = width, height = height)
-        cams.update(srt_append_cameras(self.sim, width = width, height = height))
+        cams = default_append_cameras(self.sim, width = width, height = height, wrist_cam_jitters = self._wrist_cam_jitters)
+        cams.update(srt_append_cameras(self.sim, width = width, height = height, wrist_cam_jitters = self._wrist_cam_jitters))
         return cams
 
     def _render_obs_views(self) -> dict[str, np.ndarray]:
@@ -174,8 +223,14 @@ class AppendectomyEnv(gym.Env):
         tool_oh[min(3, max(0, self._right_tool))] = 1.0
 
         if self.obs_mode == 'pixels':
-            joint = build_proprio_joint(d0, d1, self._inst_jaw[0], self._inst_jaw[1], tool_oh)
-            tactile = build_sensor_tactile(d0, d1, self.sim.jaw_state(0), self.sim.jaw_state(1))
+            joint = build_proprio_joint(
+                d0, d1, self._inst_jaw[0], self._inst_jaw[1], tool_oh,
+                use_measured = self.arm_config.uses_measured_proprio,
+            )
+            tactile = build_sensor_tactile(
+                d0, d1, self.sim.jaw_state(0), self.sim.jaw_state(1),
+                sensor_model = self._tactile_sensor,
+            )
             obs = {'joint_state': joint, 'tactile': tactile}
             obs.update(self._render_obs_views())
             return obs
@@ -250,7 +305,15 @@ class AppendectomyEnv(gym.Env):
             self.rng = np.random.default_rng(seed)
         self._step_count = 0
         self._reset_scene()
-        return self._get_obs(), {'is_success': False, 'telemetry': self.sim.telemetry(), 'phase': APPEND_PHASES[0]}
+        d0, d1 = self.sim.instrument_state(0), self.sim.instrument_state(1)
+        tel = self.sim.telemetry()
+        return self._get_obs(d0, d1, tel), {
+            'is_success': False,
+            'telemetry': tel,
+            'arm_telemetry': build_arm_telemetry(d0, d1),
+            'phase': APPEND_PHASES[0],
+            'anatomy_variant': self._episode_anatomy_variant,
+        }
 
     def step(self, action: np.ndarray, *, right_tool: int | None = None):
         if exists(right_tool):
@@ -266,8 +329,7 @@ class AppendectomyEnv(gym.Env):
 
         self.sim.step(1)
         d0, d1 = self.sim.instrument_state(0), self.sim.instrument_state(1)
-        self._inst_pos = [d0['pos'].copy(), d1['pos'].copy()]
-        self._inst_quat = [d0['quat'].copy(), d1['quat'].copy()]
+        self._inst_pos, self._inst_quat = sync_commanded_poses(self._inst_pos, self._inst_quat, (d0, d1), self.arm_config)
         self._step_count += 1
         tel = self.sim.telemetry()
         obs = self._get_obs(d0, d1, tel)
@@ -280,7 +342,13 @@ class AppendectomyEnv(gym.Env):
             - 0.4 * tel['enteric_leak_ml']
             - 0.2 * tel['tissue_tears']
         )
-        info: dict[str, Any] = {'is_success': is_success, 'telemetry': tel, 'right_tool': self._right_tool}
+        info: dict[str, Any] = {
+            'is_success': is_success,
+            'telemetry': tel,
+            'arm_telemetry': build_arm_telemetry(d0, d1),
+            'right_tool': self._right_tool,
+            'anatomy_variant': self._episode_anatomy_variant,
+        }
         return obs, float(reward), is_success, self._step_count >= self.max_steps, info
 
     def render(self) -> np.ndarray:
@@ -288,10 +356,16 @@ class AppendectomyEnv(gym.Env):
         return render_append_camera(self.sim, cam)
 
     def render_multiview(self) -> dict[str, np.ndarray]:
-        cams = srt_append_cameras(self.sim, width = self.render_size[0], height = self.render_size[1])
+        cams = srt_append_cameras(
+            self.sim, width = self.render_size[0], height = self.render_size[1],
+            wrist_cam_jitters = self._wrist_cam_jitters,
+        )
         keys = list(cams.keys())
         imgs = self.sim.render_cameras([cams[k] for k in keys])
         return {k: imgs[i] for i, k in enumerate(keys)}
 
     def render_quad(self, hud_lines: list[str] | None = None, *, rig: str = 'diagnostic') -> np.ndarray:
-        return render_append_quad(self.sim, panel_w = self.render_size[0], panel_h = self.render_size[1], hud_lines = hud_lines, rig = rig)
+        return render_append_quad(
+            self.sim, panel_w = self.render_size[0], panel_h = self.render_size[1],
+            hud_lines = hud_lines, rig = rig, wrist_cam_jitters = self._wrist_cam_jitters,
+        )

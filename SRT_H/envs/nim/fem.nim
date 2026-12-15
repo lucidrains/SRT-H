@@ -15,17 +15,41 @@ type
     idx*: array[3, int32]
     tetId*, groupId*: int32
 
+  SkinWeight* = object
+    femIdx*: int32
+    w*: float32
+
+  VisTri* = object
+    idx*: array[3, int32]
+    groupId*: int32
+
+  FemVisualSkin* = object
+    built*: bool
+    nVerts*: int
+    wOff*: seq[int32]
+    weights*: seq[SkinWeight]
+    tris*: seq[VisTri]
+    pos*, restPos*: seq[Vec3]
+    bloodStain*, bileStain*: seq[float32]
+
   FemMesh* = object
     pos*, prevPos*, restPos*, vel*: seq[Vec3]
     invMass*: seq[float64]
     groupId*: seq[int32]
+    bloodStain*, bileStain*: seq[float32]
     tets*: seq[Tet]
     surfTris*: seq[SurfTri]
+    vis*: FemVisualSkin
 
 proc clear*(m: var FemMesh) =
   m.pos.setLen(0); m.prevPos.setLen(0); m.restPos.setLen(0); m.vel.setLen(0)
   m.invMass.setLen(0); m.groupId.setLen(0)
+  m.bloodStain.setLen(0); m.bileStain.setLen(0)
   m.tets.setLen(0); m.surfTris.setLen(0)
+  m.vis.built = false; m.vis.nVerts = 0
+  m.vis.wOff.setLen(0); m.vis.weights.setLen(0); m.vis.tris.setLen(0)
+  m.vis.pos.setLen(0); m.vis.restPos.setLen(0)
+  m.vis.bloodStain.setLen(0); m.vis.bileStain.setLen(0)
 
 proc addKuhnGrid*(
   m: var FemMesh,
@@ -52,6 +76,7 @@ proc addKuhnGrid*(
         let p = posFn(fx, fy, float64(iz) / float64(nz))
         m.pos.add(p); m.prevPos.add(p); m.restPos.add(p); m.vel.add(Vec3Zero)
         m.invMass.add(0.0); m.groupId.add(groupId)
+        m.bloodStain.add(0.0'f32); m.bileStain.add(0.0'f32)
 
   var vmass = newSeq[float64](m.pos.len)
 
@@ -128,6 +153,211 @@ proc extractSurface*(m: var FemMesh) =
         swap(v1, v2)
       m.surfTris.add(SurfTri(idx: [v0, v1, v2], tetId: fi.tetId, groupId: m.tets[fi.tetId].groupId))
 
+proc addScaledWeights(dst: var seq[SkinWeight], src: openArray[SkinWeight], scale: float32) =
+  if scale <= 1e-6'f32: return
+  for sw in src:
+    let wAdd = sw.w * scale
+    if wAdd <= 1e-6'f32: continue
+    var found = false
+    for k in 0 ..< dst.len:
+      if dst[k].femIdx == sw.femIdx:
+        dst[k].w += wAdd
+        found = true
+        break
+    if not found:
+      dst.add(SkinWeight(femIdx: sw.femIdx, w: wAdd))
+
+proc normalizeWeights(ws: var seq[SkinWeight]) =
+  var s = 0.0'f32
+  for sw in ws: s += sw.w
+  if s > 1e-6'f32:
+    let invS = 1.0'f32 / s
+    for k in 0 ..< ws.len:
+      ws[k].w *= invS
+
+proc loopSubdivideOnce(
+  vWeights: seq[seq[SkinWeight]],
+  tris: seq[array[3, int32]],
+  evenSmooth: float32 = 0.78'f32,
+): (seq[seq[SkinWeight]], seq[array[3, int32]]) =
+  ## Exact linear Loop subdivision pass returning new sparse vertex skinning weights + 4x triangles.
+  let nV = vWeights.len
+  type EdgeAcc = object
+    a, b: int32
+    oppCount: int
+    opp0, opp1: int32
+    midIdx: int32
+
+  var edges = initOrderedTable[(int32, int32), EdgeAcc]()
+  var adj = newSeq[seq[int32]](nV)
+  var bndAdj = newSeq[seq[int32]](nV)
+
+  proc addUnique(s: var seq[int32], v: int32) =
+    for x in s:
+      if x == v: return
+    s.add(v)
+
+  for tr in tris:
+    for e in 0..2:
+      let u0 = tr[e]
+      let u1 = tr[(e + 1) mod 3]
+      let opp = tr[(e + 2) mod 3]
+      let key = if u0 < u1: (u0, u1) else: (u1, u0)
+      if key notin edges:
+        edges[key] = EdgeAcc(a: key[0], b: key[1], oppCount: 1, opp0: opp, opp1: -1'i32, midIdx: -1'i32)
+      else:
+        var ea = edges[key]
+        if ea.oppCount == 1:
+          ea.opp1 = opp
+        inc ea.oppCount
+        edges[key] = ea
+      addUnique(adj[u0], u1)
+      addUnique(adj[u1], u0)
+
+  var nextW = newSeq[seq[SkinWeight]](nV + edges.len)
+  var nextMid = int32(nV)
+  for key, eaIn in edges.mpairs:
+    eaIn.midIdx = nextMid
+    var mw = newSeqOfCap[SkinWeight](8)
+    if eaIn.oppCount == 2 and eaIn.opp1 >= 0:
+      addScaledWeights(mw, vWeights[eaIn.a], 0.375'f32)
+      addScaledWeights(mw, vWeights[eaIn.b], 0.375'f32)
+      addScaledWeights(mw, vWeights[eaIn.opp0], 0.125'f32)
+      addScaledWeights(mw, vWeights[eaIn.opp1], 0.125'f32)
+    else:
+      addScaledWeights(mw, vWeights[eaIn.a], 0.5'f32)
+      addScaledWeights(mw, vWeights[eaIn.b], 0.5'f32)
+      addUnique(bndAdj[eaIn.a], eaIn.b)
+      addUnique(bndAdj[eaIn.b], eaIn.a)
+    normalizeWeights(mw)
+    nextW[nextMid] = mw
+    inc nextMid
+
+  for vi in 0 ..< nV:
+    var ew = newSeqOfCap[SkinWeight](8)
+    if bndAdj[vi].len == 2:
+      addScaledWeights(ew, vWeights[vi], 0.75'f32)
+      addScaledWeights(ew, vWeights[bndAdj[vi][0]], 0.125'f32)
+      addScaledWeights(ew, vWeights[bndAdj[vi][1]], 0.125'f32)
+    elif adj[vi].len >= 3:
+      let n = adj[vi].len
+      let betaRaw = if n == 3: 3.0'f32 / 16.0'f32 else: 3.0'f32 / (8.0'f32 * float32(n))
+      let beta = betaRaw * evenSmooth
+      addScaledWeights(ew, vWeights[vi], 1.0'f32 - float32(n) * beta)
+      for nb in adj[vi]:
+        addScaledWeights(ew, vWeights[nb], beta)
+    else:
+      ew = vWeights[vi]
+    normalizeWeights(ew)
+    nextW[vi] = ew
+
+  var nextTris = newSeqOfCap[array[3, int32]](tris.len * 4)
+  for tr in tris:
+    let (v0, v1, v2) = (tr[0], tr[1], tr[2])
+    let k01 = if v0 < v1: (v0, v1) else: (v1, v0)
+    let k12 = if v1 < v2: (v1, v2) else: (v2, v1)
+    let k20 = if v2 < v0: (v2, v0) else: (v0, v2)
+    let m01 = edges[k01].midIdx
+    let m12 = edges[k12].midIdx
+    let m20 = edges[k20].midIdx
+    nextTris.add([v0, m01, m20])
+    nextTris.add([v1, m12, m01])
+    nextTris.add([v2, m20, m12])
+    nextTris.add([m01, m12, m20])
+
+  (nextW, nextTris)
+
+proc buildVisualSkin*(m: var FemMesh, maxGroupLevels: openArray[int] = []) =
+  ## Precomputes a sparse Loop-subdivided organic visual skin bound linearly to `m.pos`.
+  ## Runs once at anatomy reset; `updateVisualSkin` then runs in O(nVerts) with zero allocs.
+  m.vis.built = false
+  m.vis.nVerts = 0
+  m.vis.wOff.setLen(0); m.vis.weights.setLen(0); m.vis.tris.setLen(0)
+  if m.surfTris.len == 0: return
+
+  # Partition base surface triangles by organ groupId so subdivision never bridges distinct organs
+  var groupIds: seq[int32]
+  for tr in m.surfTris:
+    var seen = false
+    for g in groupIds:
+      if g == tr.groupId: (seen = true; break)
+    if not seen: groupIds.add(tr.groupId)
+
+  var allW: seq[seq[SkinWeight]]
+  for g in groupIds:
+    var localMap = initTable[int32, int32]()
+    var gWeights: seq[seq[SkinWeight]]
+    var gTris: seq[array[3, int32]]
+    var hasFixed = false
+    for tr in m.surfTris:
+      if tr.groupId != g: continue
+      var lt: array[3, int32]
+      for k in 0..2:
+        let fv = tr.idx[k]
+        if m.invMass[fv] <= 0.0: hasFixed = true
+        if fv notin localMap:
+          let lv = int32(gWeights.len)
+          localMap[fv] = lv
+          gWeights.add(@[SkinWeight(femIdx: fv, w: 1.0'f32)])
+        lt[k] = localMap[fv]
+      gTris.add(lt)
+
+    # Free curved focal organs (gallbladder, appendix, sac, bowel) get 2 levels if compact;
+    # anchored beds/walls get 1 smooth level so runtime stays >120 FPS on 4-cam CPU rendering.
+    var levels =
+      if int(g) >= 0 and int(g) < maxGroupLevels.len: maxGroupLevels[int(g)]
+      elif (not hasFixed) and gTris.len <= 108: 2
+      else: 1
+    let smoothFactor = if hasFixed: 0.72'f32 else: 0.82'f32
+    for _ in 0 ..< levels:
+      (gWeights, gTris) = loopSubdivideOnce(gWeights, gTris, evenSmooth = smoothFactor)
+
+    let baseIdx = int32(allW.len)
+    for wv in gWeights:
+      allW.add(wv)
+    for tr in gTris:
+      m.vis.tris.add(VisTri(idx: [baseIdx + tr[0], baseIdx + tr[1], baseIdx + tr[2]], groupId: g))
+
+  m.vis.nVerts = allW.len
+  m.vis.wOff.setLen(allW.len + 1)
+  var cursor = 0'i32
+  for i, wv in allW:
+    m.vis.wOff[i] = cursor
+    for sw in wv:
+      m.vis.weights.add(sw)
+      inc cursor
+  m.vis.wOff[allW.len] = cursor
+  m.vis.pos.setLen(allW.len)
+  m.vis.restPos.setLen(allW.len)
+  m.vis.bloodStain.setLen(allW.len)
+  m.vis.bileStain.setLen(allW.len)
+  m.vis.built = true
+
+proc updateVisualSkin*(m: var FemMesh) =
+  ## Evaluates smooth Loop-subdivided visual vertices, rest coordinates, and tissue stains (zero allocs).
+  if not m.vis.built:
+    m.buildVisualSkin()
+    if not m.vis.built: return
+  let hasBlood = m.bloodStain.len == m.pos.len
+  let hasBile = m.bileStain.len == m.pos.len
+  for k in 0 ..< m.vis.nVerts:
+    var p = Vec3Zero
+    var rp = Vec3Zero
+    var bs = 0.0'f32
+    var bi = 0.0'f32
+    for j in m.vis.wOff[k] ..< m.vis.wOff[k + 1]:
+      let sw = m.vis.weights[j]
+      let fi = sw.femIdx
+      let w = float64(sw.w)
+      p += m.pos[fi] * w
+      rp += m.restPos[fi] * w
+      if hasBlood: bs += m.bloodStain[fi] * sw.w
+      if hasBile: bi += m.bileStain[fi] * sw.w
+    m.vis.pos[k] = p
+    m.vis.restPos[k] = rp
+    m.vis.bloodStain[k] = bs
+    m.vis.bileStain[k] = bi
+
 template applyTetGradient(m: var FemMesh, i0, i1, i2, i3: int32, w0, w1, w2, w3: float64,
                           G: Mat3, C, alpha: float64) =
   let g1 = G.c0; let g2 = G.c1; let g3 = G.c2; let g0 = -(g1 + g2 + g3)
@@ -162,3 +392,25 @@ proc solveNeoHookean*(m: var FemMesh, invH2: float64) =
       let F = mat3(m.pos[i1] - p0, m.pos[i2] - p0, m.pos[i3] - p0) * t.dmInv
       let G = mat3(cross(F.c1, F.c2), cross(F.c2, F.c0), cross(F.c0, F.c1)) * t.dmInvT
       applyTetGradient(m, i0, i1, i2, i3, w0, w1, w2, w3, G, F.det() - t.gamma, invH2 / (t.lam * t.restVol))
+
+proc depositFemStain*(
+  fem: var FemMesh, p: Vec3, radius: float64, amount: float32, isBile = false,
+) =
+  ## Deposits persistent wet blood or bile stain onto nearby FEM vertices.
+  if amount <= 0.0'f32 or fem.pos.len == 0: return
+  let r2 = radius * radius
+  let invR = 1.0 / max(radius, 1e-6)
+  if isBile:
+    if fem.bileStain.len != fem.pos.len: return
+    for i in 0 ..< fem.pos.len:
+      let d2 = norm2(fem.pos[i] - p)
+      if d2 < r2:
+        let f = float32(1.0 - sqrt(d2) * invR)
+        fem.bileStain[i] = min(1.0'f32, fem.bileStain[i] + amount * f * f)
+  else:
+    if fem.bloodStain.len != fem.pos.len: return
+    for i in 0 ..< fem.pos.len:
+      let d2 = norm2(fem.pos[i] - p)
+      if d2 < r2:
+        let f = float32(1.0 - sqrt(d2) * invR)
+        fem.bloodStain[i] = min(1.0'f32, fem.bloodStain[i] + amount * f * f)

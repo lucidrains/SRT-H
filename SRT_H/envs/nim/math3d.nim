@@ -105,6 +105,32 @@ func qAngularVel*(qCurr, qPrev: Quat, invDt: float64): Vec3 =
   let s = if dq.w >= 0.0: 2.0 * invDt else: -2.0 * invDt
   vec3(dq.x * s, dq.y * s, dq.z * s)
 
+func mat3ToQuat*(m: Mat3): Quat =
+  ## Converts a right-handed orthonormal column-major Mat3 to a unit Quat (xyzw).
+  let
+    m00 = m.c0.x
+    m01 = m.c1.x
+    m02 = m.c2.x
+    m10 = m.c0.y
+    m11 = m.c1.y
+    m12 = m.c2.y
+    m20 = m.c0.z
+    m21 = m.c1.z
+    m22 = m.c2.z
+    tr = m00 + m11 + m22
+  if tr > 0.0:
+    let s = 2.0 * sqrt(tr + 1.0)
+    return qNorm(Quat(x: (m21 - m12) / s, y: (m02 - m20) / s, z: (m10 - m01) / s, w: 0.25 * s))
+  elif m00 > m11 and m00 > m22:
+    let s = 2.0 * sqrt(max(1e-18, 1.0 + m00 - m11 - m22))
+    return qNorm(Quat(x: 0.25 * s, y: (m01 + m10) / s, z: (m02 + m20) / s, w: (m21 - m12) / s))
+  elif m11 > m22:
+    let s = 2.0 * sqrt(max(1e-18, 1.0 + m11 - m00 - m22))
+    return qNorm(Quat(x: (m01 + m10) / s, y: 0.25 * s, z: (m12 + m21) / s, w: (m02 - m20) / s))
+  else:
+    let s = 2.0 * sqrt(max(1e-18, 1.0 + m22 - m00 - m11))
+    return qNorm(Quat(x: (m02 + m20) / s, y: (m12 + m21) / s, z: 0.25 * s, w: (m10 - m01) / s))
+
 func mat3*(c0, c1, c2: Vec3): Mat3 = Mat3(c0: c0, c1: c1, c2: c2)
 func `*`*(m: Mat3, v: Vec3): Vec3 = m.c0 * v.x + m.c1 * v.y + m.c2 * v.z
 func `*`*(a, b: Mat3): Mat3 = mat3(a * b.c0, a * b.c1, a * b.c2)

@@ -14,7 +14,7 @@ default:
 
 # typecheck all nim physics modules
 check-nim:
-    for mod in math3d fem contact cloth render chole_core append_core hernia_core ventral_core suture_core; do \
+    for mod in math3d fem contact cloth dvrk optics cavity fascia render chole_core append_core hernia_core ventral_core suture_core; do \
         nim check --hints:off "{{nim_dir}}/${mod}.nim"; \
     done
 

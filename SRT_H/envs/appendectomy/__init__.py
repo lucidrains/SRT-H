@@ -1,4 +1,8 @@
 from SRT_H.envs.appendectomy.engine import (
+    APPEND_VARIANT_CLASSIC,
+    APPEND_VARIANT_NAMES,
+    APPEND_VARIANT_PELVIC,
+    APPEND_VARIANT_RETROCECAL,
     AppendConfig,
     AppendSim,
     TOOL_CAUTERY,
@@ -6,6 +10,7 @@ from SRT_H.envs.appendectomy.engine import (
     TOOL_ENDOLOOP,
     TOOL_NAMES,
     TOOL_SCISSORS,
+    VALID_APPEND_VARIANTS,
 )
 from SRT_H.envs.appendectomy.env import (
     APPEND_CORRECTIVE_COMMANDS,
@@ -26,6 +31,10 @@ from SRT_H.envs.appendectomy.teachers import (
 __all__ = [
     'APPEND_CORRECTIVE_COMMANDS',
     'APPEND_PHASES',
+    'APPEND_VARIANT_CLASSIC',
+    'APPEND_VARIANT_NAMES',
+    'APPEND_VARIANT_PELVIC',
+    'APPEND_VARIANT_RETROCECAL',
     'AppendConfig',
     'AppendDemo',
     'AppendSim',
@@ -36,6 +45,7 @@ __all__ = [
     'TOOL_ENDOLOOP',
     'TOOL_NAMES',
     'TOOL_SCISSORS',
+    'VALID_APPEND_VARIANTS',
     'append_expert_action',
     'collect_append_demo',
     'default_append_cameras',

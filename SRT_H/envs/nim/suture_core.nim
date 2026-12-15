@@ -4,7 +4,7 @@
 
 import std/[algorithm, math, sequtils]
 import nimpy
-import ./[math3d, fem, contact, render]
+import ./[math3d, fem, contact, dvrk, optics, render]
 
 type
   GraspKind = enum
@@ -29,8 +29,8 @@ type
     isEntry, isExit, torn, active: bool
 
   NeedleDriver = object
-    pos, prevPos: Vec3
-    quat, prevQuat: Quat
+    pos, prevPos, targetPos: Vec3
+    quat, prevQuat, targetQuat: Quat
     cmdJawAngle, jawAngle, prevJawAngle, shaftRadius, shaftLength, jawLength: float64
     graspKind: GraspKind
     graspIdx: int
@@ -40,6 +40,7 @@ type
     tissueGrasp: PinchGrasp
     graspExclVerts: seq[int32]
     lastGeom: JawGeometry
+    arm: DvrkArm
     force, torque: Vec3
     pinchForce: float64
 
@@ -83,6 +84,7 @@ type
     tipContactForce, maxTissueStress: float64
     punctureEvents, exitEvents, tearEvents, tunnelWarnings, toolCollisions: int
     drivers: array[2, NeedleDriver]
+    armConfigured: array[2, bool]
     driversEnabled: bool
     hashGrid: SpatialHash
     pairKeys: seq[uint64]
@@ -91,7 +93,10 @@ type
     cylLamT: seq[Vec3]
     drvLamN: array[2, seq[float64]]
     drvLamT: array[2, seq[Vec3]]
+    drvJawLamN: array[2, seq[float64]]
+    drvJawLamT: array[2, seq[Vec3]]
     simTime: float64
+    optics: OpticsParams
     fb: FrameBuffer
 
 func defaultParams(): SimParams =
@@ -118,19 +123,23 @@ func driverGeom(d: NeedleDriver, jawNow, prevJawNow: float64): JawGeometry {.inl
   buildJawGeometry(
     d.pos, d.prevPos, d.quat, d.prevQuat, jawNow, prevJawNow,
     profileNeedleDriver(d.jawLength, d.shaftLength), openAxisLocal = DriverOpenAxis,
+    shaftDir = d.arm.shaftDir, prevShaftDir = d.arm.prevShaftDir,
   )
 
 func driverGeom(d: NeedleDriver): JawGeometry {.inline.} =
   d.driverGeom(d.jawAngle, d.prevJawAngle)
 
-func defaultDriver(): NeedleDriver =
+func defaultDriver(armIdx = 0): NeedleDriver =
   let p = vec3(0.0, 0.0, 0.05)
+  let rcm = if armIdx == 0: vec3(-0.045, -0.065, 0.115) else: vec3(0.075, -0.065, 0.085)
   var d = NeedleDriver(
-    pos: p, prevPos: p, quat: QuatId, prevQuat: QuatId,
+    pos: p, prevPos: p, targetPos: p, quat: QuatId, prevQuat: QuatId, targetQuat: QuatId,
     cmdJawAngle: 1.0, jawAngle: 1.0, prevJawAngle: 1.0,
     shaftRadius: 0.0022, shaftLength: 0.08, jawLength: 0.012,
     graspIdx: -1, graspRelQuat: QuatId,
+    arm: initDvrkArm(rcm, p - rcm, rcmEnabled = true, rngSeed = uint32(6001 + 1000 * armIdx)),
   )
+  d.arm.resetDvrkInstant(p, QuatId, 1.0)
   d.lastGeom = d.driverGeom()
   d.tissueGrasp.resetPinchGrasp(1.0)
   d
@@ -167,9 +176,9 @@ proc applyPositionalImpulse(n: var CurvedNeedle, worldP, impulse: Vec3) =
   n.quat = qApplyWorldDtheta(n.quat, qRot(n.quat, dt))
 
 func tipWorld(d: NeedleDriver): Vec3 = d.pos + qRot(d.quat, vec3(0.0, 0.0, d.jawLength))
-func shaftBackWorld(d: NeedleDriver): Vec3 = d.pos + qRot(d.quat, vec3(0.0, 0.0, -d.shaftLength))
+func shaftBackWorld(d: NeedleDriver): Vec3 = d.pos - d.arm.shaftDir * d.shaftLength
 func prevTipWorld(d: NeedleDriver): Vec3 = d.prevPos + qRot(d.prevQuat, vec3(0.0, 0.0, d.jawLength))
-func prevShaftBackWorld(d: NeedleDriver): Vec3 = d.prevPos + qRot(d.prevQuat, vec3(0.0, 0.0, -d.shaftLength))
+func prevShaftBackWorld(d: NeedleDriver): Vec3 = d.prevPos - d.arm.prevShaftDir * d.shaftLength
 {.pop.}
 
 # world builders
@@ -187,8 +196,18 @@ proc clearAll(w: SutureWorld) =
   w.lastTipTet = [-1, -1]; w.lipReenterCooldown = [0.0, 0.0]
   w.tipContactForce = 0.0; w.maxTissueStress = 0.0
   w.punctureEvents = 0; w.exitEvents = 0; w.tearEvents = 0; w.tunnelWarnings = 0; w.toolCollisions = 0
-  w.drivers = [defaultDriver(), defaultDriver()]; w.driversEnabled = false
+  for a in 0..1:
+    let savedParams = w.drivers[a].arm.params
+    let savedSeed = w.drivers[a].arm.rngState
+    let keepCfg = w.armConfigured[a]
+    w.drivers[a] = defaultDriver(a)
+    if keepCfg:
+      w.drivers[a].arm.params = savedParams
+      w.drivers[a].arm.rngState = savedSeed
+      w.drivers[a].arm.updatePortBasis()
+  w.driversEnabled = false
   w.simTime = 0.0
+  w.fb.opticsScratch.resetOpticsRuntime()
 
 proc initSutureImpl(w: SutureWorld, ptsFlat: openArray[float64]) =
   let nPts = ptsFlat.len div 3
@@ -316,7 +335,7 @@ proc attemptDriverGrasp(w: SutureWorld, armId: int) =
   for i in 0 ..< w.numNodes:
     if w.invMass[i] <= 0.0: continue
     if w.drivers[other].graspKind == gkSuture and abs(w.drivers[other].graspIdx - i) <= 1: continue
-    let (inMouth, _, _, _) = pointInJawAperture(g, w.pos[i], w.params.sutureRadius, padX = 0.0018, padY = 0.0018, padZ = 0.0018)
+    let (inMouth, _, _, _) = pointInJawAperture(g, w.pos[i], w.params.sutureRadius, padX = 0.0014, padY = 0.0014, padZ = 0.0008)
     let d2 = norm2(w.pos[i] - tip)
     if (inMouth or d2 < graspR2) and d2 < bestD2: (bestD2 = d2; bestNode = i)
   if bestNode >= 0:
@@ -769,8 +788,11 @@ proc substep(w: SutureWorld, h, invH2: float64, frameClash: var bool) =
     zeroMem(addr w.cylLamT[0], nSeg * sizeof(Vec3))
     for a in 0..1:
       w.drvLamN[a].setLen(nSeg); w.drvLamT[a].setLen(nSeg)
+      w.drvJawLamN[a].setLen(nSeg); w.drvJawLamT[a].setLen(nSeg)
       zeroMem(addr w.drvLamN[a][0], nSeg * sizeof(float64))
       zeroMem(addr w.drvLamT[a][0], nSeg * sizeof(Vec3))
+      zeroMem(addr w.drvJawLamN[a][0], nSeg * sizeof(float64))
+      zeroMem(addr w.drvJawLamT[a][0], nSeg * sizeof(Vec3))
 
   for anc in w.anchors.mitems:
     if anc.active: anc.prevS = anc.s
@@ -782,13 +804,21 @@ proc substep(w: SutureWorld, h, invH2: float64, frameClash: var bool) =
   if w.driversEnabled:
     for a in 0..1:
       template d: NeedleDriver = w.drivers[a]
+      let effJaw = d.arm.trueJaw
+      let cmdJawDelayed = if d.arm.params.rcmEnabled: d.arm.qCmd[6] else: d.arm.cartCmdJaw
       let prof = profileNeedleDriver(d.jawLength, d.shaftLength)
+      if effJaw > 0.45 and cmdJawDelayed > 0.45:
+        if d.graspKind != gkNone: (d.graspKind = gkNone; d.graspIdx = -1)
+        d.tissueGrasp.releasePinchGrasp(effJaw)
+        d.tissueGrasp.wasOpenBeforeClose = true
+      elif effJaw < 0.25 and d.graspKind == gkNone:
+        w.attemptDriverGrasp(a)
       if d.graspKind == gkTissue and d.tissueGrasp.active:
-        d.tissueGrasp.beginSubstepPinchGrasp(d.cmdJawAngle, prof)
+        d.tissueGrasp.beginSubstepPinchGrasp(effJaw, prof)
         d.jawAngle = d.tissueGrasp.actualJawAngle
         d.tissueGrasp.collectGraspedVerts(d.graspExclVerts)
       else:
-        d.jawAngle = d.cmdJawAngle
+        d.jawAngle = effJaw
         d.graspExclVerts.setLen(0)
       geoms[a] = d.driverGeom()
 
@@ -809,16 +839,34 @@ proc substep(w: SutureWorld, h, invH2: float64, frameClash: var bool) =
       for a in 0..1:
         let d = w.drivers[a]
         let excl = if d.graspKind == gkSuture: d.graspIdx else: -1
-        w.projectSutureAgainstCapsule(
-          d.shaftBackWorld(), d.tipWorld(), d.prevShaftBackWorld(), d.prevTipWorld(),
-          d.shaftRadius, w.params.toolMuS, w.params.toolMuD, excl, w.drvLamN[a], w.drvLamT[a],
-        )
+        if d.arm.wristBendRad < 0.10:
+          # Straight/nearly straight wrist: single seamless barrel capsule (zero seam during knot draw-through)
+          w.projectSutureAgainstCapsule(
+            d.shaftBackWorld(), d.tipWorld(), d.prevShaftBackWorld(), d.prevTipWorld(),
+            d.shaftRadius, w.params.toolMuS, w.params.toolMuD, excl, w.drvLamN[a], w.drvLamT[a],
+          )
+        else:
+          # Articulated EndoWrist: trocar cannula shaft + non-overlapping distal jaw barrel
+          let jStart = d.pos + qAxisZ(d.quat) * d.shaftRadius
+          let pJStart = d.prevPos + qAxisZ(d.prevQuat) * d.shaftRadius
+          w.projectSutureAgainstCapsule(
+            d.shaftBackWorld(), d.pos, d.prevShaftBackWorld(), d.prevPos,
+            d.shaftRadius, w.params.toolMuS, w.params.toolMuD, excl, w.drvLamN[a], w.drvLamT[a],
+          )
+          w.projectSutureAgainstCapsule(
+            jStart, d.tipWorld(), pJStart, d.prevTipWorld(),
+            d.shaftRadius, w.params.toolMuS, w.params.toolMuD, excl, w.drvJawLamN[a], w.drvJawLamT[a],
+          )
         if iter == w.params.solverIters - 1 and w.fem.surfTris.len > 0:
           solveJawFemContact(w.fem, geoms[a], invH2, d.graspExclVerts, subRep[a])
       if iter == w.params.solverIters - 1:
+        let preClash0 = w.drivers[0].pos
+        let preClash1 = w.drivers[1].pos
         let clashPen = solveToolToolContact(geoms[0], geoms[1], w.drivers[0].pos, w.drivers[1].pos, subRep[0], subRep[1])
-        if clashPen > 0.0003:
-          frameClash = true
+        if clashPen > 0.0:
+          if clashPen > 0.0003: frameClash = true
+          w.drivers[0].arm.applyClashShift(w.drivers[0].pos - preClash0)
+          w.drivers[1].arm.applyClashShift(w.drivers[1].pos - preClash1)
           for a in 0..1:
             geoms[a] = w.drivers[a].driverGeom()
     w.solveSutureTissueAndFloor(iter == w.params.solverIters - 1)
@@ -832,7 +880,7 @@ proc substep(w: SutureWorld, h, invH2: float64, frameClash: var bool) =
       template d: NeedleDriver = w.drivers[a]
       if d.graspKind == gkTissue and d.tissueGrasp.active:
         d.tissueGrasp.finalizeSubstepPinchGrasp(
-          w.fem, geoms[a], d.cmdJawAngle, invH2, subGraspF[a],
+          w.fem, geoms[a], d.arm.trueJaw, invH2, subGraspF[a],
           w.params.tissueTearForce, subRep[a], w.maxTissueStress, w.tearEvents,
         )
         d.jawAngle = d.tissueGrasp.actualJawAngle
@@ -863,27 +911,29 @@ proc stepOnce(w: SutureWorld) =
     w.drivers[a].force = Vec3Zero; w.drivers[a].torque = Vec3Zero; w.drivers[a].pinchForce = 0.0
   for anc in w.anchors.mitems: (anc.lateralForce = 0.0; anc.axialForce = 0.0)
 
-  let drvP0 = [w.drivers[0].prevPos, w.drivers[1].prevPos]
-  let drvP1 = [w.drivers[0].pos, w.drivers[1].pos]
-  let drvQ0 = [w.drivers[0].prevQuat, w.drivers[1].prevQuat]
-  let drvQ1 = [w.drivers[0].quat, w.drivers[1].quat]
+  if w.driversEnabled:
+    for a in 0..1:
+      template d: NeedleDriver = w.drivers[a]
+      d.arm.beginFrameDvrk(d.targetPos, d.targetQuat, d.cmdJawAngle)
 
   var frameClash = false
   for sub in 0 ..< S:
     let f = float64(sub + 1) / float64(S)
-    for a in 0..1:
-      w.drivers[a].prevPos = w.drivers[a].pos; w.drivers[a].prevQuat = w.drivers[a].quat
-      w.drivers[a].prevJawAngle = w.drivers[a].jawAngle
-      w.drivers[a].pos = drvP0[a] * (1.0 - f) + drvP1[a] * f
-      w.drivers[a].quat = qNlerp(drvQ0[a], drvQ1[a], f)
+    if w.driversEnabled:
+      for a in 0..1:
+        template d: NeedleDriver = w.drivers[a]
+        d.prevPos = d.pos; d.prevQuat = d.quat; d.prevJawAngle = d.jawAngle
+        d.arm.stepDvrkSubstep(h, f)
+        d.pos = d.arm.truePos; d.quat = d.arm.trueQuat
     w.substep(h, invH2, frameClash)
   if frameClash: inc w.toolCollisions
 
   let invS = 1.0 / float64(S)
-  for a in 0..1:
-    w.drivers[a].prevPos = drvP1[a]; w.drivers[a].prevQuat = drvQ1[a]
-    w.drivers[a].pos = drvP1[a]; w.drivers[a].quat = drvQ1[a]
-    w.drivers[a].force *= invS; w.drivers[a].torque *= invS; w.drivers[a].pinchForce *= invS
+  if w.driversEnabled:
+    for a in 0..1:
+      template d: NeedleDriver = w.drivers[a]
+      d.force *= invS; d.torque *= invS; d.pinchForce *= invS
+      d.arm.feedbackDvrkWrench(d.force, d.torque, w.params.dt)
   w.simTime += w.params.dt
 
 # Python exports via nimpy
@@ -894,11 +944,28 @@ proc create_world(): int {.exportpy.} =
   allocHandle(SutureWorld(
     params: defaultParams(), needle: defaultNeedle(),
     cylinder: RigidCylinder(radius: 0.005, muS: 0.35, muD: 0.30),
-    lastTipTet: [-1, -1], drivers: [defaultDriver(), defaultDriver()],
+    lastTipTet: [-1, -1], drivers: [defaultDriver(0), defaultDriver(1)],
+    optics: defaultOpticsParams(),
   ))
 
 proc destroy_world(h: int) {.exportpy.} = releaseHandle(h)
 proc clear_world(h: int) {.exportpy.} = worlds[h].clearAll()
+
+proc set_optics_config(h: int, enabled: bool, rngSeed: int, cfg: openArray[float64]) {.exportpy.} =
+  let w = worlds[h]
+  w.optics.applyOpticsConfig(enabled, rngSeed, cfg)
+  w.fb.opticsScratch.resetOpticsRuntime()
+
+proc set_arm_config(
+  h, arm: int, rcmEnabled: bool, latencySteps, rngSeed: int, cfg: openArray[float64],
+) {.exportpy.} =
+  let w = worlds[h]
+  if arm < 0 or arm > 1: return
+  w.drivers[arm].arm.applyDvrkConfig(rcmEnabled, latencySteps, rngSeed, cfg)
+  w.armConfigured[arm] = true
+
+proc get_arm_state(h, arm: int): array[DvrkStateLen, float64] {.exportpy.} =
+  packDvrkState(worlds[h].drivers[arm].arm)
 
 proc set_params(
   h: int, dt: float64, substeps, solverIters: int,
@@ -954,14 +1021,22 @@ proc set_driver(h, arm: int, px, py, pz, qx, qy, qz, qw, jawOpen: float64) {.exp
   if arm < 0 or arm > 1: return
   w.driversEnabled = true
   template d: NeedleDriver = w.drivers[arm]
-  d.pos = vec3(px, py, pz); d.quat = qNorm(Quat(x: qx, y: qy, z: qz, w: qw))
+  d.targetPos = vec3(px, py, pz)
+  d.targetQuat = qNorm(Quat(x: qx, y: qy, z: qz, w: qw))
   d.cmdJawAngle = clamp(jawOpen, 0.0, 1.0)
-  d.jawAngle = if d.graspKind == gkTissue and d.tissueGrasp.active: d.tissueGrasp.actualJawAngle else: d.cmdJawAngle
-  if d.cmdJawAngle > 0.45:
-    if d.graspKind != gkNone: (d.graspKind = gkNone; d.graspIdx = -1)
-    d.tissueGrasp.releasePinchGrasp(d.cmdJawAngle)
-    d.tissueGrasp.wasOpenBeforeClose = true
-  if d.cmdJawAngle < 0.25 and d.graspKind == gkNone: w.attemptDriverGrasp(arm)
+  let immediate =
+    d.arm.params.latencySteps == 0 and d.arm.params.jawBacklash <= 1e-6 and d.arm.params.servoTauS <= 1e-6
+  if immediate:
+    d.arm.snapJaw(d.cmdJawAngle)
+    if d.cmdJawAngle > 0.45:
+      if d.graspKind != gkNone: (d.graspKind = gkNone; d.graspIdx = -1)
+      d.tissueGrasp.releasePinchGrasp(d.cmdJawAngle)
+      d.tissueGrasp.wasOpenBeforeClose = true
+    if d.cmdJawAngle < 0.25 and d.graspKind == gkNone:
+      let savedPos = d.pos; let savedQuat = d.quat
+      d.pos = d.targetPos; d.quat = d.targetQuat
+      w.attemptDriverGrasp(arm)
+      d.pos = savedPos; d.quat = savedQuat
 
 proc set_driver_instant(h, arm: int, px, py, pz, qx, qy, qz, qw, jawOpen: float64) {.exportpy.} =
   let w = worlds[h]
@@ -970,9 +1045,16 @@ proc set_driver_instant(h, arm: int, px, py, pz, qx, qy, qz, qw, jawOpen: float6
   template d: NeedleDriver = w.drivers[arm]
   let p = vec3(px, py, pz); let q = qNorm(Quat(x: qx, y: qy, z: qz, w: qw))
   let j = clamp(jawOpen, 0.0, 1.0)
-  d.pos = p; d.prevPos = p; d.quat = q; d.prevQuat = q
-  d.cmdJawAngle = j; d.jawAngle = j; d.prevJawAngle = j
-  d.tissueGrasp.resetPinchGrasp(j)
+  if not w.armConfigured[arm]:
+    let zAx = qAxisZ(q)
+    d.arm.params.rcmPos = p - zAx * 0.095
+    d.arm.params.portAxis = zAx
+    d.arm.updatePortBasis()
+  d.arm.resetDvrkInstant(p, q, j)
+  d.pos = d.arm.truePos; d.prevPos = d.arm.truePos; d.targetPos = d.arm.truePos
+  d.quat = d.arm.trueQuat; d.prevQuat = d.arm.trueQuat; d.targetQuat = d.arm.trueQuat
+  d.cmdJawAngle = d.arm.trueJaw; d.jawAngle = d.arm.trueJaw; d.prevJawAngle = d.arm.trueJaw
+  d.tissueGrasp.resetPinchGrasp(d.arm.trueJaw)
   d.lastGeom = d.driverGeom()
 
 proc attach_driver_needle(h, arm: int, sFrac: float64) {.exportpy.} =
@@ -980,6 +1062,7 @@ proc attach_driver_needle(h, arm: int, sFrac: float64) {.exportpy.} =
   if not w.needle.enabled or arm < 0 or arm > 1: return
   w.driversEnabled = true
   template d: NeedleDriver = w.drivers[arm]
+  d.arm.resetDvrkInstant(d.pos, d.quat, 0.0)
   d.cmdJawAngle = 0.0; d.jawAngle = 0.0; d.prevJawAngle = 0.0; d.graspKind = gkNeedle
   d.graspS = clamp(sFrac, 0.0, 1.0) * w.needle.length()
   d.graspLocalPos = vec3(0.0, 0.0, d.jawLength)
@@ -1056,7 +1139,7 @@ proc get_telemetry(h: int): array[11, float64] {.exportpy.} =
 
 # Native Z-buffered endoscopic rendering
 
-proc renderSutureFrame(w: SutureWorld, cam: CamParams, showAnchors, showGrid: bool) =
+proc renderSutureFrame(w: SutureWorld, cam: CamParams, showAnchors, showGrid: bool, warpDepthSeg = false) =
   w.fb.ensureSize(cam.width, cam.height)
   w.fb.clearBackdrop(rgb(20, 24, 34), vignetteScale = 0.56'f32, cavityTexture = false)
 
@@ -1142,13 +1225,15 @@ proc renderSutureFrame(w: SutureWorld, cam: CamParams, showAnchors, showGrid: bo
       let segId = if a == 0: SegToolLeft else: SegToolRight
       w.fb.drawInstrument(cam, d.lastGeom, collarCol, jawCol, segId, warmEnv = false)
 
+  w.fb.applyOptics(cam, w.optics, warmCavity = false, warpDepthSeg = warpDepthSeg)
+
 proc render_camera(
   h: int, ex, ey, ez, tx, ty, tz, ux, uy, uz, fovDeg: float64,
   width, height: int, showAnchors, showGrid, includeDepthSeg: bool,
 ): (seq[byte], seq[byte], seq[byte]) {.exportpy.} =
   let w = worlds[h]
   let cam = makeCam(vec3(ex, ey, ez), vec3(tx, ty, tz), vec3(ux, uy, uz), fovDeg, width, height)
-  w.renderSutureFrame(cam, showAnchors, showGrid)
+  w.renderSutureFrame(cam, showAnchors, showGrid, warpDepthSeg = includeDepthSeg)
   if includeDepthSeg:
     (w.fb.rgb, w.fb.packDepthBytes(), w.fb.seg)
   else:
@@ -1162,6 +1247,6 @@ proc render_cameras(
   var outRgb, outDepth, outSeg: seq[byte]
   for k in 0 ..< nCams:
     let cam = parseCamSpec(camSpecs, k * 10, width, height)
-    w.renderSutureFrame(cam, showAnchors, showGrid)
+    w.renderSutureFrame(cam, showAnchors, showGrid, warpDepthSeg = includeDepthSeg)
     w.fb.appendFrame(includeDepthSeg, outRgb, outDepth, outSeg)
   (outRgb, outDepth, outSeg)

@@ -111,7 +111,41 @@ def wrist_camera(
     fov_deg: float = 56.0,
     back_dist: float = 0.024,
     offset: tuple[float, float, float] = (0.0, -0.016, 0.011),
+    radial_up: float = 0.0110,
+    look_ahead: float = 0.012,
+    mount: str = 'cannula',
+    calib_jitter: dict[str, np.ndarray] | None = None,
 ) -> CameraSpec:
+    """Rigid cannula-mounted wrist camera looking past the EndoWrist clevis onto the articulating jaws.
+
+    When `inst` provides `cannula_quat` and `shaft_dir` (and `mount == 'cannula'`), the camera is
+    fixed in the zero-roll trocar cannula frame: the shaft stays anchored at the bottom of the image
+    while distal wrist pitch/yaw/roll visibly swings the jaws inside the field of view (matching dVRK SRT-H).
+    """
+    clevis = np.asarray(inst['pos'], dtype = np.float64)
+    if mount == 'cannula' and 'cannula_quat' in inst and 'shaft_dir' in inst:
+        from SRT_H.envs.common.math3d import quat_to_rotmat
+
+        R_can = quat_to_rotmat(inst['cannula_quat'])
+        s_dir = R_can[:, 2]
+        can_up = R_can[:, 1]
+        local_eye = np.array([0.0, float(radial_up), -float(back_dist)], dtype = np.float64)
+        local_tgt = np.array([0.0, 0.0, float(look_ahead)], dtype = np.float64)
+        if exists(calib_jitter):
+            jp = np.asarray(calib_jitter.get('pos', np.zeros(3)), dtype = np.float64)
+            jr = np.asarray(calib_jitter.get('rot', np.zeros(3)), dtype = np.float64)
+            local_eye = local_eye + jp
+            ang = float(np.linalg.norm(jr))
+            if ang > 1e-8:
+                from SRT_H.envs.common.math3d import quat_from_axis_angle, quat_rotate
+                q_j = quat_from_axis_angle(jr / ang, ang)
+                look_vec = quat_rotate(q_j, local_tgt - local_eye)
+                local_tgt = local_eye + look_vec
+                can_up = R_can @ quat_rotate(q_j, np.array([0.0, 1.0, 0.0]))
+        eye = clevis + R_can @ local_eye
+        target = clevis + R_can @ local_tgt
+        return CameraSpec(eye, target, up = can_up, fov_deg = fov_deg, width = width, height = height, name = name)
+
     tip = np.asarray(inst['tip'], dtype = np.float64)
     back = np.asarray(inst.get('back', inst['pos']), dtype = np.float64)
     axis = tip - back

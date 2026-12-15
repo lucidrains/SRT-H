@@ -34,15 +34,23 @@ def _freeze(module: Module) -> Module:
     return module
 
 def _extract_pixel_proprio_tactile(env) -> tuple[np.ndarray, np.ndarray]:
-    d0, d1 = env.sim.instrument_state(0), env.sim.instrument_state(1)
+    if hasattr(env.sim, 'instrument_state'):
+        d0, d1 = env.sim.instrument_state(0), env.sim.instrument_state(1)
+    else:
+        d0, d1 = env.sim.driver_state(0), env.sim.driver_state(1)
     n_tools = int(getattr(env, 'num_right_tools', 0))
     tool_oh = None
     if hasattr(env, '_right_tool') and n_tools > 0:
         tool_oh = np.zeros(n_tools, dtype = np.float64)
         tool_oh[min(n_tools - 1, max(0, int(env._right_tool)))] = 1.0
     jaws = env._inst_jaw if hasattr(env, '_inst_jaw') else env._driver_jaw
-    joint = build_proprio_joint(d0, d1, jaws[0], jaws[1], tool_oh)
-    tactile = build_sensor_tactile(d0, d1, env.sim.jaw_state(0), env.sim.jaw_state(1))
+    arm_cfg = getattr(env, 'arm_config', None)
+    use_meas = bool(getattr(arm_cfg, 'uses_measured_proprio', False))
+    joint = build_proprio_joint(d0, d1, jaws[0], jaws[1], tool_oh, use_measured = use_meas)
+    tactile = build_sensor_tactile(
+        d0, d1, env.sim.jaw_state(0), env.sim.jaw_state(1),
+        sensor_model = getattr(env, '_tactile_sensor', None),
+    )
     return joint, tactile
 
 def _action_dim_weights(

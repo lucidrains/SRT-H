@@ -7,7 +7,7 @@ from typing import Sequence
 
 import numpy as np
 
-from SRT_H.envs.common import CameraSpec, quat_normalize, render_nim_camera, render_nim_cameras, unpack_jaw_state
+from SRT_H.envs.common import CameraSpec, quat_normalize, render_nim_camera, render_nim_cameras, unpack_arm_state, unpack_jaw_state
 
 _CORE = None
 
@@ -125,6 +125,15 @@ class SutureSim:
             int(nx), int(ny), int(nz),
         )
 
+    def set_arm_config(self, arm: int, *, rcm_enabled: bool, latency_steps: int, rng_seed: int, packed_cfg: Sequence[float]):
+        self._core.set_arm_config(self._handle, int(arm), bool(rcm_enabled), int(latency_steps), int(rng_seed), [float(x) for x in packed_cfg])
+
+    def arm_state(self, arm: int) -> dict:
+        return unpack_arm_state(self._core.get_arm_state(self._handle, int(arm)))
+
+    def set_optics_config(self, enabled: bool, rng_seed: int, packed_cfg: Sequence[float]):
+        self._core.set_optics_config(self._handle, bool(enabled), int(rng_seed), [float(x) for x in packed_cfg])
+
     def set_driver(self, arm: int, pos: np.ndarray, quat: np.ndarray, jaw_open: float):
         q = quat_normalize(quat)
         self._core.set_driver(
@@ -176,15 +185,18 @@ class SutureSim:
     def anchors(self) -> np.ndarray:
         return np.asarray(self._core.get_anchors(self._handle), dtype = np.float64).reshape(-1, 7)
 
-    def driver_state(self, arm: int) -> dict[str, np.ndarray]:
+    def driver_state(self, arm: int) -> dict:
         out = np.asarray(self._core.get_driver_state(self._handle, int(arm)), dtype = np.float64)
-        return {
+        res = {
             'pos': out[0:3].copy(),
             'quat': out[3:7].copy(),
             'tip': out[7:10].copy(),
             'force': out[10:13].copy(),
             'torque': out[13:16].copy(),
         }
+        res.update(self.arm_state(arm))
+        res['back'] = res['pos'] - res['shaft_dir'] * 0.08
+        return res
 
     def jaw_state(self, arm: int) -> dict:
         return unpack_jaw_state(*self._core.get_jaw_state(self._handle, int(arm)))

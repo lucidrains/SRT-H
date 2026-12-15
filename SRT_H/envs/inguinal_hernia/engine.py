@@ -5,7 +5,7 @@ from typing import Sequence
 
 import numpy as np
 
-from SRT_H.envs.common import CameraSpec, quat_normalize, render_nim_camera, render_nim_cameras, unpack_jaw_state
+from SRT_H.envs.common import CameraSpec, quat_normalize, render_nim_camera, render_nim_cameras, unpack_arm_state, unpack_jaw_state
 
 # helpers
 
@@ -84,6 +84,15 @@ class HerniaSim:
             float(defect_x_jitter), float(defect_z_jitter), float(sac_scale),
             int(ht_id),
         )
+
+    def set_arm_config(self, arm: int, *, rcm_enabled: bool, latency_steps: int, rng_seed: int, packed_cfg: Sequence[float]):
+        self._core.set_arm_config(self._handle, int(arm), bool(rcm_enabled), int(latency_steps), int(rng_seed), [float(x) for x in packed_cfg])
+
+    def arm_state(self, arm: int) -> dict:
+        return unpack_arm_state(self._core.get_arm_state(self._handle, int(arm)))
+
+    def set_optics_config(self, enabled: bool, rng_seed: int, packed_cfg: Sequence[float]):
+        self._core.set_optics_config(self._handle, bool(enabled), int(rng_seed), [float(x) for x in packed_cfg])
 
     def set_instrument_instant(self, arm: int, pos, quat, jaw: float, tool_mode: int = 0):
         p, q = np.asarray(pos, dtype = np.float64), quat_normalize(quat)
@@ -165,7 +174,7 @@ class HerniaSim:
     def instrument_state(self, arm: int) -> dict:
         st, flags = self._core.get_instrument(self._handle, int(arm))
         s = np.asarray(st, dtype = np.float64)
-        return {
+        out = {
             'pos': s[0:3].copy(), 'quat': s[3:7].copy(),
             'tip': s[7:10].copy(), 'back': s[10:13].copy(),
             'force': s[13:16].copy(), 'torque': s[16:19].copy(),
@@ -175,6 +184,8 @@ class HerniaSim:
             'tacker_firing': bool(flags[2]),
             'has_grasp': bool(flags[3]),
         }
+        out.update(self.arm_state(arm))
+        return out
 
     def jaw_state(self, arm: int) -> dict:
         return unpack_jaw_state(*self._core.get_jaw_state(self._handle, int(arm)))

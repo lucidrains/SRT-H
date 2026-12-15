@@ -7,7 +7,7 @@ from typing import Sequence
 
 import numpy as np
 
-from SRT_H.envs.common import CameraSpec, quat_normalize, render_nim_camera, render_nim_cameras, unpack_jaw_state
+from SRT_H.envs.common import CameraSpec, quat_normalize, render_nim_camera, render_nim_cameras, unpack_arm_state, unpack_jaw_state
 
 TOOL_DISSECTOR = 0
 TOOL_CLIP_APPLIER = 1
@@ -17,6 +17,17 @@ TOOL_NAMES = {
     TOOL_CLIP_APPLIER: 'Clip Applier',
     TOOL_SCISSORS: 'Metzenbaum Scissors',
 }
+
+CHOLE_VARIANT_CLASSIC = 0
+CHOLE_VARIANT_LOW_PARALLEL_DUCT = 1
+CHOLE_VARIANT_CATERPILLAR_ARTERY = 2
+CHOLE_VARIANT_NAMES = {
+    CHOLE_VARIANT_CLASSIC: 'classic',
+    CHOLE_VARIANT_LOW_PARALLEL_DUCT: 'low_parallel_duct',
+    CHOLE_VARIANT_CATERPILLAR_ARTERY: 'caterpillar_artery',
+}
+CHOLE_VARIANT_IDS = {name: idx for idx, name in CHOLE_VARIANT_NAMES.items()}
+VALID_CHOLE_VARIANTS = ('classic', 'low_parallel_duct', 'caterpillar_artery', 'random')
 
 _CORE = None
 
@@ -67,12 +78,27 @@ class CholeSim:
         duct_z_jitter: float = 0.0,
         artery_z_jitter: float = 0.0,
         gb_scale: float = 1.0,
+        anatomy_variant: str | int = 'classic',
     ):
+        if isinstance(anatomy_variant, str):
+            var_id = CHOLE_VARIANT_IDS.get(anatomy_variant, CHOLE_VARIANT_CLASSIC)
+        else:
+            var_id = int(anatomy_variant)
         self._core.init_anatomy(
             self._handle,
             float(offset[0]), float(offset[1]), float(offset[2]),
             float(duct_z_jitter), float(artery_z_jitter), float(gb_scale),
+            int(var_id),
         )
+
+    def set_arm_config(self, arm: int, *, rcm_enabled: bool, latency_steps: int, rng_seed: int, packed_cfg: Sequence[float]):
+        self._core.set_arm_config(self._handle, int(arm), bool(rcm_enabled), int(latency_steps), int(rng_seed), [float(x) for x in packed_cfg])
+
+    def arm_state(self, arm: int) -> dict:
+        return unpack_arm_state(self._core.get_arm_state(self._handle, int(arm)))
+
+    def set_optics_config(self, enabled: bool, rng_seed: int, packed_cfg: Sequence[float]):
+        self._core.set_optics_config(self._handle, bool(enabled), int(rng_seed), [float(x) for x in packed_cfg])
 
     def set_instrument_instant(self, arm: int, pos, quat, jaw: float, tool_mode: int = 0):
         p = np.asarray(pos, dtype = np.float64)
@@ -142,7 +168,7 @@ class CholeSim:
     def instrument_state(self, arm: int) -> dict:
         st, tool_mode, has_grasp = self._core.get_instrument(self._handle, int(arm))
         s = np.asarray(st, dtype = np.float64)
-        return {
+        out = {
             'pos': s[0:3].copy(),
             'quat': s[3:7].copy(),
             'tip': s[7:10].copy(),
@@ -153,6 +179,8 @@ class CholeSim:
             'tool_mode': int(tool_mode),
             'has_grasp': bool(has_grasp),
         }
+        out.update(self.arm_state(arm))
+        return out
 
     def jaw_state(self, arm: int) -> dict:
         return unpack_jaw_state(*self._core.get_jaw_state(self._handle, int(arm)))
@@ -192,6 +220,7 @@ class CholeSim:
             'grasp_slip_events': int(out_i[16]),
             'tool_collisions': int(out_i[17]),
             'dissect_spread_breaks': int(out_i[18]),
+            'anatomy_variant': CHOLE_VARIANT_NAMES.get(int(out_i[19]), 'classic'),
         }
 
     def render_camera(self, cam: CameraSpec, *, include_depth: bool = False, include_seg: bool = False) -> np.ndarray | dict[str, np.ndarray]:

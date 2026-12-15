@@ -27,7 +27,13 @@ Toy [Nim](https://nim-lang.org/install.html) mockup environments (`cholecystecto
 ```python
 from SRT_H.envs import make_env
 
-env = make_env('cholecystectomy', obs_mode = 'pixels', obs_image_size = (64, 64)) # also 'appendectomy', 'inguinal_hernia', 'ventral_hernia', 'suturing'
+env = make_env(
+    'cholecystectomy',          # also 'appendectomy', 'inguinal_hernia', 'ventral_hernia', 'suturing'
+    obs_mode = 'pixels',
+    obs_image_size = (64, 64),
+    arm_config = 'dvrk',        # 7-DoF PSM + EndoWrist + cannula wrist cams & endoscopic optics
+    anatomy_variant = 'random', # chole: classic | low_parallel_duct | caterpillar_artery; append: classic | retrocecal | pelvic
+)
 obs, info = env.reset(seed = 0)
 ```
 
@@ -45,6 +51,12 @@ $ python -m SRT_H.envs.ventral_hernia.eval_srt --obs_mode pixels --image_size 22
 <a href="./assets/inguinal_hernia.mp4"><img src="./assets/inguinal_hernia.webp" width="420px"></img></a>
 <a href="./assets/ventral_hernia.mp4"><img src="./assets/ventral_hernia.webp" width="420px"></img></a>
 <a href="./assets/suturing.mp4"><img src="./assets/suturing.webp" width="420px"></img></a>
+
+### Anatomical Variations & Viscoelastic Cobweb Fascia
+
+<img src="./assets/chole_anatomical_variants.png" width="845px"></img>
+<img src="./assets/append_anatomical_variants.png" width="845px"></img>
+<img src="./assets/cobweb_fascia_showcase.png" width="845px"></img>
 
 ## Citations
 

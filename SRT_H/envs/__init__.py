@@ -1,6 +1,10 @@
 from SRT_H.envs.appendectomy import (
     APPEND_CORRECTIVE_COMMANDS,
     APPEND_PHASES,
+    APPEND_VARIANT_CLASSIC,
+    APPEND_VARIANT_NAMES,
+    APPEND_VARIANT_PELVIC,
+    APPEND_VARIANT_RETROCECAL,
     AppendConfig,
     AppendDemo,
     AppendSim,
@@ -11,6 +15,7 @@ from SRT_H.envs.appendectomy import (
     TOOL_ENDOLOOP as APPEND_TOOL_ENDOLOOP,
     TOOL_NAMES as APPEND_TOOL_NAMES,
     TOOL_SCISSORS as APPEND_TOOL_SCISSORS,
+    VALID_APPEND_VARIANTS,
     append_expert_action,
     collect_append_demo,
     render_append_quad,
@@ -21,6 +26,10 @@ from SRT_H.envs.appendectomy import (
 from SRT_H.envs.cholecystectomy import (
     CHOLE_CORRECTIVE_COMMANDS,
     CHOLE_PHASES,
+    CHOLE_VARIANT_CATERPILLAR_ARTERY,
+    CHOLE_VARIANT_CLASSIC,
+    CHOLE_VARIANT_LOW_PARALLEL_DUCT,
+    CHOLE_VARIANT_NAMES,
     CholeConfig,
     CholeDemo,
     CholeSim,
@@ -30,13 +39,25 @@ from SRT_H.envs.cholecystectomy import (
     TOOL_DISSECTOR,
     TOOL_NAMES,
     TOOL_SCISSORS,
+    VALID_CHOLE_VARIANTS,
     chole_expert_action,
     collect_chole_demo,
     render_chole_quad,
     run_unsafe_cut_demo,
     srt_chole_cameras,
 )
-from SRT_H.envs.common import SEG_NAMES, SRT_CAMERA_NAMES
+from SRT_H.envs.common import (
+    ARM_CONFIG_PRESETS,
+    OPTICS_CONFIG_PRESETS,
+    SEG_NAMES,
+    SRT_CAMERA_NAMES,
+    VALID_TACTILE_MODES,
+    DvrkArmConfig,
+    OpticsConfig,
+    TactileSensorModel,
+    resolve_arm_config,
+    resolve_optics_config,
+)
 from SRT_H.envs.inguinal_hernia import (
     HERNIA_CORRECTIVE_COMMANDS,
     HERNIA_DIRECT,

@@ -7,7 +7,7 @@
 
 import std/[math, sequtils]
 import nimpy
-import ./[math3d, fem, contact, render]
+import ./[math3d, fem, contact, dvrk, optics, cavity, fascia, render]
 
 type
   ToolMode = enum
@@ -31,7 +31,8 @@ type
   Vessel = object
     radius, stretchCompliance, bendCompliance: float64
     pos, prevPos, vel: seq[Vec3]
-    invMass, restLen: seq[float64]
+    invMass, restLen, restBendLen: seq[float64]
+    preserveCurve: bool
     segCut, nodeClipped: seq[bool]
     gbAttachVerts: seq[int32]
     gbAttachOffsets: seq[Vec3]
@@ -67,6 +68,8 @@ type
     grasp: PinchGrasp
     graspExclVerts: seq[int32]
     lastGeom: JawGeometry
+    arm: DvrkArm
+    effJawAngle, prevEffJawAngle: float64
     force, torque: Vec3
     pinchForce: float64
 
@@ -86,12 +89,18 @@ type
     vessels: array[VesselId, Vessel]
     clips: seq[TitaniumClip]
     fibers: seq[AdhesionFiber]
+    fascia: FasciaWeb
     droplets: seq[FluidDroplet]
     inst: array[2, Instrument]
+    armConfigured: array[2, bool]
     cbdInjured: bool
     tissueTears, toolCollisions, dissectSpreadBreaks: int
     bloodLossMl, bileLeakMl, maxGbStress, liverPeakStress: float64
     rngState: uint32
+    anatomyVariant: int32 # 0=classic, 1=low_parallel_duct, 2=caterpillar_artery
+    optics: OpticsParams
+    cavityOff: Vec3
+    surround: StaticVisMesh
     fb: FrameBuffer
 
 func defaultParams(): CholeParams =
@@ -110,6 +119,12 @@ func toolProfile(arm: int, mode: ToolMode, jawLen, shaftLen: float64): JawProfil
   of tmClipApplier: profileClipApplier(jawLen, shaftLen)
   of tmScissors: profileScissors(jawLen, shaftLen)
 
+func defaultCholeArm(arm: int): DvrkArm =
+  if arm == 0:
+    initDvrkArm(vec3(0.095, -0.095, 0.075), vec3(-0.60, 0.72, -0.35), rcmEnabled = true, rngSeed = 1337'u32)
+  else:
+    initDvrkArm(vec3(-0.020, -0.105, -0.015), vec3(0.10, 0.94, 0.32), rcmEnabled = true, rngSeed = 2337'u32)
+
 func defaultInstrument(arm: int): Instrument =
   let p = vec3(0.0, 0.0, 0.05)
   let prof = toolProfile(arm, tmDissector, 0.013, 0.085)
@@ -117,10 +132,13 @@ func defaultInstrument(arm: int): Instrument =
     pos: p, prevPos: p, targetPos: p,
     quat: QuatId, prevQuat: QuatId, targetQuat: QuatId,
     cmdJawAngle: 1.0, prevCmdJawAngle: 1.0, jawAngle: 1.0, prevJawAngle: 1.0,
+    effJawAngle: 1.0, prevEffJawAngle: 1.0,
     jawLength: 0.013, shaftLength: 0.085,
     wasOpenBeforeClose: true,
+    arm: defaultCholeArm(arm),
     lastGeom: buildJawGeometry(p, p, QuatId, QuatId, 1.0, 1.0, prof),
   )
+  inst.arm.resetDvrkInstant(p, QuatId, 1.0)
   inst.grasp.resetPinchGrasp(1.0)
   inst
 
@@ -129,7 +147,7 @@ func defaultVessel(): Vessel =
 
 {.push inline.}
 func tipWorld(d: Instrument): Vec3 = d.pos + qRot(d.quat, vec3(0.0, 0.0, d.jawLength))
-func shaftBackWorld(d: Instrument): Vec3 = d.pos + qRot(d.quat, vec3(0.0, 0.0, -d.shaftLength))
+func shaftBackWorld(d: Instrument): Vec3 = d.pos - d.arm.shaftDir * d.shaftLength
 
 func fiberPos(s: CholeSim, kind: EndpointKind, vid: VesselId, idx: int): Vec3 =
   if kind == epTissue: s.fem.pos[idx] else: s.vessels[vid].pos[idx]
@@ -142,23 +160,41 @@ proc rand01(s: CholeSim): float64 =
   float64(s.rngState and 0x00FFFFFF'u32) / 16777216.0
 {.pop.}
 
+func cubicBezier(p0, p1, p2, p3: Vec3, t: float64): Vec3 =
+  let u = 1.0 - t
+  p0 * (u * u * u) + p1 * (3.0 * u * u * t) + p2 * (3.0 * u * t * t) + p3 * (t * t * t)
+
 proc resetState(s: CholeSim) =
   s.simTime = 0.0
   s.fem.clear()
   s.gbVertIndices.setLen(0); s.gbNeckVerts.setLen(0)
   for v in VesselId: s.vessels[v] = defaultVessel()
-  s.clips.setLen(0); s.fibers.setLen(0); s.droplets.setLen(0)
-  for a in 0..1: s.inst[a] = defaultInstrument(a)
+  s.clips.setLen(0); s.fibers.setLen(0); s.fascia.clear(); s.droplets.setLen(0)
+  for a in 0..1:
+    let savedParams = s.inst[a].arm.params
+    let savedSeed = s.inst[a].arm.rngState
+    let keepCfg = s.armConfigured[a]
+    s.inst[a] = defaultInstrument(a)
+    if keepCfg:
+      s.inst[a].arm.params = savedParams
+      s.inst[a].arm.rngState = savedSeed
+      s.inst[a].arm.updatePortBasis()
   s.cbdInjured = false
   s.tissueTears = 0; s.toolCollisions = 0; s.dissectSpreadBreaks = 0
   s.bloodLossMl = 0.0; s.bileLeakMl = 0.0
   s.maxGbStress = 0.0; s.liverPeakStress = 0.0
   s.rngState = 1337'u32
+  s.anatomyVariant = 0'i32
+  s.cavityOff = Vec3Zero
+  s.surround.clear()
+  s.fb.opticsScratch.resetOpticsRuntime()
 
 # anatomy generation
 
-proc initAnatomyImpl(s: CholeSim, offX, offY, offZ, ductZJit, arteryZJit, gbScale: float64) =
+proc initAnatomyImpl(s: CholeSim, offX, offY, offZ, ductZJit, arteryZJit, gbScale: float64, anatomyVariant: int = 0) =
   s.resetState()
+  let variant = int32(clamp(anatomyVariant, 0, 2))
+  s.anatomyVariant = variant
   let off = vec3(offX, offY, offZ)
 
   # 1. Liver bed (visceral face iy==0 deformable, dorsal & rim anchored)
@@ -178,17 +214,20 @@ proc initAnatomyImpl(s: CholeSim, offX, offY, offZ, ductZJit, arteryZJit, gbScal
 
   # 2. Pear-shaped deformable gallbladder (entirely free, suspended by fibers & vessels)
   const (gbNx, gbNy, gbNz) = (5, 2, 2)
+  let gbXShift = if variant == 1'i32: 0.0012 else: 0.0
+  let gbZShift = if variant == 1'i32: 0.0020 else: 0.0
   let gbBase = s.fem.addKuhnGrid(
     int32(orgGallbladder), gbNx, gbNy, gbNz,
     s.params.gbYoung, s.params.poisson, s.params.tissueDensity, 1e-6,
     proc(fx, fy, fz: float64): Vec3 =
-      let prof = 0.42 + 0.65 * sin(pow(fx, 0.72) * PI * 0.88)
+      let pouch = if variant == 1'i32: 0.14 * exp(-((fx - 0.22) * (fx - 0.22)) / 0.032) else: 0.0
+      let prof = 0.42 + 0.65 * sin(pow(fx, 0.72) * PI * 0.88) + pouch
       let uy = (fy - 0.5) * 2.0
       let uz = (fz - 0.5) * 2.0
       vec3(
-        (0.008 + fx * 0.033) * gbScale,
+        (0.008 + gbXShift + fx * 0.033) * gbScale,
         0.002 + uy * (0.0080 * prof * gbScale) * (1.0 - 0.14 * uz * uz),
-        0.026 + 0.003 * fx + uz * (0.0095 * prof * gbScale) * (1.0 - 0.14 * uy * uy),
+        0.026 + gbZShift + 0.003 * fx + uz * (0.0095 * prof * gbScale) * (1.0 - 0.14 * uy * uy),
       ) + off,
     proc(ix, iy, iz, nx, ny, nz: int): bool = false,
   )
@@ -205,9 +244,12 @@ proc initAnatomyImpl(s: CholeSim, offX, offY, offZ, ductZJit, arteryZJit, gbScal
     neckSum += s.fem.pos[v]
   s.gbNeckRest = neckSum / max(1.0, float64(s.gbNeckVerts.len))
   s.fem.extractSurface()
+  s.fem.buildVisualSkin()
+  s.cavityOff = off
+  s.surround.buildCholeSurroundingAnatomy(off)
 
   # 3. Tubular vessels: CBD, Cystic Duct, Cystic Artery
-  proc buildVessel(vid: VesselId, radius: float64, pts: seq[Vec3], totalMass: float64, pinEnd: bool) =
+  proc buildVessel(vid: VesselId, radius: float64, pts: seq[Vec3], totalMass: float64, pinEnd: bool, preserveCurve = false) =
     var vs = defaultVessel()
     let n = pts.len
     vs.radius = radius; vs.pos = pts; vs.prevPos = pts
@@ -217,6 +259,14 @@ proc initAnatomyImpl(s: CholeSim, offX, offY, offZ, ductZJit, arteryZJit, gbScal
     if pinEnd: vs.invMass[^1] = 0.0
     vs.restLen = newSeq[float64](n - 1)
     for i in 0 ..< n - 1: vs.restLen[i] = max(1e-4, norm(pts[i + 1] - pts[i]))
+    vs.restBendLen = newSeq[float64](n)
+    vs.preserveCurve = preserveCurve
+    if preserveCurve:
+      vs.bendCompliance = 1.8e-5
+    for i in 1 ..< n - 1:
+      vs.restBendLen[i] =
+        if preserveCurve: max(1e-4, norm(pts[i + 1] - pts[i - 1]))
+        else: vs.restLen[i - 1] + vs.restLen[i]
     vs.segCut = newSeq[bool](n - 1)
     vs.nodeClipped = newSeq[bool](n)
     s.vessels[vid] = vs
@@ -228,46 +278,99 @@ proc initAnatomyImpl(s: CholeSim, offX, offY, offZ, ductZJit, arteryZJit, gbScal
       pts[i] = vec3(-0.025 + 0.002 * sin(f * PI), 0.002, 0.004 + f * 0.042) + off
     buildVessel(vCbd, 0.0022, pts, 0.004, true)
 
-  block: # Cystic Duct
-    let p0 = vec3(-0.024, 0.002, 0.0185 + ductZJit) + off
-    let p1 = vec3(0.008 * gbScale, 0.002, 0.0215 + ductZJit * 0.5) + off
+  block: # Cystic Duct (classic horizontal / low parallel insertion / superior-posterior under Moynihan's hump)
     var pts = newSeq[Vec3](16)
-    for i in 0..15:
-      let f = float64(i) / 15.0
-      pts[i] = p0 * (1.0 - f) + p1 * f - vec3(0.0, 0.0, 0.0012 * sin(f * PI))
-    buildVessel(vCysticDuct, 0.0016, pts, 0.0020, false)
+    if variant == 1'i32:
+      # Low / parallel spiral cystic duct insertion running steeply beside lower CBD (~15-20% incidence)
+      let c0 = vec3(-0.0235, 0.0015, 0.0085 + ductZJit) + off
+      let c1 = vec3(-0.0155, 0.0002, 0.0082 + ductZJit) + off
+      let c2 = vec3(-0.0040, 0.0005, 0.0132 + ductZJit * 0.7) + off
+      let c3 = vec3(0.0092 * gbScale, 0.0018, 0.0242 + ductZJit * 0.5) + off
+      for i in 0..15:
+        pts[i] = cubicBezier(c0, c1, c2, c3, float64(i) / 15.0)
+      buildVessel(vCysticDuct, 0.0016, pts, 0.0020, false, preserveCurve = true)
+    elif variant == 2'i32:
+      # High posterior cystic duct bridged anteriorly/inferiorly by Moynihan's caterpillar artery
+      let p0 = vec3(-0.0240, 0.0045, 0.0255 + ductZJit) + off
+      let p1 = vec3(0.0085 * gbScale, 0.0038, 0.0285 + ductZJit * 0.5) + off
+      for i in 0..15:
+        let f = float64(i) / 15.0
+        pts[i] = p0 * (1.0 - f) + p1 * f + vec3(0.0, 0.0, 0.0022 * sin(f * PI))
+      buildVessel(vCysticDuct, 0.0016, pts, 0.0020, false, preserveCurve = true)
+    else:
+      let p0 = vec3(-0.024, 0.002, 0.0185 + ductZJit) + off
+      let p1 = vec3(0.008 * gbScale, 0.002, 0.0215 + ductZJit * 0.5) + off
+      for i in 0..15:
+        let f = float64(i) / 15.0
+        pts[i] = p0 * (1.0 - f) + p1 * f - vec3(0.0, 0.0, 0.0012 * sin(f * PI))
+      buildVessel(vCysticDuct, 0.0016, pts, 0.0020, false)
     for v in s.gbNeckVerts:
-      if s.fem.pos[v].z <= s.gbNeckRest.z + 0.002:
+      let attachOk =
+        if variant == 2'i32: s.fem.pos[v].z >= s.gbNeckRest.z - 0.002
+        else: s.fem.pos[v].z <= s.gbNeckRest.z + 0.002
+      if attachOk:
         s.vessels[vCysticDuct].gbAttachVerts.add(v)
         s.vessels[vCysticDuct].gbAttachOffsets.add(s.fem.pos[v] - pts[^1])
 
-  block: # Cystic Artery
-    let p0 = vec3(-0.024, 0.003, 0.0310 + arteryZJit) + off
-    let p1 = vec3(0.009 * gbScale, 0.002, 0.0305 + arteryZJit * 0.5) + off
+  block: # Cystic Artery (classic superior / high superior / anterior-inferior Moynihan's caterpillar hump)
     var pts = newSeq[Vec3](16)
-    for i in 0..15:
-      let f = float64(i) / 15.0
-      pts[i] = p0 * (1.0 - f) + p1 * f + vec3(0.0, 0.0, 0.0012 * sin(f * PI))
-    buildVessel(vCysticArtery, 0.00125, pts, 0.0016, false)
+    if variant == 1'i32:
+      let p0 = vec3(-0.0240, 0.0030, 0.0345 + arteryZJit) + off
+      let p1 = vec3(0.0098 * gbScale, 0.0020, 0.0325 + arteryZJit * 0.5) + off
+      for i in 0..15:
+        let f = float64(i) / 15.0
+        pts[i] = p0 * (1.0 - f) + p1 * f + vec3(0.0, 0.0, 0.0016 * sin(f * PI))
+      buildVessel(vCysticArtery, 0.00125, pts, 0.0016, false)
+    elif variant == 2'i32:
+      # Moynihan's hump ("caterpillar turn"): tortuous arterial loop emerging from hepatic pedicle & plunging below cystic duct
+      let a0 = vec3(-0.0260, 0.0024, 0.0315 + arteryZJit) + off
+      let a1 = vec3(-0.0145, -0.0032, 0.0100 + arteryZJit) + off
+      let a2 = vec3(-0.0005, -0.0028, 0.0098 + arteryZJit * 0.7) + off
+      let a3 = vec3(0.0095 * gbScale, 0.0010, 0.0225 + arteryZJit * 0.5) + off
+      for i in 0..15:
+        pts[i] = cubicBezier(a0, a1, a2, a3, float64(i) / 15.0)
+      buildVessel(vCysticArtery, 0.00142, pts, 0.0018, false, preserveCurve = true)
+    else:
+      let p0 = vec3(-0.024, 0.003, 0.0310 + arteryZJit) + off
+      let p1 = vec3(0.009 * gbScale, 0.002, 0.0305 + arteryZJit * 0.5) + off
+      for i in 0..15:
+        let f = float64(i) / 15.0
+        pts[i] = p0 * (1.0 - f) + p1 * f + vec3(0.0, 0.0, 0.0012 * sin(f * PI))
+      buildVessel(vCysticArtery, 0.00125, pts, 0.0016, false)
     for v in s.gbNeckVerts:
-      if s.fem.pos[v].z >= s.gbNeckRest.z - 0.002:
+      let attachOk =
+        if variant == 2'i32: s.fem.pos[v].z <= s.gbNeckRest.z + 0.002
+        else: s.fem.pos[v].z >= s.gbNeckRest.z - 0.002
+      if attachOk:
         s.vessels[vCysticArtery].gbAttachVerts.add(v)
         s.vessels[vCysticArtery].gbAttachOffsets.add(s.fem.pos[v] - pts[^1])
 
-  # 4a. Calot's triangle fascia (10 fibers bridging duct <-> artery)
+  # 4a. Calot's triangle hepatocystic fascia (10 elastic cobweb strands + spiderweb bays bridging duct <-> artery)
+  var prevCalot = -1'i32
   for idx in 3..12:
+    let pa = s.vessels[vCysticDuct].pos[idx]
+    let pb = s.vessels[vCysticArtery].pos[idx]
+    let rl = norm(pa - pb)
     s.fibers.add(AdhesionFiber(
       kind: fkCalot, aKind: epVessel, bKind: epVessel,
       aVessel: vCysticDuct, bVessel: vCysticArtery, aIdx: idx, bIdx: idx,
-      restLen: norm(s.vessels[vCysticDuct].pos[idx] - s.vessels[vCysticArtery].pos[idx]),
-      compliance: 3.5e-4, maxStretch: 2.8, intact: true,
+      restLen: rl, compliance: 3.5e-4, maxStretch: 2.8, intact: true,
     ))
+    let sid = s.fascia.addStrand(
+      0'i32, pa, pb, rl, 3.5e-4, 2.8,
+      uCoord = float32(idx - 3) / 9.0'f32,
+      billowDir = vec3(0.0, -1.0, 0.0),
+    )
+    if prevCalot >= 0'i32:
+      s.fascia.connectBay(prevCalot, sid, preTension = 0.90)
+    prevCalot = sid
 
-  # 4b. Liver-bed serosal attachments
+  # 4b. Liver-bed cystic-plate serosal "angel-hair" cobweb attachments
   var liverVisceral: seq[int]
   for v in 0 ..< gbBase:
     if s.fem.invMass[v] > 0.0: liverVisceral.add(v)
 
+  var bedStrands: seq[int32]
   for ix in 1..gbNx:
     for iz in 0..gbNz:
       let gbV = gbBase + (ix * (gbNy + 1) + gbNy) * (gbNz + 1) + iz
@@ -276,11 +379,20 @@ proc initAnatomyImpl(s: CholeSim, offX, offY, offZ, ductZJit, arteryZJit, gbScal
         let d2 = norm2(s.fem.pos[gbV] - s.fem.pos[lv])
         if d2 < bestD2: (bestD2 = d2; bestLv = lv)
       if bestLv >= 0 and bestD2 < 0.018 * 0.018:
+        let pa = s.fem.pos[gbV]; let pb = s.fem.pos[bestLv]
+        let rl = sqrt(bestD2)
         s.fibers.add(AdhesionFiber(
           kind: fkLiverBed, aKind: epTissue, bKind: epTissue,
-          aIdx: gbV, bIdx: bestLv, restLen: sqrt(bestD2),
+          aIdx: gbV, bIdx: bestLv, restLen: rl,
           compliance: 2.0e-4, maxStretch: 3.6, intact: true,
         ))
+        let sid = s.fascia.addStrand(
+          1'i32, pa, pb, rl, 2.0e-4, 3.6,
+          uCoord = float32(bedStrands.len) * 0.25'f32,
+          billowDir = vec3(0.0, -0.5, 0.85),
+        )
+        bedStrands.add(sid)
+  s.fascia.buildSerosalBays(bedStrands, maxNeighborDist = 0.0165)
 
 # surgical tool interactions & graph-reachability lumen occlusion
 
@@ -322,29 +434,35 @@ proc findEnclosedVessel(
 
 proc executeRightToolAction(s: CholeSim, g1: JawGeometry, rep1: var ContactReport) =
   template d: Instrument = s.inst[1]
-  let closingNow = d.cmdJawAngle < 0.35
-  let spreadingNow = g1.halfAng > g1.prevHalfAng + 0.0008 or (d.cmdJawAngle > d.prevCmdJawAngle + 0.08)
+  let closingNow = d.effJawAngle < 0.35
+  let spreadingNow = g1.halfAng > g1.prevHalfAng + 0.0008 or (d.effJawAngle > d.prevEffJawAngle + 0.08)
   let movingNow = norm(d.pos - d.prevPos) > 1e-4
 
   case d.toolMode
   of tmDissector:
-    # blunt dissection: closed insertion is atraumatic; spreading jaws inside fascia or active pinch/sweep divides fibers
-    for f in s.fibers.mitems:
+    # blunt dissection: closed insertion tents the elastic cobweb; spreading jaws or active pinch/sweep tears it open
+    for fi in 0 ..< s.fibers.len:
+      template f: AdhesionFiber = s.fibers[fi]
       if not f.intact: continue
       let pa = s.fiberPos(f.aKind, f.aVessel, f.aIdx)
       let pb = s.fiberPos(f.bKind, f.bVessel, f.bIdx)
       let refAng = if spreadingNow: max(g1.jawAngle, 0.70) else: g1.jawAngle
       let enc = segmentJawEnclosure(g1, pa, pb, 0.0006, openRefAngle = refAng)
       let (touched, hitPt) = jawTouchesSegment(g1, pa, pb, 0.0006, pad = 0.0018)
+      let (webHit, webPt) = if fi < s.fascia.strands.len: jawHitsStrand(g1, s.fascia.strands[fi], refAng, pad = 0.0018) else: (false, Vec3Zero)
+      let anyHit = enc.enclosed or touched or webHit
+      let actPt = if touched: hitPt elif webHit: webPt else: enc.worldPt
 
-      if spreadingNow and (enc.enclosed or touched):
+      if spreadingNow and anyHit:
         f.intact = false
+        s.fascia.ruptureStrand(fi)
         inc s.dissectSpreadBreaks
-        applyActionWrench(rep1, g1, (if touched: hitPt else: enc.worldPt), g1.eFwd * (-0.55), 0.55)
-      elif ((closingNow and d.wasOpenBeforeClose and d.squeezeFrames <= 3) or (f.kind == fkCalot and movingNow and g1.jawAngle > 0.35)) and (enc.enclosed or touched):
+        applyActionWrench(rep1, g1, actPt, g1.eFwd * (-0.55), 0.55)
+      elif ((closingNow and d.wasOpenBeforeClose and d.squeezeFrames <= 3) or (f.kind == fkCalot and movingNow and g1.jawAngle > 0.35)) and anyHit:
         if f.kind == fkLiverBed and not (closingNow and d.wasOpenBeforeClose and d.squeezeFrames <= 3): continue
         f.intact = false
-        applyActionWrench(rep1, g1, (if touched: hitPt else: enc.worldPt), normalized(d.prevPos - d.pos, -g1.eFwd) * 0.45, 0.45)
+        s.fascia.ruptureStrand(fi)
+        applyActionWrench(rep1, g1, actPt, normalized(d.prevPos - d.pos, -g1.eFwd) * 0.45, 0.45)
 
   of tmClipApplier:
     if not (closingNow and d.squeezeFrames >= 3 and not d.toolFired and d.wasOpenBeforeClose): return
@@ -374,16 +492,20 @@ proc executeRightToolAction(s: CholeSim, g1: JawGeometry, rep1: var ContactRepor
 
   of tmScissors:
     if not closingNow: return
-    # shearing adhesion/serosal fibers crossing or touching closing blades
-    for f in s.fibers.mitems:
+    # shearing adhesion/serosal cobweb fascia crossing or touching closing blades
+    for fi in 0 ..< s.fibers.len:
+      template f: AdhesionFiber = s.fibers[fi]
       if not f.intact: continue
       let pa = s.fiberPos(f.aKind, f.aVessel, f.aIdx)
       let pb = s.fiberPos(f.bKind, f.bVessel, f.bIdx)
       let enc = segmentJawEnclosure(g1, pa, pb, 0.0006, openRefAngle = 0.40)
       let (touched, hitPt) = jawTouchesSegment(g1, pa, pb, 0.0006, pad = 0.0022)
-      if enc.enclosed or touched:
+      let (webHit, webPt) = if fi < s.fascia.strands.len: jawHitsStrand(g1, s.fascia.strands[fi], 0.40, pad = 0.0022) else: (false, Vec3Zero)
+      if enc.enclosed or touched or webHit:
         f.intact = false
-        applyActionWrench(rep1, g1, (if touched: hitPt else: enc.worldPt), g1.eFwd * (-0.65), 0.75)
+        s.fascia.ruptureStrand(fi)
+        let actPt = if touched: hitPt elif webHit: webPt else: enc.worldPt
+        applyActionWrench(rep1, g1, actPt, g1.eFwd * (-0.65), 0.75)
 
     # geometric vessel division: blades must straddle vessel from open and shear through lumen
     if not (d.squeezeFrames >= 3 and not d.toolFired and d.wasOpenBeforeClose): return
@@ -425,9 +547,9 @@ proc solveVessels(s: CholeSim, invH2: float64) =
       if vs.segCut[i - 1] or vs.segCut[i]: continue
       let (w0, w2) = (vs.invMass[i - 1], vs.invMass[i + 1])
       if w0 + w2 <= 0.0: continue
-      let restB = vs.restLen[i - 1] + vs.restLen[i]
+      let restB = vs.restBendLen[i]
       let d = vs.pos[i + 1] - vs.pos[i - 1]; let ln = norm(d)
-      if ln < 1e-9 or ln >= restB: continue
+      if ln < 1e-9 or (not vs.preserveCurve and ln >= restB): continue
       let dl = -(ln - restB) / (w0 + w2 + vs.bendCompliance * invH2)
       let dir = d / ln
       vs.pos[i - 1] -= (w0 * dl) * dir
@@ -446,33 +568,39 @@ proc solveVessels(s: CholeSim, invH2: float64) =
         s.fem.pos[gv] += (wG * dl) * dir
         vs.pos[endI] -= (wV * dl) * dir
 
-proc solveAdhesionFibers(s: CholeSim, invH2: float64) =
-  for f in s.fibers.mitems:
-    if not f.intact: continue
+proc solveAdhesionFibers(s: CholeSim, invH2, h: float64) =
+  ## Fung/HGO nonlinear J-curve viscoelastic fascia solver + live 3-node elastic cobweb mesh.
+  for fi in 0 ..< s.fibers.len:
+    template f: AdhesionFiber = s.fibers[fi]
     let pa = s.fiberPos(f.aKind, f.aVessel, f.aIdx)
     let pb = s.fiberPos(f.bKind, f.bVessel, f.bIdx)
+    if not f.intact:
+      if fi < s.fascia.strands.len:
+        s.fascia.strands[fi].pa = pa
+        s.fascia.strands[fi].pb = pb
+      continue
     let wa = s.fiberInvMass(f.aKind, f.aVessel, f.aIdx)
     let wb = s.fiberInvMass(f.bKind, f.bVessel, f.bIdx)
-    if wa + wb <= 0.0: continue
-    let d = pb - pa; let ln = norm(d)
-    if ln <= f.restLen: continue
-    if ln > f.restLen * f.maxStretch:
+    let (ruptured, corrA, corrB) = s.fascia.strands[fi].nonlinearJCurveStep(pa, pb, wa, wb, invH2, h)
+    if ruptured:
       f.intact = false
+      s.fascia.ruptureStrand(fi)
       if f.kind == fkLiverBed: inc s.tissueTears
       continue
-    let dl = -(ln - f.restLen) / (wa + wb + f.compliance * invH2)
-    let dir = d / ln
-    if f.aKind == epTissue: s.fem.pos[f.aIdx] -= (wa * dl) * dir
-    else: s.vessels[f.aVessel].pos[f.aIdx] -= (wa * dl) * dir
-    if f.bKind == epTissue: s.fem.pos[f.bIdx] += (wb * dl) * dir
-    else: s.vessels[f.bVessel].pos[f.bIdx] += (wb * dl) * dir
+    if wa > 0.0:
+      if f.aKind == epTissue: s.fem.pos[f.aIdx] += corrA
+      else: s.vessels[f.aVessel].pos[f.aIdx] += corrA
+    if wb > 0.0:
+      if f.bKind == epTissue: s.fem.pos[f.bIdx] += corrB
+      else: s.vessels[f.bVessel].pos[f.bIdx] += corrB
+  s.fascia.solveInteriorWeb(invH2)
 
 proc updateFluidLeaks(s: CholeSim, h: float64) =
   for vid in [vCysticDuct, vCysticArtery]:
     template vs: Vessel = s.vessels[vid]
     if vs.cutSegIdx < 0: continue
     let kind = if vid == vCysticArtery: dkBlood else: dkBile
-    let pulse = if kind == dkBlood: 1.0 + 0.45 * sin(2.0 * PI * 1.2 * s.simTime) else: 0.7
+    let pulse = if kind == dkBlood: 1.0 + 0.45 * sin(2.0 * PI * 1.25 * s.simTime) else: 0.7
 
     proc emit(nodeIdx, dirSign: int, rateMlS: float64) =
       let dvol = rateMlS * pulse * h
@@ -490,6 +618,7 @@ proc updateFluidLeaks(s: CholeSim, h: float64) =
           else: vec3(0.015 * float64(dirSign), -0.02, 0.025)
         let jit = vec3((s.rand01() - 0.5) * 0.045, (s.rand01() - 0.5) * 0.045, (s.rand01() - 0.35) * 0.04)
         s.droplets.add(FluidDroplet(kind: kind, pos: p, vel: tang * speed + spray + jit))
+        depositFemStain(s.fem, p, 0.014, 0.14'f32, isBile = (kind == dkBile))
 
     if vs.proxLeaking: emit(vs.cutSegIdx, 1, if kind == dkBlood: 4.5 else: 1.8)
     if vs.distLeaking: emit(vs.cutSegIdx + 1, -1, if kind == dkBlood: 1.2 else: 1.4)
@@ -498,6 +627,8 @@ proc updateFluidLeaks(s: CholeSim, h: float64) =
     dr.vel += s.params.gravity * h
     dr.pos += dr.vel * h
     dr.age += h
+    if dr.age < 0.45 and s.rand01() < 0.04:
+      depositFemStain(s.fem, dr.pos, 0.010, 0.07'f32, isBile = (dr.kind == dkBile))
     if dr.pos.z < 0.002: (dr.pos.z = 0.002; dr.vel *= 0.3)
   s.droplets.keepItIf(it.age <= 2.0)
 
@@ -509,11 +640,11 @@ proc stepImpl(s: CholeSim, nFrames: int) =
 
   for _ in 0 ..< nFrames:
     for a in 0..1:
-      s.inst[a].force = Vec3Zero; s.inst[a].torque = Vec3Zero; s.inst[a].pinchForce = 0.0
+      template d: Instrument = s.inst[a]
+      d.force = Vec3Zero; d.torque = Vec3Zero; d.pinchForce = 0.0
+      d.prevEffJawAngle = d.effJawAngle
+      d.arm.beginFrameDvrk(d.targetPos, d.targetQuat, d.cmdJawAngle)
     s.maxGbStress = 0.0
-    let p0 = [s.inst[0].pos, s.inst[1].pos]
-    let q0 = [s.inst[0].quat, s.inst[1].quat]
-    let j0 = [s.inst[0].prevCmdJawAngle, s.inst[1].prevCmdJawAngle]
     var frameClash = false
 
     for sub in 0 ..< s.params.substeps:
@@ -524,13 +655,14 @@ proc stepImpl(s: CholeSim, nFrames: int) =
       for a in 0..1:
         template d: Instrument = s.inst[a]
         d.prevPos = d.pos; d.prevQuat = d.quat; d.prevJawAngle = d.jawAngle
-        d.pos = p0[a] * (1.0 - frac) + d.targetPos * frac
-        d.quat = qNlerp(q0[a], d.targetQuat, frac)
-        let cmdNow = j0[a] * (1.0 - frac) + d.cmdJawAngle * frac
+        d.arm.stepDvrkSubstep(h, frac)
+        d.pos = d.arm.truePos
+        d.quat = d.arm.trueQuat
+        let cmdNow = d.arm.trueJaw
         let prof = toolProfile(a, d.toolMode, d.jawLength, d.shaftLength)
 
         if a == 0:
-          let gProbe = buildJawGeometry(d.pos, d.prevPos, d.quat, d.prevQuat, d.jawAngle, d.prevJawAngle, prof)
+          let gProbe = buildJawGeometry(d.pos, d.prevPos, d.quat, d.prevQuat, d.jawAngle, d.prevJawAngle, prof, shaftDir = d.arm.shaftDir, prevShaftDir = d.arm.prevShaftDir)
           discard d.grasp.acquirePinchGrasp(s.fem, gProbe, cmdNow, preferredOrganId = int32(orgGallbladder))
           d.grasp.beginSubstepPinchGrasp(cmdNow, prof)
           d.jawAngle = d.grasp.actualJawAngle
@@ -539,7 +671,7 @@ proc stepImpl(s: CholeSim, nFrames: int) =
           d.jawAngle = clamp(cmdNow, 0.0, 1.0)
           d.graspExclVerts.setLen(0)
 
-        geoms[a] = buildJawGeometry(d.pos, d.prevPos, d.quat, d.prevQuat, d.jawAngle, d.prevJawAngle, prof)
+        geoms[a] = buildJawGeometry(d.pos, d.prevPos, d.quat, d.prevQuat, d.jawAngle, d.prevJawAngle, prof, shaftDir = d.arm.shaftDir, prevShaftDir = d.arm.prevShaftDir)
 
       for v in 0 ..< s.fem.pos.len:
         s.fem.prevPos[v] = s.fem.pos[v]
@@ -556,12 +688,13 @@ proc stepImpl(s: CholeSim, nFrames: int) =
           vs.vel[i] += s.params.gravity * h
           vs.pos[i] += vs.vel[i] * h
           if vs.pos[i].z < 0.002: vs.pos[i].z = 0.002
+      s.fascia.predictNodes(s.params.gravity, h)
 
       var subGraspF = Vec3Zero
       for iter in 0 ..< s.params.solverIters:
         s.fem.solveNeoHookean(invH2)
         s.solveVessels(invH2)
-        s.solveAdhesionFibers(invH2)
+        s.solveAdhesionFibers(invH2, h)
 
         # High-fidelity bilateral jaw pinch grasp on left arm
         s.inst[0].grasp.solvePinchGrasp(s.fem, geoms[0], invH2, subRep[0], subGraspF)
@@ -573,24 +706,30 @@ proc stepImpl(s: CholeSim, nFrames: int) =
             template vs: Vessel = s.vessels[vid]
             solveVesselOrganContact(vs.pos, vs.prevPos, vs.invMass, vs.radius, s.fem, int32(orgLiver))
 
-          # Articulated 3-capsule tool <-> FEM & tool <-> vessel frictional contact (both arms!)
+          # Articulated 3-capsule tool <-> FEM, tool <-> vessel & tool <-> elastic cobweb fascia contact
           solveJawFemContact(s.fem, geoms[0], invH2, s.inst[0].graspExclVerts, subRep[0])
           solveJawFemContact(s.fem, geoms[1], invH2, emptyExcl, subRep[1])
           for vid in VesselId:
             template vs: Vessel = s.vessels[vid]
             solveJawVesselContact(vs.pos, vs.prevPos, vs.invMass, vs.segCut, vs.radius, geoms[0], invH2, ord(vid), subRep[0])
             solveJawVesselContact(vs.pos, vs.prevPos, vs.invMass, vs.segCut, vs.radius, geoms[1], invH2, ord(vid), subRep[1])
+          s.fascia.solveToolContact(geoms[0], subRep[0])
+          s.fascia.solveToolContact(geoms[1], subRep[1])
 
           # tool-tool metallic capsule collision
+          let preClash0 = s.inst[0].pos
+          let preClash1 = s.inst[1].pos
           let clashPen = solveToolToolContact(geoms[0], geoms[1], s.inst[0].pos, s.inst[1].pos, subRep[0], subRep[1])
-          if clashPen > 0.0003:
-            frameClash = true
+          if clashPen > 0.0:
+            if clashPen > 0.0003: frameClash = true
+            s.inst[0].arm.applyClashShift(s.inst[0].pos - preClash0)
+            s.inst[1].arm.applyClashShift(s.inst[1].pos - preClash1)
             for a in 0..1:
               let prof = toolProfile(a, s.inst[a].toolMode, s.inst[a].jawLength, s.inst[a].shaftLength)
-              geoms[a] = buildJawGeometry(s.inst[a].pos, s.inst[a].prevPos, s.inst[a].quat, s.inst[a].prevQuat, s.inst[a].jawAngle, s.inst[a].prevJawAngle, prof)
+              geoms[a] = buildJawGeometry(s.inst[a].pos, s.inst[a].prevPos, s.inst[a].quat, s.inst[a].prevQuat, s.inst[a].jawAngle, s.inst[a].prevJawAngle, prof, shaftDir = s.inst[a].arm.shaftDir, prevShaftDir = s.inst[a].arm.prevShaftDir)
 
       # finalize coulomb jaw slip, tip pull-out, and serosal tear
-      let cmdNow0 = j0[0] * (1.0 - frac) + s.inst[0].cmdJawAngle * frac
+      let cmdNow0 = s.inst[0].arm.trueJaw
       s.inst[0].grasp.finalizeSubstepPinchGrasp(
         s.fem, geoms[0], cmdNow0, invH2, subGraspF, s.params.gbTearForce,
         subRep[0], s.maxGbStress, s.tissueTears,
@@ -607,7 +746,7 @@ proc stepImpl(s: CholeSim, nFrames: int) =
         s.maxGbStress = max(s.maxGbStress, subRep[a].organStress[ord(orgGallbladder)])
         # blunt crush or closing clip-applier/scissors onto protected common bile duct injures it
         if subRep[a].vesselStress[ord(vCbd)] > 4.5 or
-           (a == 1 and s.inst[1].toolMode in {tmClipApplier, tmScissors} and s.inst[1].cmdJawAngle < 0.35 and subRep[1].vesselStress[ord(vCbd)] > 0.10):
+           (a == 1 and s.inst[1].toolMode in {tmClipApplier, tmScissors} and s.inst[1].arm.trueJaw < 0.35 and subRep[1].vesselStress[ord(vCbd)] > 0.10):
           s.cbdInjured = true
 
       let velScale = invH * s.params.damping
@@ -617,9 +756,23 @@ proc stepImpl(s: CholeSim, nFrames: int) =
         template vs: Vessel = s.vessels[vid]
         for i in 0 ..< vs.pos.len:
           vs.vel[i] = if vs.invMass[i] <= 0.0: Vec3Zero else: (vs.pos[i] - vs.prevPos[i]) * velScale
+      s.fascia.finalizeNodes(invH)
 
       s.simTime += h
       s.updateFluidLeaks(h)
+
+    # update physical jaw squeeze latch from cable-actuated jaw angle before tool actions
+    for a in 0..1:
+      s.inst[a].effJawAngle = s.inst[a].arm.trueJaw
+    block:
+      template dr: Instrument = s.inst[1]
+      if dr.effJawAngle > 0.50:
+        dr.toolFired = false; dr.squeezeFrames = 0
+        dr.wasOpenBeforeClose = true
+      elif dr.effJawAngle < 0.35:
+        inc dr.squeezeFrames
+      else:
+        dr.squeezeFrames = 0
 
     # geometric right-hand tool actions run once per frame after velocity update (preserves cut recoil & full impulsive wrench)
     var actRep: ContactReport
@@ -630,6 +783,7 @@ proc stepImpl(s: CholeSim, nFrames: int) =
 
     if frameClash: inc s.toolCollisions
     for a in 0..1:
+      s.inst[a].arm.feedbackDvrkWrench(s.inst[a].force, s.inst[a].torque, s.params.dt)
       s.inst[a].prevCmdJawAngle = s.inst[a].cmdJawAngle
 
 func gbCurrentCom(s: CholeSim): Vec3 =
@@ -642,32 +796,56 @@ func gbCurrentCom(s: CholeSim): Vec3 =
 defineHandlePool(CholeSim, sims, freeHandles)
 
 proc create_sim(): int {.exportpy.} =
-  allocHandle(CholeSim(params: defaultParams(), rngState: 1337'u32))
+  let sim = CholeSim(
+    params: defaultParams(), rngState: 1337'u32,
+    optics: defaultOpticsParams(),
+  )
+  for a in 0..1: sim.inst[a] = defaultInstrument(a)
+  allocHandle(sim)
 
 proc destroy_sim(h: int) {.exportpy.} = releaseHandle(h)
+
+proc set_optics_config(h: int, enabled: bool, rngSeed: int, cfg: openArray[float64]) {.exportpy.} =
+  let s = sims[h]
+  s.optics.applyOpticsConfig(enabled, rngSeed, cfg)
+  s.fb.opticsScratch.resetOpticsRuntime()
+
+proc set_arm_config(
+  h, arm: int, rcmEnabled: bool, latencySteps, rngSeed: int, cfg: openArray[float64],
+) {.exportpy.} =
+  let s = sims[h]
+  if arm < 0 or arm > 1: return
+  s.inst[arm].arm.applyDvrkConfig(rcmEnabled, latencySteps, rngSeed, cfg)
+  s.armConfigured[arm] = true
+
+proc get_arm_state(h, arm: int): array[DvrkStateLen, float64] {.exportpy.} =
+  packDvrkState(sims[h].inst[arm].arm)
 
 proc set_params(h: int, dt: float64, substeps, solverIters: int, gx, gy, gz, gbTearForce: float64) {.exportpy.} =
   template p: CholeParams = sims[h].params
   p.dt = dt; p.substeps = substeps; p.solverIters = solverIters
   p.gravity = vec3(gx, gy, gz); p.gbTearForce = gbTearForce
 
-proc init_anatomy(h: int, offX, offY, offZ, ductZJit, arteryZJit, gbScale: float64) {.exportpy.} =
-  sims[h].initAnatomyImpl(offX, offY, offZ, ductZJit, arteryZJit, gbScale)
+proc init_anatomy(h: int, offX, offY, offZ, ductZJit, arteryZJit, gbScale: float64, anatomyVariant: int = 0) {.exportpy.} =
+  sims[h].initAnatomyImpl(offX, offY, offZ, ductZJit, arteryZJit, gbScale, anatomyVariant)
 
 proc set_instrument_instant(h, arm: int, px, py, pz, qx, qy, qz, qw, jaw: float64, toolMode: int) {.exportpy.} =
   template d: Instrument = sims[h].inst[arm]
   let p = vec3(px, py, pz); let q = qNorm(Quat(x: qx, y: qy, z: qz, w: qw))
   let j = clamp(jaw, 0.0, 1.0)
-  d.pos = p; d.prevPos = p; d.targetPos = p
-  d.quat = q; d.prevQuat = q; d.targetQuat = q
-  d.cmdJawAngle = j; d.prevCmdJawAngle = j; d.jawAngle = j; d.prevJawAngle = j
+  d.arm.resetDvrkInstant(p, q, j)
+  d.pos = d.arm.truePos; d.prevPos = d.arm.truePos; d.targetPos = d.arm.truePos
+  d.quat = d.arm.trueQuat; d.prevQuat = d.arm.trueQuat; d.targetQuat = d.arm.trueQuat
+  d.cmdJawAngle = d.arm.trueJaw; d.prevCmdJawAngle = d.arm.trueJaw
+  d.jawAngle = d.arm.trueJaw; d.prevJawAngle = d.arm.trueJaw
+  d.effJawAngle = d.arm.trueJaw; d.prevEffJawAngle = d.arm.trueJaw
   d.toolMode = ToolMode(clamp(toolMode, 0, 2))
   d.toolFired = false; d.squeezeFrames = 0
-  d.wasOpenBeforeClose = j > 0.45
-  d.grasp.resetPinchGrasp(j)
+  d.wasOpenBeforeClose = d.arm.trueJaw > 0.45
+  d.grasp.resetPinchGrasp(d.arm.trueJaw)
   d.graspExclVerts.setLen(0)
   let prof = toolProfile(arm, d.toolMode, d.jawLength, d.shaftLength)
-  d.lastGeom = buildJawGeometry(p, p, q, q, j, j, prof)
+  d.lastGeom = buildJawGeometry(d.pos, d.pos, d.quat, d.quat, d.jawAngle, d.jawAngle, prof, shaftDir = d.arm.shaftDir, prevShaftDir = d.arm.shaftDir)
 
 proc set_instrument_target(h, arm: int, px, py, pz, qx, qy, qz, qw, jaw: float64, toolMode: int) {.exportpy.} =
   let s = sims[h]
@@ -680,13 +858,9 @@ proc set_instrument_target(h, arm: int, px, py, pz, qx, qy, qz, qw, jaw: float64
     if d.toolMode != tm:
       d.toolMode = tm; d.toolFired = false; d.squeezeFrames = 0
       d.wasOpenBeforeClose = d.cmdJawAngle > 0.45
-    if d.cmdJawAngle > 0.50:
-      d.toolFired = false; d.squeezeFrames = 0
-      d.wasOpenBeforeClose = true
-    elif d.cmdJawAngle < 0.35:
-      inc d.squeezeFrames
-    else:
-      d.squeezeFrames = 0
+      d.arm.snapJaw(d.cmdJawAngle)
+      d.effJawAngle = d.cmdJawAngle; d.prevEffJawAngle = d.cmdJawAngle
+      d.jawAngle = d.cmdJawAngle; d.prevJawAngle = d.cmdJawAngle
 
 proc step(h, nFrames: int) {.exportpy.} = sims[h].stepImpl(nFrames)
 
@@ -764,7 +938,7 @@ proc get_gb_com(h: int): array[6, float64] {.exportpy.} =
     nk = nk / float64(s.gbNeckVerts.len)
   [c.x, c.y, c.z, nk.x, nk.y, nk.z]
 
-proc get_telemetry(h: int): (array[9, float64], array[19, int32]) {.exportpy.} =
+proc get_telemetry(h: int): (array[9, float64], array[20, int32]) {.exportpy.} =
   let s = sims[h]
   var calotIntact, calotTotal, bedIntact, bedTotal, ductClips, arteryClips: int32
   for f in s.fibers:
@@ -799,21 +973,23 @@ proc get_telemetry(h: int): (array[9, float64], array[19, int32]) {.exportpy.} =
       leftGbGrasp, ord(s.inst[1].toolMode).int32,
       ord(calotIntact <= 1 and retr >= 3.0).int32, complete,
       s.inst[0].grasp.slipEvents.int32, s.toolCollisions.int32, s.dissectSpreadBreaks.int32,
+      s.anatomyVariant,
     ],
   )
 
 # Native Z-buffered endoscopic rendering
 
-proc renderCholeFrame(s: CholeSim, cam: CamParams) =
+proc renderCholeFrame(s: CholeSim, cam: CamParams, warpDepthSeg = false) =
   s.fb.ensureSize(cam.width, cam.height)
-  s.fb.clearBackdrop(rgb(54, 24, 30), vignetteScale = 0.68'f32, cavityTexture = true)
+  s.fb.clearEmpty()
 
-  # 1. Deformable FEM organs (liver = 0, gallbladder = 1) with rest-pose biological shaders
+  # 1. Deformable FEM organs FIRST (early-Z prevents double-shading overdraw on surrounding viscera!)
+  let liverMat = makeTissueMat(
+    rgb(144, 46, 50), specPow = 24.0'f32, specGain = 0.34'f32, fresnel = 0.18'f32,
+    texAmp = 0.22'f32, texFreq = 210.0'f32, texKind = tkLiver, bumpAmp = 0.28'f32, sss = 0.44'f32,
+  )
   let organMats = [
-    makeTissueMat(
-      rgb(144, 46, 50), specPow = 24.0'f32, specGain = 0.34'f32, fresnel = 0.18'f32,
-      texAmp = 0.22'f32, texFreq = 210.0'f32, texKind = tkLiver, bumpAmp = 0.28'f32, sss = 0.44'f32,
-    ),
+    liverMat,
     makeTissueMat(
       rgb(70, 152, 92), specPow = 36.0'f32, specGain = 0.48'f32, fresnel = 0.24'f32,
       texAmp = 0.22'f32, texFreq = 240.0'f32, texKind = tkGallbladder, bumpAmp = 0.30'f32, sss = 0.38'f32,
@@ -822,23 +998,29 @@ proc renderCholeFrame(s: CholeSim, cam: CamParams) =
   let organSegs = [SegOrgan0, SegOrgan1]
   s.fb.drawFemMesh(cam, s.fem, organMats, organSegs)
 
-  # 2. Breakable adhesion fibers (Calot fascia & liver-bed serosa)
-  let calotMat = makeTissueMat(rgb(232, 198, 206), specPow = 14.0'f32, specGain = 0.18'f32, fresnel = 0.12'f32, texAmp = 0.0'f32, texKind = tkNone, bumpAmp = 0.0'f32, sss = 0.40'f32)
-  let bedMat = makeTissueMat(rgb(218, 174, 152), specPow = 14.0'f32, specGain = 0.16'f32, fresnel = 0.12'f32, texAmp = 0.0'f32, texKind = tkNone, bumpAmp = 0.0'f32, sss = 0.38'f32)
-  for f in s.fibers:
-    if not f.intact: continue
-    let pa = s.fiberPos(f.aKind, f.aVessel, f.aIdx)
-    let pb = s.fiberPos(f.bKind, f.bVessel, f.bIdx)
-    if f.kind == fkCalot:
-      s.fb.drawCapsule(cam, pa, pb, 0.00055, calotMat, SegFiber, minPixelRadius = 0.65)
-    else:
-      s.fb.drawCapsule(cam, pa, pb, 0.00042, bedMat, SegFiber, minPixelRadius = 0.55)
+  # 1b. Seamless surrounding viscera (curved hepatic lobes, falciform fold, duodenum, omentum)
+  let surroundMats = [
+    liverMat,
+    makeTissueMat(
+      rgb(186, 114, 120), specPow = 26.0'f32, specGain = 0.34'f32, fresnel = 0.18'f32,
+      texAmp = 0.20'f32, texFreq = 210.0'f32, texKind = tkBowel, bumpAmp = 0.26'f32, sss = 0.44'f32,
+    ),
+    makeTissueMat(
+      rgb(212, 174, 96), specPow = 26.0'f32, specGain = 0.36'f32, fresnel = 0.16'f32,
+      texAmp = 0.24'f32, texFreq = 240.0'f32, texKind = tkFat, bumpAmp = 0.32'f32, sss = 0.36'f32,
+    ),
+    makeTissueMat(
+      rgb(228, 212, 198), specPow = 32.0'f32, specGain = 0.40'f32, fresnel = 0.18'f32,
+      texAmp = 0.14'f32, texFreq = 240.0'f32, texKind = tkLigament, bumpAmp = 0.20'f32, sss = 0.28'f32,
+    ),
+  ]
+  s.fb.drawStaticVisMesh(cam, s.surround, surroundMats, SegBackground)
 
-  # 3. Tubular vessels (CBD, Cystic Duct, Cystic Artery) with seamless arc-length material coordinates
+  # 2. Tubular vessels (CBD, Cystic Duct, Cystic Artery) — translucent cobweb fascia renders after cavity pass!
   let vesselMats = [
     makeTissueMat(rgb(188, 156, 62), specPow = 28.0'f32, specGain = 0.38'f32, fresnel = 0.20'f32, texAmp = 0.18'f32, texFreq = 260.0'f32, texKind = tkVessel, bumpAmp = 0.18'f32, sss = 0.34'f32),
     makeTissueMat(rgb(142, 206, 76), specPow = 30.0'f32, specGain = 0.40'f32, fresnel = 0.22'f32, texAmp = 0.18'f32, texFreq = 280.0'f32, texKind = tkVessel, bumpAmp = 0.18'f32, sss = 0.36'f32),
-    makeTissueMat(rgb(226, 44, 54), specPow = 36.0'f32, specGain = 0.46'f32, fresnel = 0.24'f32, texAmp = 0.16'f32, texFreq = 300.0'f32, texKind = tkVessel, bumpAmp = 0.16'f32, sss = 0.46'f32),
+    makeTissueMat(rgb(222, 42, 52), specPow = 36.0'f32, specGain = 0.46'f32, fresnel = 0.24'f32, texAmp = 0.16'f32, texFreq = 300.0'f32, texKind = tkVessel, bumpAmp = 0.16'f32, sss = 0.46'f32),
   ]
   let vesselSegs = [SegVessel0, SegVessel1, SegVessel2]
   for vid in VesselId:
@@ -886,13 +1068,24 @@ proc renderCholeFrame(s: CholeSim, cam: CamParams) =
     if a == 1 and d.toolMode == tmClipApplier and d.jawAngle > 0.35:
       s.fb.drawCapsule(cam, d.lastGeom.uTip, d.lastGeom.lTip, 0.00055, clipOkMat, SegFastener, minPixelRadius = 0.8)
 
+  s.fb.fillPeritonealCavity(cam, vec3(0.0, -0.024, 0.032) + s.cavityOff)
+  # Translucent AAA cobweb areolar fascia & cystic-plate "angel-hair" serosa (Z-tested against all opaque geometry!)
+  s.fb.drawFasciaWeb(
+    cam, s.fascia,
+    windowCol = rgb(246, 230, 226),
+    serosalCol = rgb(240, 218, 204),
+    isFattyWindow = false,
+    segId = SegFiber,
+  )
+  s.fb.applyOptics(cam, s.optics, warmCavity = true, warpDepthSeg = warpDepthSeg)
+
 proc render_camera(
   h: int, ex, ey, ez, tx, ty, tz, ux, uy, uz, fovDeg: float64,
   width, height: int, includeDepthSeg: bool,
 ): (seq[byte], seq[byte], seq[byte]) {.exportpy.} =
   let s = sims[h]
   let cam = makeCam(vec3(ex, ey, ez), vec3(tx, ty, tz), vec3(ux, uy, uz), fovDeg, width, height)
-  s.renderCholeFrame(cam)
+  s.renderCholeFrame(cam, warpDepthSeg = includeDepthSeg)
   if includeDepthSeg:
     (s.fb.rgb, s.fb.packDepthBytes(), s.fb.seg)
   else:
@@ -906,6 +1099,6 @@ proc render_cameras(
   var outRgb, outDepth, outSeg: seq[byte]
   for k in 0 ..< nCams:
     let cam = parseCamSpec(camSpecs, k * 10, width, height)
-    s.renderCholeFrame(cam)
+    s.renderCholeFrame(cam, warpDepthSeg = includeDepthSeg)
     s.fb.appendFrame(includeDepthSeg, outRgb, outDepth, outSeg)
   (outRgb, outDepth, outSeg)

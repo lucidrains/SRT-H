@@ -14,7 +14,7 @@
 
 import std/[math, sequtils]
 import nimpy
-import ./[math3d, fem, contact, cloth, render]
+import ./[math3d, fem, contact, cloth, dvrk, optics, cavity, render]
 
 type
   ToolMode = enum
@@ -70,6 +70,8 @@ type
     femExclVerts: seq[int32]
     clothExclVerts: array[2, seq[int32]]
     lastGeom: JawGeometry
+    arm: DvrkArm
+    effJawAngle, prevEffJawAngle: float64
     force, torque: Vec3
     pinchForce: float64
 
@@ -101,6 +103,7 @@ type
     tacks: seq[HelicalTack]
     droplets: seq[FluidDroplet]
     inst: array[2, Instrument]
+    armConfigured: array[2, bool]
     iliacInjured, nerveInjured, epigastricInjured, cordInjured: bool
     sacEverReduced: bool
     tackCooper, tackMedialSup, tackLateralSup: bool
@@ -108,6 +111,8 @@ type
     tissueTears, toolCollisions, dissectSpreadBreaks: int
     bloodLossMl, maxSacStress, wallPeakStress: float64
     rngState: uint32
+    optics: OpticsParams
+    surround: StaticVisMesh
     fb: FrameBuffer
 
 func defaultParams(): HerniaParams =
@@ -128,6 +133,12 @@ func toolProfile(arm: int, mode: ToolMode, jawLen, shaftLen: float64): JawProfil
   of tmScissors: profileScissors(jawLen, shaftLen)
   of tmTacker: profileTacker(0.011, shaftLen)
 
+func defaultHerniaArm(arm: int): DvrkArm =
+  if arm == 0:
+    initDvrkArm(vec3(-0.062, -0.106, -0.014), vec3(0.37, 0.83, 0.42), rcmEnabled = true, rngSeed = 4096'u32)
+  else:
+    initDvrkArm(vec3(0.062, -0.106, 0.048), vec3(-0.38, 0.90, -0.23), rcmEnabled = true, rngSeed = 5096'u32)
+
 func defaultInstrument(arm: int): Instrument =
   let p = vec3(0.0, -0.02, 0.04)
   let prof = toolProfile(arm, tmDissector, 0.013, 0.085)
@@ -135,10 +146,13 @@ func defaultInstrument(arm: int): Instrument =
     pos: p, prevPos: p, targetPos: p,
     quat: QuatId, prevQuat: QuatId, targetQuat: QuatId,
     cmdJawAngle: 1.0, prevCmdJawAngle: 1.0, jawAngle: 1.0, prevJawAngle: 1.0,
+    effJawAngle: 1.0, prevEffJawAngle: 1.0,
     jawLength: 0.013, shaftLength: 0.085,
     wasOpenBeforeClose: true,
+    arm: defaultHerniaArm(arm),
     lastGeom: buildJawGeometry(p, p, QuatId, QuatId, 1.0, 1.0, prof),
   )
+  inst.arm.resetDvrkInstant(p, QuatId, 1.0)
   inst.femGrasp.resetPinchGrasp(1.0)
   inst.clothGrasp.resetClothGrasp(1.0)
   inst
@@ -152,7 +166,7 @@ func tipWorld(d: Instrument): Vec3 =
   d.pos + qRot(d.quat, vec3(0.0, 0.0, jl))
 
 func shaftBackWorld(d: Instrument): Vec3 =
-  d.pos + qRot(d.quat, vec3(0.0, 0.0, -d.shaftLength))
+  d.pos - d.arm.shaftDir * d.shaftLength
 
 proc rand01(s: HerniaSim): float64 =
   s.rngState = s.rngState * 1664525'u32 + 1013904223'u32
@@ -178,7 +192,15 @@ proc resetState(s: HerniaSim) =
   s.sacFibers.setLen(0)
   s.tacks.setLen(0)
   s.droplets.setLen(0)
-  for a in 0..1: s.inst[a] = defaultInstrument(a)
+  for a in 0..1:
+    let savedParams = s.inst[a].arm.params
+    let savedSeed = s.inst[a].arm.rngState
+    let keepCfg = s.armConfigured[a]
+    s.inst[a] = defaultInstrument(a)
+    if keepCfg:
+      s.inst[a].arm.params = savedParams
+      s.inst[a].arm.rngState = savedSeed
+      s.inst[a].arm.updatePortBasis()
   s.iliacInjured = false
   s.nerveInjured = false
   s.epigastricInjured = false
@@ -196,6 +218,8 @@ proc resetState(s: HerniaSim) =
   s.maxSacStress = 0.0
   s.wallPeakStress = 0.0
   s.rngState = 4096'u32
+  s.surround.clear()
+  s.fb.opticsScratch.resetOpticsRuntime()
 
 # anatomy generation
 
@@ -278,6 +302,8 @@ proc initAnatomyImpl(s: HerniaSim, offX, offY, offZ, defXJit, defZJit, sacScale:
     comSum += s.fem.pos[v]
   s.sacRestCom = comSum / max(1.0, float64(s.sacVertIndices.len))
   s.fem.extractSurface()
+  s.fem.buildVisualSkin()
+  s.surround.buildHerniaSurroundingAnatomy(off, isVentral = false)
 
   # 4. Critical Neurovascular Landmarks ("Inverted-Y" of the Myopectineal Orifice)
   proc buildVessel(vid: VesselId, radius: float64, pts: seq[Vec3], totalMass: float64) =
@@ -597,8 +623,8 @@ proc checkNeurovascularTackSafety(s: HerniaSim, impactPt: Vec3): bool =
 
 proc executeRightToolAction(s: HerniaSim, g1: JawGeometry, rep1: var ContactReport) =
   template d: Instrument = s.inst[1]
-  let closingNow = d.cmdJawAngle < 0.35
-  let spreadingNow = g1.halfAng > g1.prevHalfAng + 0.0008 or (d.cmdJawAngle > d.prevCmdJawAngle + 0.08)
+  let closingNow = d.effJawAngle < 0.35
+  let spreadingNow = g1.halfAng > g1.prevHalfAng + 0.0008 or (d.effJawAngle > d.prevEffJawAngle + 0.08)
   let movingNow = norm(d.pos - d.prevPos) > 1e-4
   d.tackerFiring = false
 
@@ -834,10 +860,17 @@ proc updateFluidLeaks(s: HerniaSim, h: float64) =
       let spd = (if vid == vExtIliac: 0.16 else: 0.09) * pulse
       let dir = normalized(vec3((s.rand01() - 0.5) * 0.5, -1.0, 0.25 + (s.rand01() - 0.4) * 0.5))
       s.droplets.add(FluidDroplet(pos: p, vel: dir * spd))
+      depositFemStain(s.fem, p, 0.015, 0.14'f32)
+      depositClothStain(s.peritoneum, p, 0.014, 0.12'f32)
+      depositClothStain(s.mesh, p, 0.014, 0.12'f32)
 
   for dr in s.droplets.mitems:
     dr.vel += s.params.gravity * h
     dr.pos += dr.vel * h
+    if dr.age < 0.45 and s.rand01() < 0.04:
+      depositFemStain(s.fem, dr.pos, 0.010, 0.07'f32)
+      depositClothStain(s.peritoneum, dr.pos, 0.010, 0.06'f32)
+      depositClothStain(s.mesh, dr.pos, 0.010, 0.06'f32)
     if dr.pos.z < 0.002:
       dr.pos.z = 0.002
       dr.vel *= 0.25
@@ -911,14 +944,13 @@ proc stepImpl(s: HerniaSim, nFrames: int) =
 
   for _ in 0 ..< nFrames:
     for a in 0 .. 1:
-      s.inst[a].force = Vec3Zero
-      s.inst[a].torque = Vec3Zero
-      s.inst[a].pinchForce = 0.0
+      template d: Instrument = s.inst[a]
+      d.force = Vec3Zero
+      d.torque = Vec3Zero
+      d.pinchForce = 0.0
+      d.prevEffJawAngle = d.effJawAngle
+      d.arm.beginFrameDvrk(d.targetPos, d.targetQuat, d.cmdJawAngle)
     s.maxSacStress = 0.0
-    let
-      p0 = [s.inst[0].pos, s.inst[1].pos]
-      q0 = [s.inst[0].quat, s.inst[1].quat]
-      j0 = [s.inst[0].prevCmdJawAngle, s.inst[1].prevCmdJawAngle]
     var frameClash = false
 
     for sub in 0 ..< s.params.substeps:
@@ -931,12 +963,13 @@ proc stepImpl(s: HerniaSim, nFrames: int) =
         d.prevPos = d.pos
         d.prevQuat = d.quat
         d.prevJawAngle = d.jawAngle
-        d.pos = p0[a] * (1.0 - frac) + d.targetPos * frac
-        d.quat = qNlerp(q0[a], d.targetQuat, frac)
+        d.arm.stepDvrkSubstep(h, frac)
+        d.pos = d.arm.truePos
+        d.quat = d.arm.trueQuat
         let
-          cmdNow = j0[a] * (1.0 - frac) + d.cmdJawAngle * frac
+          cmdNow = d.arm.trueJaw
           prof = toolProfile(a, d.toolMode, d.jawLength, d.shaftLength)
-          gProbe = buildJawGeometry(d.pos, d.prevPos, d.quat, d.prevQuat, d.jawAngle, d.prevJawAngle, prof)
+          gProbe = buildJawGeometry(d.pos, d.prevPos, d.quat, d.prevQuat, d.jawAngle, d.prevJawAngle, prof, shaftDir = d.arm.shaftDir, prevShaftDir = d.arm.prevShaftDir)
         s.acquireArmGrasp(a, gProbe, cmdNow)
 
         if d.femGrasp.active:
@@ -957,7 +990,7 @@ proc stepImpl(s: HerniaSim, nFrames: int) =
           d.clothExclVerts[0].setLen(0)
           d.clothExclVerts[1].setLen(0)
 
-        geoms[a] = buildJawGeometry(d.pos, d.prevPos, d.quat, d.prevQuat, d.jawAngle, d.prevJawAngle, prof)
+        geoms[a] = buildJawGeometry(d.pos, d.prevPos, d.quat, d.prevQuat, d.jawAngle, d.prevJawAngle, prof, shaftDir = d.arm.shaftDir, prevShaftDir = d.arm.prevShaftDir)
 
       # Predict FEM vertices (Trendelenburg gravity; once sac is reduced & released, settles cleanly below cavity)
       let sacGrasped = s.inst[0].femGrasp.active and s.inst[0].femGrasp.organId == int32(orgHerniaSac)
@@ -1040,16 +1073,20 @@ proc stepImpl(s: HerniaSim, nFrames: int) =
               solveJawVesselContact(vs.pos, vs.prevPos, vs.invMass, vs.segCut, vs.radius, geoms[a], invH2, ord(vid), subRep[a])
 
           # Tool-tool metallic capsule collision
+          let preClash0 = s.inst[0].pos
+          let preClash1 = s.inst[1].pos
           let clashPen = solveToolToolContact(geoms[0], geoms[1], s.inst[0].pos, s.inst[1].pos, subRep[0], subRep[1])
-          if clashPen > 0.0003:
-            frameClash = true
+          if clashPen > 0.0:
+            if clashPen > 0.0003: frameClash = true
+            s.inst[0].arm.applyClashShift(s.inst[0].pos - preClash0)
+            s.inst[1].arm.applyClashShift(s.inst[1].pos - preClash1)
             for a in 0..1:
               let prof = toolProfile(a, s.inst[a].toolMode, s.inst[a].jawLength, s.inst[a].shaftLength)
-              geoms[a] = buildJawGeometry(s.inst[a].pos, s.inst[a].prevPos, s.inst[a].quat, s.inst[a].prevQuat, s.inst[a].jawAngle, s.inst[a].prevJawAngle, prof)
+              geoms[a] = buildJawGeometry(s.inst[a].pos, s.inst[a].prevPos, s.inst[a].quat, s.inst[a].prevQuat, s.inst[a].jawAngle, s.inst[a].prevJawAngle, prof, shaftDir = s.inst[a].arm.shaftDir, prevShaftDir = s.inst[a].arm.prevShaftDir)
 
       # Finalize pinch & cloth grasps (slip, pull-out, tear)
       for a in 0..1:
-        let cmdNowA = j0[a] * (1.0 - frac) + s.inst[a].cmdJawAngle * frac
+        let cmdNowA = s.inst[a].arm.trueJaw
         if s.inst[a].femGrasp.active:
           s.inst[a].femGrasp.finalizeSubstepPinchGrasp(
             s.fem, geoms[a], cmdNowA, invH2, subFemF[a], s.params.sacTearForce,
@@ -1109,6 +1146,20 @@ proc stepImpl(s: HerniaSim, nFrames: int) =
       s.simTime += h
       s.updateFluidLeaks(h)
 
+    for a in 0..1:
+      s.inst[a].effJawAngle = s.inst[a].arm.trueJaw
+    block:
+      template dr: Instrument = s.inst[1]
+      if dr.effJawAngle > 0.50:
+        dr.toolFired = false
+        dr.squeezeFrames = 0
+        dr.tackerFiring = false
+        dr.wasOpenBeforeClose = true
+      elif dr.effJawAngle < 0.35:
+        inc dr.squeezeFrames
+      else:
+        dr.squeezeFrames = 0
+
     var actRep: ContactReport
     s.executeRightToolAction(s.inst[1].lastGeom, actRep)
     s.inst[1].force += actRep.force
@@ -1117,6 +1168,7 @@ proc stepImpl(s: HerniaSim, nFrames: int) =
 
     if frameClash: inc s.toolCollisions
     for a in 0..1:
+      s.inst[a].arm.feedbackDvrkWrench(s.inst[a].force, s.inst[a].torque, s.params.dt)
       s.inst[a].prevCmdJawAngle = s.inst[a].cmdJawAngle
 
 # Python exports via nimpy
@@ -1124,9 +1176,30 @@ proc stepImpl(s: HerniaSim, nFrames: int) =
 defineHandlePool(HerniaSim, sims, freeHandles)
 
 proc create_sim(): int {.exportpy.} =
-  allocHandle(HerniaSim(params: defaultParams(), rngState: 4096'u32))
+  let sim = HerniaSim(
+    params: defaultParams(), rngState: 4096'u32,
+    optics: defaultOpticsParams(),
+  )
+  for a in 0..1: sim.inst[a] = defaultInstrument(a)
+  allocHandle(sim)
 
 proc destroy_sim(h: int) {.exportpy.} = releaseHandle(h)
+
+proc set_optics_config(h: int, enabled: bool, rngSeed: int, cfg: openArray[float64]) {.exportpy.} =
+  let s = sims[h]
+  s.optics.applyOpticsConfig(enabled, rngSeed, cfg)
+  s.fb.opticsScratch.resetOpticsRuntime()
+
+proc set_arm_config(
+  h, arm: int, rcmEnabled: bool, latencySteps, rngSeed: int, cfg: openArray[float64],
+) {.exportpy.} =
+  let s = sims[h]
+  if arm < 0 or arm > 1: return
+  s.inst[arm].arm.applyDvrkConfig(rcmEnabled, latencySteps, rngSeed, cfg)
+  s.armConfigured[arm] = true
+
+proc get_arm_state(h, arm: int): array[DvrkStateLen, float64] {.exportpy.} =
+  packDvrkState(sims[h].inst[arm].arm)
 
 proc packVec3At(buf: var seq[float64], offset: int, v: Vec3) {.inline.} =
   buf[offset + 0] = v.x
@@ -1150,28 +1223,31 @@ proc set_instrument_instant(h, arm: int, px, py, pz, qx, qy, qz, qw, jaw: float6
     p = vec3(px, py, pz)
     q = qNorm(Quat(x: qx, y: qy, z: qz, w: qw))
     j = clamp(jaw, 0.0, 1.0)
-  d.pos = p
-  d.prevPos = p
-  d.targetPos = p
-  d.quat = q
-  d.prevQuat = q
-  d.targetQuat = q
-  d.cmdJawAngle = j
-  d.prevCmdJawAngle = j
-  d.jawAngle = j
-  d.prevJawAngle = j
+  d.arm.resetDvrkInstant(p, q, j)
+  d.pos = d.arm.truePos
+  d.prevPos = d.arm.truePos
+  d.targetPos = d.arm.truePos
+  d.quat = d.arm.trueQuat
+  d.prevQuat = d.arm.trueQuat
+  d.targetQuat = d.arm.trueQuat
+  d.cmdJawAngle = d.arm.trueJaw
+  d.prevCmdJawAngle = d.arm.trueJaw
+  d.jawAngle = d.arm.trueJaw
+  d.prevJawAngle = d.arm.trueJaw
+  d.effJawAngle = d.arm.trueJaw
+  d.prevEffJawAngle = d.arm.trueJaw
   d.toolMode = ToolMode(clamp(toolMode, 0, 2))
   d.toolFired = false
   d.squeezeFrames = 0
   d.tackerFiring = false
-  d.wasOpenBeforeClose = j > 0.45
-  d.femGrasp.resetPinchGrasp(j)
-  d.clothGrasp.resetClothGrasp(j)
+  d.wasOpenBeforeClose = d.arm.trueJaw > 0.45
+  d.femGrasp.resetPinchGrasp(d.arm.trueJaw)
+  d.clothGrasp.resetClothGrasp(d.arm.trueJaw)
   d.femExclVerts.setLen(0)
   d.clothExclVerts[0].setLen(0)
   d.clothExclVerts[1].setLen(0)
   let prof = toolProfile(arm, d.toolMode, d.jawLength, d.shaftLength)
-  d.lastGeom = buildJawGeometry(p, p, q, q, j, j, prof)
+  d.lastGeom = buildJawGeometry(d.pos, d.pos, d.quat, d.quat, d.jawAngle, d.jawAngle, prof, shaftDir = d.arm.shaftDir, prevShaftDir = d.arm.shaftDir)
 
 proc set_instrument_target(h, arm: int, px, py, pz, qx, qy, qz, qw, jaw: float64, toolMode: int) {.exportpy.} =
   let s = sims[h]
@@ -1187,17 +1263,13 @@ proc set_instrument_target(h, arm: int, px, py, pz, qx, qy, qz, qw, jaw: float64
       d.squeezeFrames = 0
       d.tackerFiring = false
       d.wasOpenBeforeClose = d.cmdJawAngle > 0.45
+      d.arm.snapJaw(d.cmdJawAngle)
+      d.effJawAngle = d.cmdJawAngle
+      d.prevEffJawAngle = d.cmdJawAngle
+      d.jawAngle = d.cmdJawAngle
+      d.prevJawAngle = d.cmdJawAngle
       if tm != tmDissector:
         d.clothGrasp.releaseClothGrasp(d.cmdJawAngle)
-    if d.cmdJawAngle > 0.50:
-      d.toolFired = false
-      d.squeezeFrames = 0
-      d.tackerFiring = false
-      d.wasOpenBeforeClose = true
-    elif d.cmdJawAngle < 0.35:
-      inc d.squeezeFrames
-    else:
-      d.squeezeFrames = 0
 
 proc step(h, nFrames: int) {.exportpy.} = sims[h].stepImpl(nFrames)
 
@@ -1396,16 +1468,17 @@ proc get_telemetry(h: int): (array[12, float64], array[25, int32]) {.exportpy.} 
 
 # Native Z-buffered endoscopic rendering
 
-proc renderHerniaFrame(s: HerniaSim, cam: CamParams) =
+proc renderHerniaFrame(s: HerniaSim, cam: CamParams, warpDepthSeg = false) =
   s.fb.ensureSize(cam.width, cam.height)
-  s.fb.clearBackdrop(rgb(48, 22, 28), vignetteScale = 0.68'f32, cavityTexture = true)
+  s.fb.clearEmpty()
 
-  # 1. Deformable FEM anatomy: Abdominal wall (0), Hernia Sac (1), Cooper's Ligament (2)
+  # 1. Deformable FEM anatomy FIRST (early-Z avoids overdraw on surrounding parietal wall arch)
+  let wallMat = makeTissueMat(
+    rgb(186, 94, 98), specPow = 24.0'f32, specGain = 0.32'f32, fresnel = 0.16'f32,
+    texAmp = 0.22'f32, texFreq = 220.0'f32, texKind = tkMuscleWall, bumpAmp = 0.28'f32, sss = 0.44'f32,
+  )
   let organMats = [
-    makeTissueMat(
-      rgb(186, 94, 98), specPow = 24.0'f32, specGain = 0.32'f32, fresnel = 0.16'f32,
-      texAmp = 0.22'f32, texFreq = 220.0'f32, texKind = tkMuscleWall, bumpAmp = 0.28'f32, sss = 0.44'f32,
-    ),
+    wallMat,
     makeTissueMat(
       rgb(228, 184, 96), specPow = 28.0'f32, specGain = 0.40'f32, fresnel = 0.20'f32,
       texAmp = 0.24'f32, texFreq = 260.0'f32, texKind = tkFat, bumpAmp = 0.34'f32, sss = 0.38'f32,
@@ -1417,6 +1490,20 @@ proc renderHerniaFrame(s: HerniaSim, cam: CamParams) =
   ]
   let organSegs = [SegOrgan0, SegOrgan1, SegOrgan2]
   s.fb.drawFemMesh(cam, s.fem, organMats, organSegs)
+
+  # 1b. Continuous curved anterior parietal abdominal wall arch & inferior pelvic viscera
+  let surroundMats = [
+    wallMat,
+    makeTissueMat(
+      rgb(220, 178, 94), specPow = 26.0'f32, specGain = 0.36'f32, fresnel = 0.18'f32,
+      texAmp = 0.24'f32, texFreq = 250.0'f32, texKind = tkFat, bumpAmp = 0.32'f32, sss = 0.38'f32,
+    ),
+    makeTissueMat(
+      rgb(196, 118, 122), specPow = 26.0'f32, specGain = 0.34'f32, fresnel = 0.18'f32,
+      texAmp = 0.22'f32, texFreq = 220.0'f32, texKind = tkBowel, bumpAmp = 0.28'f32, sss = 0.44'f32,
+    ),
+  ]
+  s.fb.drawStaticVisMesh(cam, s.surround, surroundMats, SegBackground)
 
   # Subtle dark recessed shadow ring inside hernia defect orifice so defect is unmistakable at any resolution
   let defShadowCol = rgb(72, 22, 28)
@@ -1433,9 +1520,8 @@ proc renderHerniaFrame(s: HerniaSim, cam: CamParams) =
   s.fb.drawSphere(cam, s.defectCenter + vec3(0.0, 0.0065, 0.0), s.defectRadius * 0.72, pocketMat, SegOrgan0, minPixelRadius = 1.0)
 
   # 2. Critical Neurovascular Landmarks (External Iliac, Inferior Epigastric, Vas Deferens, Gonadal)
-  let pulseBoost = float32(0.06 * sin(2.0 * PI * 1.3 * s.simTime))
   let vesselMats = [
-    makeTissueMat(rgb(212.0'f32 + 26.0'f32 * pulseBoost, 24, 34), specPow = 40.0'f32, specGain = 0.54'f32, fresnel = 0.24'f32, texAmp = 0.16'f32, texFreq = 280.0'f32, texKind = tkVessel, bumpAmp = 0.18'f32, sss = 0.48'f32),
+    makeTissueMat(rgb(212, 24, 34), specPow = 40.0'f32, specGain = 0.54'f32, fresnel = 0.24'f32, texAmp = 0.16'f32, texFreq = 280.0'f32, texKind = tkVessel, bumpAmp = 0.18'f32, sss = 0.48'f32),
     makeTissueMat(rgb(220, 42, 54), specPow = 36.0'f32, specGain = 0.48'f32, fresnel = 0.22'f32, texAmp = 0.16'f32, texFreq = 280.0'f32, texKind = tkVessel, bumpAmp = 0.18'f32, sss = 0.46'f32),
     makeTissueMat(rgb(236, 224, 198), specPow = 34.0'f32, specGain = 0.44'f32, fresnel = 0.20'f32, texAmp = 0.14'f32, texFreq = 260.0'f32, texKind = tkVessel, bumpAmp = 0.16'f32, sss = 0.32'f32),
     makeTissueMat(rgb(132, 46, 88), specPow = 34.0'f32, specGain = 0.44'f32, fresnel = 0.22'f32, texAmp = 0.16'f32, texFreq = 280.0'f32, texKind = tkVessel, bumpAmp = 0.18'f32, sss = 0.42'f32),
@@ -1471,7 +1557,9 @@ proc renderHerniaFrame(s: HerniaSim, cam: CamParams) =
     if f.intact:
       s.fb.drawCapsule(cam, s.fem.pos[f.sacVert], s.fem.pos[f.wallVert], 0.00056, sacFibMat, SegFiber, minPixelRadius = 0.7)
 
-  # 5. Macroporous Polypropylene Surgical Mesh (alpha-cutout woven strands + blue surgical orientation lines!)
+  # 5. Fill remaining background cavity pixels before porous mesh & translucent peritoneal flap
+  s.fb.fillPeritonealCavity(cam, vec3(0.0, -0.024, 0.030) + s.off)
+  # Macroporous Polypropylene Surgical Mesh (alpha-cutout woven strands + blue surgical orientation lines!)
   let meshMat = makeTissueMat(
     rgb(236, 244, 252), specPow = 48.0'f32, specGain = 0.62'f32, fresnel = 0.24'f32,
     texAmp = 0.18'f32, texFreq = 320.0'f32, texKind = tkSurgicalMesh, bumpAmp = 0.0'f32, sss = 0.08'f32,
@@ -1491,8 +1579,7 @@ proc renderHerniaFrame(s: HerniaSim, cam: CamParams) =
   for dr in s.droplets:
     s.fb.drawSphere(cam, dr.pos, 0.00115, bloodMat, SegBlood, minPixelRadius = 1.0)
 
-  # 8. Translucent Peritoneal Flap (Z-tested translucent serosa drawn BEFORE tools so tools occlude cleanly when in front,
-  #    and flap cleanly drapes over the porous mesh when closed!)
+  # 8. Translucent Peritoneal Flap
   let peritMat = makeTissueMat(
     rgb(218, 134, 144), specPow = 32.0'f32, specGain = 0.44'f32, fresnel = 0.24'f32,
     texAmp = 0.20'f32, texFreq = 230.0'f32, texKind = tkPeritoneum, bumpAmp = 0.22'f32, sss = 0.46'f32,
@@ -1515,13 +1602,15 @@ proc renderHerniaFrame(s: HerniaSim, cam: CamParams) =
           of tmTacker: (rgb(32, 198, 214), rgb(206, 232, 244))
       s.fb.drawInstrument(cam, d.lastGeom, collarCol, jawCol, segId, warmEnv = true)
 
+  s.fb.applyOptics(cam, s.optics, warmCavity = true, warpDepthSeg = warpDepthSeg)
+
 proc render_camera(
   h: int, ex, ey, ez, tx, ty, tz, ux, uy, uz, fovDeg: float64,
   width, height: int, includeDepthSeg: bool,
 ): (seq[byte], seq[byte], seq[byte]) {.exportpy.} =
   let s = sims[h]
   let cam = makeCam(vec3(ex, ey, ez), vec3(tx, ty, tz), vec3(ux, uy, uz), fovDeg, width, height)
-  s.renderHerniaFrame(cam)
+  s.renderHerniaFrame(cam, warpDepthSeg = includeDepthSeg)
   if includeDepthSeg:
     (s.fb.rgb, s.fb.packDepthBytes(), s.fb.seg)
   else:
@@ -1535,6 +1624,6 @@ proc render_cameras(
   var outRgb, outDepth, outSeg: seq[byte]
   for k in 0 ..< nCams:
     let cam = parseCamSpec(camSpecs, k * 10, width, height)
-    s.renderHerniaFrame(cam)
+    s.renderHerniaFrame(cam, warpDepthSeg = includeDepthSeg)
     s.fb.appendFrame(includeDepthSeg, outRgb, outDepth, outSeg)
   (outRgb, outDepth, outSeg)

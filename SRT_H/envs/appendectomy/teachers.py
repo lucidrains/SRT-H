@@ -94,7 +94,17 @@ def append_expert_action(
 
     app_com, app_tip, _ = sim.appendix_pose()
     grasp_pt = (1.0 - grasp_tip_mix) * app_com + grasp_tip_mix * app_tip
-    hold_pt = np.asarray(hold_offset, dtype = np.float64) + env._anatomy_offset
+    variant = tel.get('anatomy_variant', 'classic')
+    if variant == 'retrocecal':
+        hold_pt = env._app_grasp_rest + np.array([0.009, -0.010, 0.004], dtype = np.float64)
+        ct_off = np.array([0.003, -0.004, 0.003], dtype = np.float64)
+    elif variant == 'pelvic':
+        # retract pelvic appendix anterior-laterally (not cranially) so base stays tautly separated below superior artery
+        hold_pt = env._app_grasp_rest + np.array([0.011, -0.011, -0.002], dtype = np.float64)
+        ct_off = np.array([0.004, -0.005, 0.001], dtype = np.float64)
+    else:
+        hold_pt = np.asarray(hold_offset, dtype = np.float64) + env._anatomy_offset
+        ct_off = np.asarray(counter_traction_offset, dtype = np.float64)
     bag = sim.endobag_state()
 
     # left arm
@@ -106,7 +116,7 @@ def append_expert_action(
         tl_tgt, jl = hold_pt, 0.0
     elif phase < 10:
         # elevate appendix anterior-superiorly after artery cut to expose mesoappendix leaf & keep base clear of ileocolic
-        tl_tgt, jl = hold_pt + np.asarray(counter_traction_offset, dtype = np.float64), 0.0
+        tl_tgt, jl = hold_pt + ct_off, 0.0
     elif phase == 10:
         tl_tgt = bag['interior_pos'] + (bite_l - app_com) if tel['left_grasping'] else grasp_pt
         jl = 0.0 if (tel['left_grasping'] or np.linalg.norm(bite_l - grasp_pt) < regrasp_dist_thresh) else 1.0
@@ -130,24 +140,66 @@ def append_expert_action(
                 near = np.linalg.norm(bite_r - tr_tgt) < dissect_dist_thresh
                 jr = 1.0 if (near and env._inst_jaw[1] < jaw_spread_thresh) else 0.0
             else:
-                # scissor tips for mesoappendix leaf fibers; clear base laterally before closing onto leaf
+                # scissor tips for mesoappendix leaf fibers; clear intact base safely before closing onto leaf
                 r_bite_off = quat_rotate(q_r, np.array([0.0, 0.0, bite_depth_scissors]))
                 tip_r = env._inst_pos[1] + r_bite_off
-                base_end_x = float(sim.vessel_state(1)['pos'][-1, 0])
-                if tip_r[0] < base_end_x + leaf_clearance_x:
+                base_pts = sim.vessel_state(1)['pos']
+                base_end = base_pts[-1]
+                if variant != 'classic':
+                    # divide distal-most leaf fibers first so blades stay well clear of un-looped appendiceal base
+                    tr_tgt = mids[int(np.argmax(np.linalg.norm(mids - base_end[None, :], axis = 1)))]
+                min_base_dist = float(np.min(np.linalg.norm(base_pts - tip_r[None, :], axis = 1)))
+                need_stage = (tip_r[0] < float(base_end[0]) + leaf_clearance_x) or (variant != 'classic' and min_base_dist < 0.0058)
+                if need_stage:
                     sx, sy, sz = leaf_stage_offset
-                    tr_tgt = np.array([max(tr_tgt[0], base_end_x + sx), tr_tgt[1] + sy, tr_tgt[2] + sz])
+                    tr_tgt = np.array([max(tr_tgt[0], float(base_end[0]) + sx), tr_tgt[1] + sy, tr_tgt[2] + sz])
                     jr = 1.0
                 else:
                     jr = 0.0 if float(np.linalg.norm(tip_r - tr_tgt)) < leaf_cut_dist_thresh else 1.0
     elif phase in (2, 3, 4, 6, 7, 8, 9):
         vid = 2 if phase <= 4 else 1
-        pts = sim.vessel_state(vid)['pos']
-        node_i = 8 if phase == 4 else (9 if phase == 9 else {2: 6, 3: 11, 6: 4, 7: 7, 8: 12}[phase])
+        vs = sim.vessel_state(vid)
+        pts = vs['pos']
+        if variant == 'retrocecal' and vid == 1:
+            node_map = {6: 6, 7: 9, 8: 13}
+            cut_i = 11
+        elif variant == 'pelvic' and vid == 1:
+            node_map = {6: 4, 7: 7, 8: 13}
+            cut_i = 9
+        else:
+            node_map = {2: 6, 3: 11, 6: 4, 7: 7, 8: 12}
+            cut_i = 8 if phase == 4 else 9
+        if phase == 9 and variant != 'classic':
+            looped_idx = np.where(vs['looped'])[0]
+            if len(looped_idx) >= 3:
+                mid_f = 0.5 * (int(looped_idx[1]) + int(looped_idx[2]))
+                cut_i = int(mid_f)
+                frac = mid_f - cut_i
+                tgt = pts[cut_i] * (1.0 - frac) + pts[cut_i + 1] * frac
+            else:
+                tgt = 0.5 * (pts[cut_i] + pts[cut_i + 1])
+            node_i = cut_i
+        else:
+            node_i = cut_i if phase in (4, 9) else node_map[phase]
+            tgt = 0.5 * (pts[cut_i] + pts[cut_i + 1]) if phase in (4, 9) else pts[node_i]
         q_r_des = vessel_jaw_quat(pts, node_i)
         bite_depth = bite_depth_cautery if phase in (2, 3) else bite_depth_right
-        tgt = 0.5 * (pts[8] + pts[9]) if phase == 4 else (0.5 * (pts[9] + pts[10]) if phase == 9 else pts[node_i])
         tr_tgt, jr, r_bite_off = jaw_approach_target(env._inst_pos[1], q_r, tgt, q_r_des, bite_depth = bite_depth)
+        if variant != 'classic':
+            d1_now = sim.instrument_state(1)
+            e_fwd = quat_rotate(q_r_des, np.array([0.0, 0.0, 1.0]))
+            need_open = d1_now['tool_mode'] != PHASE_TO_RIGHT_TOOL[phase]
+            if not need_open and phase == 9 and jr < 0.5:
+                # ensure scissors are tightly centered between loops 2 & 3 (within 1.6 mm along vessel) before shearing
+                e_open = quat_rotate(q_r_des, np.array([0.0, 1.0, 0.0]))
+                e_hinge = np.cross(e_open, e_fwd)
+                x_err = abs(float(np.dot(tgt - env._inst_pos[1], e_hinge)))
+                need_open = x_err > 0.0016
+            if not need_open and phase in (6, 7, 8) and jr < 0.5 and d1_now['jaw'] < 0.45:
+                lp_pos = sim.loops()['pos']
+                need_open = len(lp_pos) > 0 and float(np.min(np.linalg.norm(lp_pos - bite_r[None, :], axis = 1))) < 0.0030
+            if need_open:
+                tr_tgt, jr = tgt - e_fwd * 0.011, 1.0
     elif phase == 10:
         tr_tgt, jr = bag['tab_pos'] + np.asarray(bag_approach_offset, dtype = np.float64), 1.0
     else:
@@ -176,13 +228,15 @@ def collect_append_demo(
     *,
     seed: int = 0,
     randomize_scale: float = 0.0025,
+    anatomy_variant: str = 'classic',
     speed_frac: float = 0.42,
     render_fn: Callable[[AppendSim, list[str]], np.ndarray] | None = None,
     render_stride: int = 2,
 ) -> AppendDemo:
-    env = default(env, AppendectomyEnv(randomize_scale = randomize_scale, max_steps = 440))
+    env = default(env, AppendectomyEnv(randomize_scale = randomize_scale, anatomy_variant = anatomy_variant, max_steps = 480))
     obs, last_info = env.reset(seed = seed)
     sim = env.sim
+    variant_tag = env._episode_anatomy_variant
 
     states, tactiles, actions, phase_ids, phases, right_tools, frames, images = [], [], [], [], [], [], [], []
     is_success = False
@@ -205,7 +259,7 @@ def collect_append_demo(
         if exists(render_fn) and (step_idx % render_stride == 0):
             tel = last_info['telemetry']
             frames.append(render_fn(sim, [
-                f'Appendectomy Seed {seed} | Step {step_idx:3d} | {TOOL_NAMES[tool]}',
+                f'Appendectomy [{variant_tag}] Seed {seed} | Step {step_idx:3d} | {TOOL_NAMES[tool]}',
                 f'Phase {phase_id}: {phase_str}',
                 f'Win:{tel["window_fibers_intact"]}/{tel["window_fibers_total"]} | Coag P/D:{int(tel["artery_prox_sealed"])}/{int(tel["artery_dist_sealed"])} | Loops:{tel["base_loops"]}/3 | Leaf:{tel["leaf_fibers_intact"]}/{tel["leaf_fibers_total"]}',
                 f'Blood:{tel["blood_loss_ml"]:.2f}mL | Ent:{tel["enteric_leak_ml"]:.2f}mL | Bag:{int(100 * tel["app_in_bag_frac"])}% Cinch:{int(100 * tel["bag_closure"])}%',

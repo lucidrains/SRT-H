@@ -5,6 +5,25 @@ from SRT_H.envs.common.bimanual import (
     encode_bimanual_action,
     unpack_jaw_state,
 )
+from SRT_H.envs.common.dvrk import (
+    ARM_CONFIG_PRESETS,
+    VALID_TACTILE_MODES,
+    DvrkArmConfig,
+    TactileSensorModel,
+    build_arm_telemetry,
+    configure_sim_arms,
+    pack_arm_config,
+    resolve_arm_config,
+    sync_commanded_poses,
+    unpack_arm_state,
+)
+from SRT_H.envs.common.optics import (
+    OPTICS_CONFIG_PRESETS,
+    OpticsConfig,
+    configure_sim_optics,
+    pack_optics_config,
+    resolve_optics_config,
+)
 from SRT_H.envs.common.camera import (
     SEG_BACKGROUND,
     SEG_BAG_OR_NEEDLE,

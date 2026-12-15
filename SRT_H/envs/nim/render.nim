@@ -10,7 +10,7 @@
 ##   crinkled translucent Endobag film, metric depth (float32), and 16-class segmentation IDs.
 
 import std/math
-import ./[math3d, fem, contact, cloth]
+import ./[math3d, fem, contact, cloth, optics, cavity, fascia]
 
 # semantic segmentation class IDs (shared across all surgical envs)
 
@@ -93,6 +93,7 @@ type
     seg*: seq[byte]
     vNorms*: seq[Vec3]
     projU*, projV*, projZ*: seq[float64]
+    opticsScratch*: OpticsScratch
 
 const
   FillLightDir = vec3(0.2206, -0.6819, 0.7019) # normalized(0.22, -0.68, 0.70)
@@ -167,8 +168,8 @@ func makeCam*(eye, target, up: Vec3, fovDeg: float64, width, height: int): CamPa
   right = normalized(right, vec3(1.0, 0.0, 0.0))
   let camUp = cross(right, fwd)
   let focal = 0.5 * float64(height) / tan(degToRad(fovDeg) * 0.5)
-  # coaxial endoscopic light slightly offset from lens axis
-  let lightPos = eye + camUp * 0.0045 + right * 0.0030
+  # coaxial endoscopic light slightly offset from lens axis (produces realistic parallax contact shadows)
+  let lightPos = eye + camUp * 0.0105 + right * 0.0078
   CamParams(
     eye: eye, target: target, up: up,
     right: right, camUp: camUp, fwd: fwd, lightPos: lightPos,
@@ -782,6 +783,185 @@ proc clearBackdrop*(fb: var FrameBuffer, baseRgb: Rgb, vignetteScale = 0.62'f32,
       fb.rgb[off + 1] = toByte(baseRgb.g * glow)
       fb.rgb[off + 2] = toByte(baseRgb.b * glow)
 
+proc clearEmpty*(fb: var FrameBuffer) =
+  ## Fast Z/seg clear before opaque geometry when using late early-Z `fillPeritonealCavity`.
+  let n = fb.width * fb.height
+  for i in 0 ..< n:
+    fb.depth[i] = FarDepth
+    fb.seg[i] = SegBackground
+
+proc fillPeritonealCavity*(
+  fb: var FrameBuffer,
+  cam: CamParams,
+  center: Vec3,
+  radii: Vec3 = vec3(0.168, 0.148, 0.114),
+) =
+  ## Analytic 3D ray-cast wet CO2 pneumoperitoneum cavity dome, shading ONLY pixels still at
+  ## `FarDepth` after opaque geometry (zero wasted overdraw, bit-identical output!).
+  let w = fb.width; let h = fb.height
+  let invRx = 1.0 / max(radii.x, 0.02)
+  let invRy = 1.0 / max(radii.y, 0.02)
+  let invRz = 1.0 / max(radii.z, 0.02)
+  let invRx2 = invRx * invRx
+  let invRy2 = invRy * invRy
+  let invRz2 = invRz * invRz
+  let relE = cam.eye - center
+  let ex = relE.x * invRx; let ey = relE.y * invRy; let ez = relE.z * invRz
+  let c0 = min(ex * ex + ey * ey + ez * ez - 1.0, -0.02)
+
+  for py in 0 ..< h:
+    let ry = (cam.cy - (float64(py) + 0.5)) * cam.invFocal
+    let rowBase = py * w
+    for px in 0 ..< w:
+      let idx = rowBase + px
+      if fb.depth[idx] < FarDepth * 0.5'f32: continue
+      let rx = (float64(px) + 0.5 - cam.cx) * cam.invFocal
+      let rd = normalized(cam.fwd + cam.right * rx + cam.camUp * ry)
+      let dx = rd.x * invRx; let dy = rd.y * invRy; let dz = rd.z * invRz
+      let a = dx * dx + dy * dy + dz * dz
+      let b = ex * dx + ey * dy + ez * dz
+      let disc = max(0.0, b * b - a * c0)
+      let t = max(0.015, (-b + sqrt(disc)) / max(a, 1e-12))
+      let wp = cam.eye + rd * t
+      let relW = wp - center
+      let nRaw = vec3(-relW.x * invRx2, -relW.y * invRy2, -relW.z * invRz2)
+      let nBase = normalized(nRaw, -rd)
+
+      let wpx = float32(wp.x); let wpy = float32(wp.y); let wpz = float32(wp.z)
+      let fold1 = fastCos01(wpx * 44.0'f32 + wpz * 26.0'f32)
+      let fold2 = fastCos01(wpy * 48.0'f32 - wpx * 32.0'f32 + wpz * 20.0'f32)
+      let rib = fastCos01(wpz * 112.0'f32 + fold1 * 0.45'f32)
+      let micro = 0.5'f32 + 0.5'f32 * fastCos01(wpx * 96.0'f32 + wpy * 88.0'f32 - wpz * 74.0'f32)
+
+      let n = normalized(nBase + vec3(
+        float64(fold1 * 0.14'f32 + fold2 * 0.08'f32),
+        float64(fold2 * 0.10'f32),
+        float64(rib * 0.14'f32 - fold1 * 0.08'f32),
+      ), nBase)
+
+      let zFrac = clamp(float32(relW.z * invRz) * 0.5'f32 + 0.5'f32, 0.0'f32, 1.0'f32)
+      let backFrac = clamp(float32(relW.y * invRy) * 0.5'f32 + 0.5'f32, 0.0'f32, 1.0'f32)
+      var col = lerpRgb(rgb(92, 34, 42), rgb(156, 68, 76), zFrac)
+      let flank = clamp(abs(float32(relW.x * invRx)) * (1.0'f32 - 0.65'f32 * zFrac), 0.0'f32, 1.0'f32)
+      col = lerpRgb(col, rgb(146, 94, 68), 0.30'f32 * flank * (0.5'f32 + 0.5'f32 * fold2))
+      let stria = (0.5'f32 + 0.5'f32 * rib) * zFrac
+      col = lerpRgb(col, rgb(182, 114, 116), 0.18'f32 * stria)
+      col = lerpRgb(col, rgb(col.r * 0.72'f32, col.g * 0.52'f32, col.b * 0.58'f32), 0.34'f32 * backFrac + 0.16'f32 * micro)
+
+      let toL = cam.lightPos - wp
+      let distL = max(norm(toL), 0.01)
+      let lDir = toL / distL
+      let vDir = -rd
+      let ndotl = max(0.0, dot(n, lDir))
+      let wrapD = float32(0.28 + 0.72 * ndotl)
+      let halfV = normalized(lDir + vDir, n)
+      let spec = fastSpecPow(max(0.0, dot(n, halfV)), 26.0) * 0.24'f32
+      let f1 = float32(clamp(1.0 - max(0.0, dot(n, vDir)), 0.0, 1.0))
+      let fres = (f1 * f1 * f1) * 0.12'f32
+      let att = float32(clamp(0.92 / (0.26 + 34.0 * distL * distL), 0.14, 0.94))
+
+      fb.depth[idx] = float32(t * dot(rd, cam.fwd))
+      fb.seg[idx] = SegBackground
+      let off = idx * 3
+      fb.rgb[off + 0] = toneMapByte((col.r * wrapD + 255.0'f32 * spec + 188.0'f32 * fres) * att)
+      fb.rgb[off + 1] = toneMapByte((col.g * wrapD + 240.0'f32 * spec + 132.0'f32 * fres) * att)
+      fb.rgb[off + 2] = toneMapByte((col.b * wrapD + 232.0'f32 * spec + 136.0'f32 * fres) * att)
+
+proc drawStaticVisMesh*(
+  fb: var FrameBuffer,
+  cam: CamParams,
+  mesh: StaticVisMesh,
+  mats: openArray[Material],
+  segId: byte = SegBackground,
+) =
+  ## Fast Z-buffered rasterizer for precomputed surrounding anatomical viscera & cavity skirts.
+  let nv = mesh.pos.len
+  if nv == 0 or mesh.tris.len == 0: return
+
+  fb.projU.setLen(nv); fb.projV.setLen(nv); fb.projZ.setLen(nv)
+  for i in 0 ..< nv:
+    let (u, v, z) = cam.projectPoint(mesh.pos[i])
+    fb.projU[i] = u; fb.projV[i] = v; fb.projZ[i] = z
+
+  let w = fb.width; let h = fb.height
+  for tri in mesh.tris:
+    let (i0, i1, i2) = (tri.idx[0], tri.idx[1], tri.idx[2])
+    let (z0, z1, z2) = (fb.projZ[i0], fb.projZ[i1], fb.projZ[i2])
+    if z0 <= NearPlane or z1 <= NearPlane or z2 <= NearPlane: continue
+
+    let (p0, p1, p2) = (mesh.pos[i0], mesh.pos[i1], mesh.pos[i2])
+    let faceN = cross(p1 - p0, p2 - p0)
+    let fn2 = norm2(faceN)
+    if fn2 < 1e-22: continue
+    let cent = (p0 + p1 + p2) * (1.0 / 3.0)
+    let viewV = cam.eye - cent
+    let ndv = dot(faceN, viewV)
+    if ndv < 0.0 and ndv * ndv > 0.0144 * fn2 * norm2(viewV): continue
+
+    let (u0, v0) = (fb.projU[i0], fb.projV[i0])
+    let (u1, v1) = (fb.projU[i1], fb.projV[i1])
+    let (u2, v2) = (fb.projU[i2], fb.projV[i2])
+    let area = edgeFn(u0, v0, u1, v1, u2, v2)
+    if abs(area) < 1e-5: continue
+    let invArea = 1.0 / area
+
+    let xMin = max(0, int(floor(min3(u0, u1, u2))))
+    let xMax = min(w - 1, int(ceil(max3(u0, u1, u2))))
+    let yMin = max(0, int(floor(min3(v0, v1, v2))))
+    let yMax = min(h - 1, int(ceil(max3(v0, v1, v2))))
+    if xMin > xMax or yMin > yMax: continue
+
+    var mat = mats[clamp(int(tri.matIdx), 0, mats.high)]
+    if w <= 96 and segId == SegBackground:
+      mat.bumpAmp = 0.0'f32
+      mat.texKind = tkNone
+    let (iz0, iz1, iz2) = (1.0 / z0, 1.0 / z1, 1.0 / z2)
+    let (n0, n1, n2) = (mesh.norms[i0], mesh.norms[i1], mesh.norms[i2])
+    let (r0, r1, r2) = (mesh.restPos[i0], mesh.restPos[i1], mesh.restPos[i2])
+
+    for py in yMin .. yMax:
+      let yf = float64(py) + 0.5
+      let rowBase = py * w
+      for px in xMin .. xMax:
+        let xf = float64(px) + 0.5
+        let s0 = edgeFn(u1, v1, u2, v2, xf, yf) * invArea
+        if s0 < -1e-5: continue
+        let s1 = edgeFn(u2, v2, u0, v0, xf, yf) * invArea
+        if s1 < -1e-5: continue
+        let s2 = 1.0 - s0 - s1
+        if s2 < -1e-5: continue
+
+        let invZ = s0 * iz0 + s1 * iz1 + s2 * iz2
+        if invZ <= 0.0: continue
+        let z = 1.0 / invZ
+        let idx = rowBase + px
+        if float32(z) >= fb.depth[idx]: continue
+
+        let w0 = s0 * iz0 * z
+        let w1 = s1 * iz1 * z
+        let w2 = 1.0 - w0 - w1
+        let wp = p0 * w0 + p1 * w1 + p2 * w2
+        let rp = r0 * w0 + r1 * w1 + r2 * w2
+        var n = normalized(n0 * w0 + n1 * w1 + n2 * w2)
+        if dot(n, cam.eye - wp) < 0.0: n = -n
+        fb.writePixel(idx, float32(z), shadeEndoscopic(cam, wp, rp, n, mat), segId)
+
+proc applyOptics*(
+  fb: var FrameBuffer,
+  cam: CamParams,
+  params: OpticsParams,
+  smokeHazeBoost: float32 = 0.0'f32,
+  warmCavity: bool = true,
+  warpDepthSeg: bool = false,
+) =
+  applyEndoscopicOptics(
+    fb.rgb, fb.depth, fb.seg, fb.opticsScratch,
+    fb.width, fb.height,
+    cam.eye, cam.right, cam.camUp, cam.fwd, cam.lightPos,
+    cam.focal, cam.invFocal, cam.cx, cam.cy, cam.fovDeg,
+    params, smokeHazeBoost = smokeHazeBoost, warmCavity = warmCavity, warpDepthSeg = warpDepthSeg,
+  )
+
 proc packDepthBytes*(fb: FrameBuffer): seq[byte] =
   let nBytes = fb.depth.len * sizeof(float32)
   result = newSeqUninit[byte](nBytes)
@@ -864,45 +1044,52 @@ proc drawFloorGrid*(fb: var FrameBuffer, cam: CamParams, floorZ: float64, halfEx
 proc drawFemMesh*(
   fb: var FrameBuffer,
   cam: CamParams,
-  fem: FemMesh,
+  fem: var FemMesh,
   groupMats: openArray[Material],
   groupSegs: openArray[byte],
   innerWoundHighlight = false,
   woundMat: Material = makeTissueMat(rgb(185, 62, 68)),
 ) =
-  let nv = fem.pos.len
-  if nv == 0 or fem.surfTris.len == 0: return
-  let hasRest = fem.restPos.len == nv
+  ## Renders the Loop-subdivided organic visual skin linearly bound to `fem` (zero allocs).
+  if fem.pos.len == 0 or fem.surfTris.len == 0: return
+  fem.updateVisualSkin()
+  let nv = fem.vis.nVerts
+  if nv == 0 or fem.vis.tris.len == 0: return
+  let hasBlood = fem.vis.bloodStain.len == nv
+  let hasBile = fem.vis.bileStain.len == nv
 
-  # 1. Area-weighted smooth per-vertex normals
+  # 1. Area-weighted smooth per-vertex normals on the curved visual manifold
   fb.vNorms.setLen(nv)
   for i in 0 ..< nv: fb.vNorms[i] = Vec3Zero
-  for tri in fem.surfTris:
+  for tri in fem.vis.tris:
     let (i0, i1, i2) = (tri.idx[0], tri.idx[1], tri.idx[2])
-    let fn = cross(fem.pos[i1] - fem.pos[i0], fem.pos[i2] - fem.pos[i0])
+    let fn = cross(fem.vis.pos[i1] - fem.vis.pos[i0], fem.vis.pos[i2] - fem.vis.pos[i0])
     fb.vNorms[i0] += fn
     fb.vNorms[i1] += fn
     fb.vNorms[i2] += fn
   for i in 0 ..< nv:
     fb.vNorms[i] = normalized(fb.vNorms[i], vec3(0.0, 0.0, 1.0))
 
-  # 2. Project all vertices once
+  # 2. Project all visual vertices once
   fb.projU.setLen(nv); fb.projV.setLen(nv); fb.projZ.setLen(nv)
   for i in 0 ..< nv:
-    let (u, v, z) = cam.projectPoint(fem.pos[i])
+    let (u, v, z) = cam.projectPoint(fem.vis.pos[i])
     fb.projU[i] = u; fb.projV[i] = v; fb.projZ[i] = z
 
   let w = fb.width; let h = fb.height
-  for tri in fem.surfTris:
+  for tri in fem.vis.tris:
     let (i0, i1, i2) = (tri.idx[0], tri.idx[1], tri.idx[2])
     let (z0, z1, z2) = (fb.projZ[i0], fb.projZ[i1], fb.projZ[i2])
     if z0 <= NearPlane or z1 <= NearPlane or z2 <= NearPlane: continue
 
-    let (p0, p1, p2) = (fem.pos[i0], fem.pos[i1], fem.pos[i2])
+    let (p0, p1, p2) = (fem.vis.pos[i0], fem.vis.pos[i1], fem.vis.pos[i2])
     let faceN = cross(p1 - p0, p2 - p0)
-    if norm2(faceN) < 1e-22: continue
+    let fn2 = norm2(faceN)
+    if fn2 < 1e-22: continue
     let cent = (p0 + p1 + p2) * (1.0 / 3.0)
-    if dot(faceN, cam.eye - cent) < -0.10 * norm(faceN) * norm(cam.eye - cent): continue
+    let viewV = cam.eye - cent
+    let ndv = dot(faceN, viewV)
+    if ndv < 0.0 and ndv * ndv > 0.01 * fn2 * norm2(viewV): continue
 
     let (u0, v0) = (fb.projU[i0], fb.projV[i0])
     let (u1, v1) = (fb.projU[i1], fb.projV[i1])
@@ -923,9 +1110,7 @@ proc drawFemMesh*(
     let segId = groupSegs[clamp(int(tri.groupId), 0, groupSegs.high)]
     let (iz0, iz1, iz2) = (1.0 / z0, 1.0 / z1, 1.0 / z2)
     let (n0, n1, n2) = (fb.vNorms[i0], fb.vNorms[i1], fb.vNorms[i2])
-    let (r0, r1, r2) =
-      if hasRest: (fem.restPos[i0], fem.restPos[i1], fem.restPos[i2])
-      else: (p0, p1, p2)
+    let (r0, r1, r2) = (fem.vis.restPos[i0], fem.vis.restPos[i1], fem.vis.restPos[i2])
 
     for py in yMin .. yMax:
       let yf = float64(py) + 0.5
@@ -960,6 +1145,20 @@ proc drawFemMesh*(
             mat.base = lerpRgb(baseMat.base, woundMat.base, sBlend)
             mat.specGain = baseMat.specGain * (1.0'f32 - sBlend) + woundMat.specGain * sBlend
             mat.texParam = sBlend
+        if hasBlood:
+          let bs = clamp(fem.vis.bloodStain[i0] * float32(w0) + fem.vis.bloodStain[i1] * float32(w1) + fem.vis.bloodStain[i2] * float32(w2), 0.0'f32, 1.0'f32)
+          if bs > 0.01'f32:
+            # Glossy wet hemoglobin crimson pooling film over tissue surface
+            mat.base = lerpRgb(mat.base, rgb(92, 8, 14), 0.78'f32 * bs)
+            mat.specGain = min(0.95'f32, mat.specGain + 0.42'f32 * bs)
+            mat.specPow = min(72.0'f32, mat.specPow + 26.0'f32 * bs)
+            mat.bumpAmp *= (1.0'f32 - 0.55'f32 * bs)
+        if hasBile:
+          let bi = clamp(fem.vis.bileStain[i0] * float32(w0) + fem.vis.bileStain[i1] * float32(w1) + fem.vis.bileStain[i2] * float32(w2), 0.0'f32, 1.0'f32)
+          if bi > 0.01'f32:
+            mat.base = lerpRgb(mat.base, rgb(138, 152, 22), 0.72'f32 * bi)
+            mat.specGain = min(0.90'f32, mat.specGain + 0.30'f32 * bi)
+            mat.specPow = min(64.0'f32, mat.specPow + 18.0'f32 * bi)
         fb.writePixel(idx, float32(z), shadeEndoscopic(cam, wp, rp, n, mat), segId)
 
 # Exact analytic 3D ray-capsule rasterizer with cylindrical material coords (near-plane clipped for wrist cams!)
@@ -1250,14 +1449,20 @@ proc drawInstrument*(
   jawEmissive = 0.0'f32,
   warmEnv = true,
 ) =
-  let collarPos = g.clevis - g.eFwd * 0.014
+  let sDir = if norm2(g.eShaft) > 0.25: g.eShaft else: g.eFwd
+  let collarPos = g.clevis - sDir * 0.014
+  let clevisBack = g.clevis - sDir * 0.0024
   let shaftMat = makeMetalMat(rgb(132, 142, 158), specPow = 58.0'f32, specGain = 0.78'f32, texKind = tkBrushedMetal, bumpAmp = 0.09'f32, warmEnv = warmEnv)
   var collarMat = makeMetalMat(collarCol, specPow = 28.0'f32, specGain = 0.34'f32, texKind = tkMatteCollar, bumpAmp = 0.11'f32, warmEnv = warmEnv)
   collarMat.metallic = 0.28'f32
+  let clevisMat = makeMetalMat(rgb(172, 184, 200), specPow = 68.0'f32, specGain = 0.86'f32, texKind = tkBrushedMetal, bumpAmp = 0.07'f32, warmEnv = warmEnv)
   let jawMat = makeMetalMat(jawCol, specPow = 66.0'f32, specGain = 0.84'f32, emissive = jawEmissive, texKind = tkKnurledJaw, bumpAmp = 0.14'f32, warmEnv = warmEnv)
 
+  # Trocar-aligned cannula shaft & wrist collar -> EndoWrist clevis pulley joint -> articulated jaws
   fb.drawCapsule(cam, g.sBack, collarPos, g.profile.shaftRadius, shaftMat, segId, minPixelRadius = 0.9, refDir = g.eOpen)
-  fb.drawCapsule(cam, collarPos, g.clevis, g.profile.shaftRadius * 1.12, collarMat, segId, minPixelRadius = 0.9, refDir = g.eOpen)
+  fb.drawCapsule(cam, collarPos, clevisBack, g.profile.shaftRadius * 1.12, collarMat, segId, minPixelRadius = 0.9, refDir = g.eOpen)
+  fb.drawSphere(cam, g.clevis, g.profile.shaftRadius * 0.96, clevisMat, segId, minPixelRadius = 1.0)
+  fb.drawCapsule(cam, g.clevis, g.clevis + g.eFwd * 0.0020, g.profile.shaftRadius * 0.82, clevisMat, segId, minPixelRadius = 0.85, refDir = g.eOpen)
   fb.drawCapsule(cam, g.uBase, g.uTip, max(g.profile.jawRadius * 1.15, 0.00105), jawMat, segId, minPixelRadius = 0.8, refDir = g.eOpen)
   fb.drawCapsule(cam, g.lBase, g.lTip, max(g.profile.jawRadius * 1.15, 0.00105), jawMat, segId, minPixelRadius = 0.8, refDir = g.eOpen)
 
@@ -1272,18 +1477,22 @@ proc drawHelicalTacker*(
   firing = false,
   warmEnv = true,
 ) =
-  let collarPos = g.clevis - g.eFwd * 0.015
+  let sDir = if norm2(g.eShaft) > 0.25: g.eShaft else: g.eFwd
+  let collarPos = g.clevis - sDir * 0.015
+  let clevisBack = g.clevis - sDir * 0.0022
   let tipEnd = g.clevis + g.eFwd * g.profile.jawLength
   let coilStart = g.clevis + g.eFwd * (g.profile.jawLength - 0.0032)
   let shaftMat = makeMetalMat(rgb(138, 148, 164), specPow = 58.0'f32, specGain = 0.78'f32, texKind = tkBrushedMetal, bumpAmp = 0.09'f32, warmEnv = warmEnv)
   var collarMat = makeMetalMat(collarCol, specPow = 28.0'f32, specGain = 0.36'f32, texKind = tkMatteCollar, bumpAmp = 0.11'f32, warmEnv = warmEnv)
   collarMat.metallic = 0.28'f32
+  let clevisMat = makeMetalMat(rgb(176, 188, 204), specPow = 68.0'f32, specGain = 0.86'f32, texKind = tkBrushedMetal, bumpAmp = 0.07'f32, warmEnv = warmEnv)
   let barrelMat = makeMetalMat(rgb(212, 224, 238), specPow = 68.0'f32, specGain = 0.86'f32, texKind = tkBrushedMetal, bumpAmp = 0.08'f32, warmEnv = warmEnv)
   let coilCol = if firing: rgb(110, 255, 224) else: rgb(180, 232, 252)
   let coilMat = makeMetalMat(coilCol, specPow = 74.0'f32, specGain = 0.90'f32, emissive = (if firing: 0.42'f32 else: 0.0'f32), texKind = tkBrushedMetal, bumpAmp = 0.06'f32, warmEnv = warmEnv)
 
   fb.drawCapsule(cam, g.sBack, collarPos, g.profile.shaftRadius, shaftMat, segId, minPixelRadius = 0.9, refDir = g.eOpen)
-  fb.drawCapsule(cam, collarPos, g.clevis, g.profile.shaftRadius * 1.15, collarMat, segId, minPixelRadius = 0.9, refDir = g.eOpen)
+  fb.drawCapsule(cam, collarPos, clevisBack, g.profile.shaftRadius * 1.15, collarMat, segId, minPixelRadius = 0.9, refDir = g.eOpen)
+  fb.drawSphere(cam, g.clevis, g.profile.shaftRadius * 0.96, clevisMat, segId, minPixelRadius = 1.0)
   fb.drawCapsule(cam, g.clevis, coilStart, g.profile.shaftRadius * 0.96, barrelMat, segId, minPixelRadius = 0.9, refDir = g.eOpen)
   fb.drawCapsule(cam, coilStart, tipEnd, g.profile.jawRadius * 1.05, coilMat, segId, minPixelRadius = 0.9, refDir = g.eOpen)
 
@@ -1332,6 +1541,7 @@ proc drawClothMesh*(
   if nv == 0 or c.tris.len == 0: return
   let hasUv = c.uv.len == nv
   let hasRest = c.restPos.len == nv
+  let hasBlood = c.bloodStain.len == nv
 
   # 1. Area-weighted smooth per-vertex normals
   fb.vNorms.setLen(nv)
@@ -1429,10 +1639,21 @@ proc drawClothMesh*(
           var mLoc = mat
           if isBorder or isCenterStripe:
             mLoc.base = stripeCol
+          if hasBlood:
+            let bs = clamp(c.bloodStain[i0] * float32(w0) + c.bloodStain[i1] * float32(w1) + c.bloodStain[i2] * float32(w2), 0.0'f32, 1.0'f32)
+            if bs > 0.01'f32:
+              mLoc.base = lerpRgb(mLoc.base, rgb(104, 10, 16), 0.76'f32 * bs)
+              mLoc.specGain = min(0.90'f32, mLoc.specGain + 0.36'f32 * bs)
           let cShaded = shadeEndoscopic(cam, wp, rp, n, mLoc)
           fb.writePixel(idx, float32(z), cShaded, segId)
         elif isTranslucent:
-          let cShaded = shadeEndoscopic(cam, wp, rp, n, mat)
+          var mLoc = mat
+          if hasBlood:
+            let bs = clamp(c.bloodStain[i0] * float32(w0) + c.bloodStain[i1] * float32(w1) + c.bloodStain[i2] * float32(w2), 0.0'f32, 1.0'f32)
+            if bs > 0.01'f32:
+              mLoc.base = lerpRgb(mLoc.base, rgb(108, 12, 18), 0.72'f32 * bs)
+              mLoc.specGain = min(0.90'f32, mLoc.specGain + 0.32'f32 * bs)
+          let cShaded = shadeEndoscopic(cam, wp, rp, n, mLoc)
           let viewDir = normalized(cam.eye - wp)
           let rim = float32(1.0 - abs(dot(n, viewDir)))
           let a = clamp(translucentAlpha + 0.24'f32 * rim * rim, 0.12'f32, 0.92'f32)
@@ -1441,3 +1662,368 @@ proc drawClothMesh*(
             fb.seg[idx] = segId
         else:
           fb.writePixel(idx, float32(z), shadeEndoscopic(cam, wp, rp, n, mat), segId)
+
+# AAA Procedural Cobweb & Wet Areolar Fascia ("Angel-Hair" Connective Tissue) Renderer
+
+func hash22Web(ix, iy: int32): (float32, float32) {.inline.} =
+  var h = uint32(ix) * 374761393'u32 + uint32(iy) * 668265263'u32
+  h = (h xor (h shr 13)) * 1274126177'u32
+  let hx = float32((h xor (h shr 16)) and 0xFFFF'u32) * (1.0'f32 / 65536.0'f32)
+  h = h * 1664525'u32 + 1013904223'u32
+  let hy = float32((h xor (h shr 16)) and 0xFFFF'u32) * (1.0'f32 / 65536.0'f32)
+  (0.14'f32 + 0.72'f32 * hx, 0.14'f32 + 0.72'f32 * hy)
+
+func voronoiEdge2D(x, y: float32, fast2x2 = false): (float32, float32) {.inline.} =
+  ## Exact Euclidean distance to nearest Voronoi web filament (`sqrt(d2) - sqrt(d1)`) + cell ID.
+  ## Stretched along the tension axis, produces authentic polygonal cobweb lace & flared Y-junctions!
+  let ix = int32(floor(x)); let iy = int32(floor(y))
+  let fx = x - float32(ix); let fy = y - float32(iy)
+  var d1 = 8.0'f32; var d2 = 8.0'f32; var bestId = 0.0'f32
+  let lox = if fast2x2: (if fx < 0.5'f32: -1'i32 else: 0'i32) else: -1'i32
+  let hix = if fast2x2: lox + 1'i32 else: 1'i32
+  let loy = if fast2x2: (if fy < 0.5'f32: -1'i32 else: 0'i32) else: -1'i32
+  let hiy = if fast2x2: loy + 1'i32 else: 1'i32
+  for dy in loy .. hiy:
+    for dx in lox .. hix:
+      let (rx, ry) = hash22Web(ix + dx, iy + dy)
+      let vx = float32(dx) + rx - fx
+      let vy = float32(dy) + ry - fy
+      let dd = vx * vx + vy * vy
+      if dd < d1:
+        d2 = d1; d1 = dd; bestId = rx
+      elif dd < d2:
+        d2 = dd
+  (sqrt(d2) - sqrt(d1), bestId)
+
+proc drawGossamerStrand*(
+  fb: var FrameBuffer,
+  cam: CamParams,
+  p0, p1: Vec3,
+  r0, r1: float64,
+  col: Rgb,
+  maxAlpha: float32,
+  segId: byte = SegFiber,
+  blanch: float32 = 0.0'f32,
+) =
+  ## Renders a delicate, feathered, translucent 3D wet silk / collagen filament (zero opaque picket-fence bars!).
+  let (u0, v0, z0) = cam.projectPoint(p0)
+  let (u1, v1, z1) = cam.projectPoint(p1)
+  if z0 <= NearPlane or z1 <= NearPlane: return
+  let pr0 = max(0.55, r0 * cam.focal / z0)
+  let pr1 = max(0.55, r1 * cam.focal / z1)
+  let padR = max(pr0, pr1) + 1.2
+  let w = fb.width; let h = fb.height
+  let xMin = max(0, int(floor(min(u0, u1) - padR)))
+  let xMax = min(w - 1, int(ceil(max(u0, u1) + padR)))
+  let yMin = max(0, int(floor(min(v0, v1) - padR)))
+  let yMax = min(h - 1, int(ceil(max(v0, v1) + padR)))
+  if xMin > xMax or yMin > yMax: return
+
+  let du = u1 - u0; let dv = v1 - v0
+  let segLen2 = du * du + dv * dv
+  let invSegLen2 = if segLen2 > 1e-9: 1.0 / segLen2 else: 0.0
+  let iz0 = 1.0 / z0; let iz1 = 1.0 / z1
+  let coreCol = lerpRgb(col, rgb(255, 250, 246), clamp(0.45'f32 + 0.40'f32 * blanch, 0.0'f32, 0.92'f32))
+  let edgeCol = rgb(col.r * 0.88'f32, col.g * 0.84'f32, col.b * 0.85'f32)
+
+  for py in yMin .. yMax:
+    let yf = float64(py) + 0.5
+    let rowBase = py * w
+    for px in xMin .. xMax:
+      let xf = float64(px) + 0.5
+      let t = if segLen2 > 1e-9: clamp(((xf - u0) * du + (yf - v0) * dv) * invSegLen2, 0.0, 1.0) else: 0.5
+      let cu = u0 + du * t
+      let cv = v0 + dv * t
+      let dx = xf - cu; let dy = yf - cv
+      let pr = pr0 * (1.0 - t) + pr1 * t
+      let d2 = dx * dx + dy * dy
+      let prOuter = pr + 0.65
+      if d2 >= prOuter * prOuter: continue
+      let invZ = iz0 * (1.0 - t) + iz1 * t
+      if invZ <= 0.0: continue
+      let z = float32(1.0 / invZ)
+      let idx = rowBase + px
+      if z >= fb.depth[idx]: continue
+
+      let distNorm = float32(sqrt(d2) / prOuter)
+      # Smooth Gaussian-like wet silk profile: luminous pearlescent specular centerline, sheer edges
+      let profile = (1.0'f32 - distNorm) * (1.0'f32 - distNorm)
+      let alpha = clamp(maxAlpha * profile, 0.0'f32, 0.82'f32)
+      if alpha < 0.02'f32: continue
+      let specCore = clamp(1.0'f32 - distNorm * 1.9'f32, 0.0'f32, 1.0'f32)
+      let cPix = lerpRgb(edgeCol, coreCol, specCore * specCore)
+      fb.blendPixel(idx, cPix, alpha)
+      if alpha >= 0.32'f32:
+        fb.seg[idx] = segId
+
+proc drawFasciaWebTriangle*(
+  fb: var FrameBuffer,
+  cam: CamParams,
+  p0, p1, p2: Vec3,
+  u0, v0, u1, v1, u2, v2: float32,
+  e0, e1, e2: float32,
+  stretch: float32,
+  baseCol: Rgb,
+  isFatty: bool = false,
+  isSerosal: bool = false,
+  segId: byte = SegFiber,
+) =
+  ## AAA procedural stretched-Voronoi cobweb & wet areolar peritoneal fascia rasterizer.
+  ## Renders organic elongated polygonal spiderweb filaments, open lacy fenestrations, flared
+  ## vessel attachment aprons, traction-driven blanching, wet coaxial specular sheen & capillaries.
+  let (su0, sv0, z0) = cam.projectPoint(p0)
+  let (su1, sv1, z1) = cam.projectPoint(p1)
+  let (su2, sv2, z2) = cam.projectPoint(p2)
+  if z0 <= NearPlane or z1 <= NearPlane or z2 <= NearPlane: return
+
+  let area = edgeFn(su0, sv0, su1, sv1, su2, sv2)
+  if abs(area) < 1e-5: return
+  let invArea = 1.0 / area
+
+  let w = fb.width; let h = fb.height
+  let xMin = max(0, int(floor(min3(su0, su1, su2))))
+  let xMax = min(w - 1, int(ceil(max3(su0, su1, su2))))
+  let yMin = max(0, int(floor(min3(sv0, sv1, sv2))))
+  let yMax = min(h - 1, int(ceil(max3(sv0, sv1, sv2))))
+  if xMin > xMax or yMin > yMax: return
+
+  let n = normalized(cross(p1 - p0, p2 - p0), vec3(0.0, -1.0, 0.0))
+  let cent = (p0 + p1 + p2) * (1.0 / 3.0)
+  let toCam = cam.eye - cent
+  let distCam = max(0.012, norm(toCam))
+  let viewDir = toCam / distCam
+  let ndotv = float32(abs(dot(n, viewDir)))
+  # Coaxial wet laparoscopic illumination + backlit grazing Fresnel silver-silk rim
+  let rim = 1.0'f32 - ndotv
+  let atten = float32(clamp(0.095 / (0.040 + 0.55 * distCam + 1.8 * distCam * distCam), 0.52, 1.38))
+  let lightBase = clamp((0.46'f32 + 0.44'f32 * ndotv + 0.36'f32 * rim * rim) * atten, 0.35'f32, 1.32'f32)
+
+  let st = clamp(stretch, 0.85'f32, 2.5'f32)
+  # Anisotropic tension elongation: cobweb pores elongate along V (traction direction) as stretch rises!
+  let vStretch = 1.0'f32 / (0.58'f32 + 0.62'f32 * st)
+  let blanch = clamp((st - 1.00'f32) * 0.80'f32, 0.0'f32, 1.0'f32)
+  let isLowRes = w <= 96
+  let (iz0, iz1, iz2) = (1.0 / z0, 1.0 / z1, 1.0 / z2)
+
+  let strandScaleU = if isSerosal: 5.2'f32 else: 6.0'f32
+  let strandScaleV = if isSerosal: 2.6'f32 else: 3.0'f32
+  let macroWidth = (if isSerosal: 0.135'f32 elif isFatty: 0.175'f32 else: 0.158'f32) / (0.85'f32 + 0.28'f32 * st)
+  let veilGain = (if isSerosal: 0.055'f32 elif isFatty: 0.20'f32 else: 0.22'f32) / (0.78'f32 + 0.42'f32 * st)
+  let ivoryHi = rgb(255, 252, 250)
+  let fatTint = rgb(232, 188, 178)  # subtle translucent rose-peritoneal contrast tint against golden retroperitoneum
+  let capCol = rgb(202, 56, 68)
+
+  for py in yMin .. yMax:
+    let yf = float64(py) + 0.5
+    let rowBase = py * w
+    for px in xMin .. xMax:
+      let xf = float64(px) + 0.5
+      let s0 = edgeFn(su1, sv1, su2, sv2, xf, yf) * invArea
+      if s0 < -1e-5: continue
+      let s1 = edgeFn(su2, sv2, su0, sv0, xf, yf) * invArea
+      if s1 < -1e-5: continue
+      let s2 = 1.0 - s0 - s1
+      if s2 < -1e-5: continue
+
+      let invZ = s0 * iz0 + s1 * iz1 + s2 * iz2
+      if invZ <= 0.0: continue
+      let z = 1.0 / invZ
+      let idx = rowBase + px
+      if float32(z) >= fb.depth[idx]: continue
+
+      let w0 = float32(s0 * iz0 * z)
+      let w1 = float32(s1 * iz1 * z)
+      let w2 = 1.0'f32 - w0 - w1
+      let uu = u0 * w0 + u1 * w1 + u2 * w2
+      let vv = v0 * w0 + v1 * w1 + v2 * w2
+      let edgeM = e0 * w0 + e1 * w1 + e2 * w2
+
+      # Organic domain warp eliminates straight grid lines
+      let wn1 = vnoise2(uu * 4.6'f32 + 1.3'f32, vv * 3.8'f32 - 2.1'f32) - 0.5'f32
+      let wu = uu + wn1 * 0.095'f32
+      let wv = vv + wn1 * 0.075'f32
+
+      # Octave 1: Primary stretched Voronoi cobweb strands (polygonal lacy web + concave Y-junctions)
+      let (ed1, cid1) = voronoiEdge2D(wu * strandScaleU, wv * strandScaleV * vStretch, fast2x2 = isLowRes)
+      let macroStrand = 1.0'f32 - smoothstepf(0.0'f32, macroWidth, ed1)
+      # Crisp luminous core right down the spine of each collagen bundle
+      let strandCore = 1.0'f32 - smoothstepf(0.0'f32, macroWidth * 0.42'f32, ed1)
+
+      # Octave 2: Fine gossamer "angel-hair" sub-filaments crisscrossing inside macro cobweb holes
+      var microStrand = 0.0'f32
+      if not isLowRes:
+        let (ed2, _) = voronoiEdge2D(wu * 14.2'f32 + 7.3'f32, wv * 7.6'f32 * vStretch - 4.1'f32, fast2x2 = true)
+        microStrand = (1.0'f32 - smoothstepf(0.0'f32, 0.115'f32, ed2)) * 0.56'f32
+
+      let webStrand = max(macroStrand, microStrand)
+
+      # Organic fenestrated holes: open airy cobweb windows; denser cells hold whisper-thin wet film
+      let cellFilm = smoothstepf(0.42'f32, 0.90'f32, cid1) * veilGain
+      # Flared peritoneal attachment apron smoothly merges the cobweb onto both vessel/organ walls
+      let endDist = min(vv, 1.0'f32 - vv)
+      let apronGain = if isSerosal: 0.22'f32 else: 0.44'f32
+      let apron = (1.0'f32 - smoothstepf(0.0'f32, 0.20'f32, endDist)) * (0.68'f32 + 0.32'f32 * (wn1 + 0.5'f32))
+
+      # Ragged lacy free/torn boundary: cobweb threads trail organically to zero with ZERO straight quad seam!
+      var edgeFade = 1.0'f32
+      if edgeM < 0.99'f32:
+        edgeFade = smoothstepf(0.14'f32, 0.72'f32, edgeM + wn1 * 0.42'f32 + macroStrand * 0.34'f32)
+        if edgeFade <= 0.02'f32: continue
+
+      let strandGain = if isSerosal: 0.56'f32 elif isFatty: 0.78'f32 else: 0.70'f32
+      let alpha = clamp((cellFilm + webStrand * strandGain + apron * apronGain) * edgeFade, 0.0'f32, 0.88'f32)
+      if alpha < 0.025'f32: continue
+
+      # Living wet surgical tissue shading: warm pearlescent ivory + traction blanching + capillary streaks + wet glint
+      var col = baseCol
+      if isFatty:
+        col = lerpRgb(col, fatTint, clamp(apron * 0.38'f32 + cellFilm * 1.40'f32, 0.0'f32, 0.45'f32))
+      # Subtle living micro-capillaries woven through ~28% of primary fascia bundles
+      if cid1 > 0.70'f32 and macroStrand > 0.32'f32:
+        col = lerpRgb(col, capCol, (if isFatty: 0.50'f32 else: 0.40'f32) * macroStrand * (1.0'f32 - 0.52'f32 * blanch))
+      # Pearlescent silver-white specular highlight & traction blanching along taut collagen spines
+      let sheen = clamp(strandCore * (0.48'f32 + 0.40'f32 * blanch) + rim * rim * 0.36'f32, 0.0'f32, 0.94'f32)
+      col = lerpRgb(col, ivoryHi, sheen)
+      let specBoost = 1.0'f32 + 0.32'f32 * strandCore * (0.55'f32 + 0.45'f32 * ndotv)
+      let lit = rgb(
+        min(255.0'f32, col.r * lightBase * specBoost),
+        min(255.0'f32, col.g * lightBase * specBoost),
+        min(255.0'f32, col.b * lightBase * specBoost),
+      )
+
+      fb.blendPixel(idx, lit, alpha)
+      if alpha >= 0.30'f32:
+        fb.seg[idx] = segId
+
+proc drawFasciaWeb*(
+  fb: var FrameBuffer,
+  cam: CamParams,
+  w: FasciaWeb,
+  windowCol: Rgb,
+  serosalCol: Rgb,
+  isFattyWindow: bool = false,
+  segId: byte = SegFiber,
+) =
+  ## Renders the entire elastic cobweb fascia system:
+  ##   1. Curved catenary-pinched translucent Voronoi cobweb membrane bays between adjacent intact strands.
+  ##   2. Delicate Poisson-thinned translucent wet silk cables along live deformed 4-segment splines.
+  ##   3. Viscoelastically recoiling frayed cobweb wisps on freshly severed fibers.
+  let nS = min(w.strands.len, 64)
+  if nS == 0: return
+  let isLowRes = cam.width <= 96
+
+  # Count intact bay neighbors per strand on the stack (zero heap allocs!) so exposed/torn boundaries curve & fray
+  var leftConn, rightConn: array[64, bool]
+  var archNeighbor: array[64, int32]
+  for i in 0 ..< nS: archNeighbor[i] = -1'i32
+  for bay in w.bays:
+    if bay.sA < 64'i32 and bay.sB < 64'i32 and w.strands[bay.sA].intact and w.strands[bay.sB].intact:
+      rightConn[bay.sA] = true
+      leftConn[bay.sB] = true
+      if archNeighbor[bay.sA] < 0'i32: archNeighbor[bay.sA] = bay.sB
+      if archNeighbor[bay.sB] < 0'i32: archNeighbor[bay.sB] = bay.sA
+
+  # 1. Translucent procedural cobweb membrane bays
+  for bay in w.bays:
+    template stA: FasciaStrand = w.strands[bay.sA]
+    template stB: FasciaStrand = w.strands[bay.sB]
+    if not (stA.intact and stB.intact): continue
+
+    let isSer = bay.kind != 0'i32
+    let col = if isSer: serosalCol else: windowCol
+    let stretchAvg = float32(0.5 * (stA.stretch + stB.stretch))
+    # Serosal sheets feather softly on all outer edges; window sheets feather on exposed/torn edges
+    let edgeA = if (not isSer) and leftConn[bay.sA]: 1.0'f32 else: 0.0'f32
+    let edgeB = if (not isSer) and rightConn[bay.sB]: 1.0'f32 else: 0.0'f32
+
+    var ptsA = [stA.pa, stA.q[0], stA.q[1], stA.q[2], stA.pb]
+    var ptsB = [stB.pa, stB.q[0], stB.q[1], stB.q[2], stB.pb]
+
+    # Deep concave spiderweb catenary arch on every exposed or torn free boundary!
+    if (not isSer) and edgeA < 0.5'f32:
+      for r in 1..3:
+        let pinch = 0.36 * sin(float64(r) * 0.25 * PI)
+        ptsA[r] = ptsA[r] * (1.0 - pinch) + ptsB[r] * pinch
+    if (not isSer) and edgeB < 0.5'f32:
+      for r in 1..3:
+        let pinch = 0.36 * sin(float64(r) * 0.25 * PI)
+        ptsB[r] = ptsB[r] * (1.0 - pinch) + ptsA[r] * pinch
+
+    if isLowRes:
+      # Fast 2-row curved bay for 64x64/84x84 high-FPS RL training
+      const rows = [(0, 2), (2, 4)]
+      for (r0, r1) in rows:
+        let v0 = float32(r0) * 0.25'f32
+        let v1 = float32(r1) * 0.25'f32
+        fb.drawFasciaWebTriangle(
+          cam, ptsA[r0], ptsB[r0], ptsB[r1],
+          bay.u0, v0, bay.u1, v0, bay.u1, v1,
+          edgeA, edgeB, edgeB, stretchAvg, col,
+          isFatty = (isFattyWindow and not isSer), isSerosal = isSer, segId = segId,
+        )
+        fb.drawFasciaWebTriangle(
+          cam, ptsA[r0], ptsB[r1], ptsA[r1],
+          bay.u0, v0, bay.u1, v1, bay.u0, v1,
+          edgeA, edgeB, edgeA, stretchAvg, col,
+          isFatty = (isFattyWindow and not isSer), isSerosal = isSer, segId = segId,
+        )
+    else:
+      # Full 4-row curved catenary bay following all 3 live interior XPBD nodes!
+      for r in 0..3:
+        let v0 = float32(r) * 0.25'f32
+        let v1 = float32(r + 1) * 0.25'f32
+        fb.drawFasciaWebTriangle(
+          cam, ptsA[r], ptsB[r], ptsB[r + 1],
+          bay.u0, v0, bay.u1, v0, bay.u1, v1,
+          edgeA, edgeB, edgeB, stretchAvg, col,
+          isFatty = (isFattyWindow and not isSer), isSerosal = isSer, segId = segId,
+        )
+        fb.drawFasciaWebTriangle(
+          cam, ptsA[r], ptsB[r + 1], ptsA[r + 1],
+          bay.u0, v0, bay.u1, v1, bay.u0, v1,
+          edgeA, edgeB, edgeA, stretchAvg, col,
+          isFatty = (isFattyWindow and not isSer), isSerosal = isSer, segId = segId,
+        )
+
+  # 2. Delicate Poisson-thinned translucent tension filaments along boundary/isolated strands & serosal fans
+  for i in 0 ..< nS:
+    template st: FasciaStrand = w.strands[i]
+    let isSer = st.kind != 0'i32
+    let col = if isSer: serosalCol else: windowCol
+    if st.intact:
+      let inInterior = leftConn[i] and rightConn[i]
+      let isolated = (not leftConn[i]) and (not rightConn[i])
+      # Prominent delicate silk cable on free/torn borders & isolated strands; subtle tension fiber inside intact web
+      let baseR =
+        if isolated: 0.00028
+        elif not inInterior: 0.00024
+        else: 0.00016
+      let alphaS =
+        if isolated: 0.62'f32
+        elif not inInterior: 0.48'f32
+        else: 0.24'f32
+      let thin = 1.0 / sqrt(max(0.85, st.stretch))
+      let blanch = float32(clamp((st.stretch - 1.0) * 0.85, 0.0, 1.0))
+      var pts = [st.pa, st.q[0], st.q[1], st.q[2], st.pb]
+      # Match the exact concave spiderweb catenary arch on free/torn boundary edges!
+      if (not isSer) and (not inInterior) and (not isolated) and archNeighbor[i] >= 0'i32:
+        template nb: FasciaStrand = w.strands[archNeighbor[i]]
+        let nbPts = [nb.pa, nb.q[0], nb.q[1], nb.q[2], nb.pb]
+        for r in 1..3:
+          let pinch = 0.36 * sin(float64(r) * 0.25 * PI)
+          pts[r] = pts[r] * (1.0 - pinch) + nbPts[r] * pinch
+      # Taper waist thinner in middle, flaring gently onto vessel/organ walls!
+      const radMult = [1.45, 0.95, 0.78, 0.95, 1.45]
+      for k in 0..3:
+        fb.drawGossamerStrand(
+          cam, pts[k], pts[k + 1],
+          baseR * radMult[k] * thin, baseR * radMult[k + 1] * thin,
+          col, alphaS, segId = segId, blanch = blanch,
+        )
+    elif st.snapped and st.snappedAge < 0.65:
+      # Recently torn elastic cobweb wisps recoiling smoothly back onto vessel/organ anchors!
+      let fade = float32(clamp(1.0 - st.snappedAge / 0.65, 0.0, 1.0))
+      let aWisp = 0.48'f32 * fade * fade
+      if aWisp > 0.03'f32:
+        fb.drawGossamerStrand(cam, st.pa, st.q[0], 0.00028, 0.00010, col, aWisp, segId = segId, blanch = 0.5'f32)
+        fb.drawGossamerStrand(cam, st.pb, st.q[2], 0.00028, 0.00010, col, aWisp, segId = segId, blanch = 0.5'f32)

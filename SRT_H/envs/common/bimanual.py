@@ -79,20 +79,40 @@ def build_proprio_joint(
     jaw0: float,
     jaw1: float,
     tool_onehot: np.ndarray | None = None,
+    *,
+    use_measured: bool = False,
 ) -> np.ndarray:
-    """Pure robot proprioception (no privileged anatomy positions or phase counters)."""
+    """Pure robot proprioception (no privileged anatomy positions or phase counters).
+
+    When `use_measured=True`, reads encoder-side FK poses (`measured_pos`, `measured_quat`,
+    `measured_jaw`) including cable deadband, potentiometer homing bias, drift, and noise.
+    """
+    if use_measured and 'measured_pos' in d0 and 'measured_pos' in d1:
+        p0, q0, j0 = d0['measured_pos'], d0['measured_quat'], float(d0.get('measured_jaw', jaw0))
+        p1, q1, j1 = d1['measured_pos'], d1['measured_quat'], float(d1.get('measured_jaw', jaw1))
+    else:
+        p0, q0, j0 = d0['pos'], d0['quat'], float(jaw0)
+        p1, q1, j1 = d1['pos'], d1['quat'], float(jaw1)
     parts = [
-        d0['pos'], quat_to_rot6d(d0['quat']), [float(jaw0)],
-        d1['pos'], quat_to_rot6d(d1['quat']), [float(jaw1)],
+        p0, quat_to_rot6d(q0), [j0],
+        p1, quat_to_rot6d(q1), [j1],
     ]
     if tool_onehot is not None:
         parts.append(tool_onehot)
     return np.concatenate(parts).astype(np.float32)
 
 
-def build_sensor_tactile(d0: dict, d1: dict, j0: dict, j1: dict) -> np.ndarray:
-    """Pure physical 18-D bimanual wrist F/T + jaw pinch/clamp/shear sensor reading."""
-    return np.concatenate([
+def build_sensor_tactile(
+    d0: dict,
+    d1: dict,
+    j0: dict,
+    j1: dict,
+    *,
+    sensor_model = None,
+) -> np.ndarray:
+    """Physical 18-D bimanual wrist F/T + jaw pinch/clamp/shear sensor reading."""
+    raw = np.concatenate([
         d0['force'], d0['torque'], [j0['pinch_force'], j0['clamp_force'], j0['shear_force']],
         d1['force'], d1['torque'], [j1['pinch_force'], j1['clamp_force'], j1['shear_force']],
     ]).astype(np.float32)
+    return sensor_model.read(raw) if sensor_model is not None else raw

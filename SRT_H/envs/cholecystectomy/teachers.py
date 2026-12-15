@@ -31,12 +31,14 @@ def collect_chole_demo(
     *,
     seed: int = 0,
     randomize_scale: float = 0.0025,
+    anatomy_variant: str = 'classic',
     render_fn: Callable[[CholeSim, list[str]], np.ndarray] | None = None,
     render_stride: int = 2,
 ) -> CholeDemo:
-    env = env or CholecystectomyEnv(randomize_scale = randomize_scale, max_steps = 420)
+    env = env or CholecystectomyEnv(randomize_scale = randomize_scale, anatomy_variant = anatomy_variant, max_steps = 440)
     obs, last_info = env.reset(seed = seed)
     sim = env.sim
+    variant_tag = env._episode_anatomy_variant
 
     q_l = env._inst_quat[0].copy()
     q_r_nom = env._inst_quat[1].copy()
@@ -75,7 +77,7 @@ def collect_chole_demo(
             if render_fn is not None and (step_idx % render_stride == 0):
                 tel = last_info['telemetry']
                 frames.append(render_fn(sim, [
-                    f'Cholecystectomy Seed {seed} | Step {step_idx:3d} | {TOOL_NAMES[tool]}',
+                    f'Cholecystectomy [{variant_tag}] Seed {seed} | Step {step_idx:3d} | {TOOL_NAMES[tool]}',
                     f'Phase {phase_id}: {phase_str}',
                     f'Fascia: {tel["calot_fibers_intact"]}/{tel["calot_fibers_total"]} | Clips D/A: {tel["duct_clips"]}/{tel["artery_clips"]} | Bed: {tel["bed_fibers_intact"]}/{tel["bed_fibers_total"]}',
                     f'Blood: {tel["blood_loss_ml"]:.2f}mL | Bile: {tel["bile_leak_ml"]:.2f}mL | CBD: {tel["cbd_injured"]}',
@@ -103,9 +105,11 @@ def collect_chole_demo(
     for pt, n_go in ((calot_l, 4), (calot_m, 5), (calot_r, 7)):
         step_to(p_l_retract, 0.0, right_for_bite(pt, q_r_nom), 0.0, 1, n_go, q_r_nom)
         step_to(p_l_retract, 0.0, right_for_bite(pt, q_r_nom), 1.0, 1, 4, q_r_nom)
-    fibs = sim.fibers()
-    rem_calot = fibs['intact'] & (fibs['kind'] == 0)
-    if np.any(rem_calot):
+    for _pass in range(2):
+        fibs = sim.fibers()
+        rem_calot = fibs['intact'] & (fibs['kind'] == 0)
+        if not np.any(rem_calot):
+            break
         for mid in fibs['ab'][rem_calot].mean(axis = 1):
             step_to(p_l_retract, 0.0, right_for_bite(mid, q_r_nom), 0.0, 1, 4, q_r_nom)
             step_to(p_l_retract, 0.0, right_for_bite(mid, q_r_nom), 1.0, 1, 3, q_r_nom)
@@ -115,7 +119,7 @@ def collect_chole_demo(
         q_al = vessel_jaw_quat(pts, node_i)
         fwd = quat_rotate(q_al, np.array([0.0, 0.0, 1.0]))
         step_to(p_l_retract, 0.0, env._inst_pos[1] - fwd * 0.010, 1.0, ph_id, 6, q_al)
-        for lead, n_trk in ((0.009, 7), (0.0, 6)):
+        for lead, n_trk in ((0.009, 8), (0.0, 6)):
             for rem in range(n_trk, 0, -1):
                 if done:
                     return
@@ -128,17 +132,30 @@ def collect_chole_demo(
             if done or done_fn():
                 break
             pts = sim.vessel_state(vid)['pos']
+            q_al = vessel_jaw_quat(pts, node_i)
             step_to(p_l_retract, 0.0, right_for_bite(pt_fn(pts), q_al), 0.0, ph_id, 1, q_al)
 
     def clip_vessel(vid: int, ph_ids: tuple[int, int, int]):
         key = 'duct_clips' if vid == 1 else 'artery_clips'
-        for clip_num, (node_i, ph_id) in enumerate(zip((4, 7, 12), ph_ids), start = 1):
+        if variant_tag == 'caterpillar_artery' and vid == 2:
+            nodes = (6, 9, 13)
+        elif variant_tag == 'classic':
+            nodes = (4, 7, 12)
+        else:
+            nodes = (5, 8, 12)
+        for clip_num, (node_i, ph_id) in enumerate(zip(nodes, ph_ids), start = 1):
             if not done:
                 approach_and_close(vid, node_i, lambda p, i = node_i: p[i], ph_id, lambda c = clip_num: last_info['telemetry'][key] >= c)
 
     def cut_vessel(vid: int, ph_id: int):
         key = 'duct_cut' if vid == 1 else 'artery_cut'
-        approach_and_close(vid, 9, lambda p: 0.5 * (p[9] + p[10]), ph_id, lambda: last_info['telemetry'][key])
+        if variant_tag == 'caterpillar_artery' and vid == 2:
+            cut_i = 11
+        elif variant_tag == 'classic':
+            cut_i = 9
+        else:
+            cut_i = 10
+        approach_and_close(vid, cut_i, lambda p, i = cut_i: 0.5 * (p[i] + p[i + 1]), ph_id, lambda: last_info['telemetry'][key])
 
     # phases 2..9: align wrist, straddle open jaws, clip & divide cystic duct then artery
     clip_vessel(1, (2, 3, 4))
@@ -219,7 +236,7 @@ def chole_expert_action(env: CholecystectomyEnv) -> tuple[np.ndarray, int]:
 
     gb_com, gb_neck = sim.gb_com_and_neck()
     grasp_pt = 0.55 * gb_neck + 0.45 * gb_com + np.array([0.0, -0.002, 0.0])
-    base_neck = np.array([0.0153, 0.0005, 0.0246]) + env._anatomy_offset
+    base_neck = env._gb_grasp_rest.copy()
 
     if phase == 0:
         tl_tgt = grasp_pt if not tel['left_grasping'] else base_neck + np.array([0.0055, -0.0025, 0.0035])
@@ -248,10 +265,23 @@ def chole_expert_action(env: CholecystectomyEnv) -> tuple[np.ndarray, int]:
     elif phase in (2, 3, 4, 5, 6, 7, 8, 9):
         vid = 1 if phase <= 5 else 2
         pts = sim.vessel_state(vid)['pos']
-        node_i = 9 if phase in (5, 9) else {2: 4, 3: 7, 4: 12, 6: 4, 7: 7, 8: 12}[phase]
+        var = tel.get('anatomy_variant', 'classic')
+        if var == 'caterpillar_artery' and vid == 2:
+            cut_i = 11
+            clip_map = {6: 6, 7: 9, 8: 13}
+        elif var == 'classic':
+            cut_i = 9
+            clip_map = {2: 4, 3: 7, 4: 12, 6: 4, 7: 7, 8: 12}
+        else:
+            cut_i = 10
+            clip_map = {2: 5, 3: 8, 4: 12, 6: 5, 7: 8, 8: 12}
+        node_i = cut_i if phase in (5, 9) else clip_map[phase]
         q_r_des = vessel_jaw_quat(pts, node_i)
-        tgt = 0.5 * (pts[9] + pts[10]) if phase in (5, 9) else pts[node_i]
+        tgt = 0.5 * (pts[cut_i] + pts[cut_i + 1]) if phase in (5, 9) else pts[node_i]
         tr_tgt, jr, r_bite_off = jaw_approach_target(env._inst_pos[1], q_r, tgt, q_r_des, bite_depth = 0.0080)
+        if var != 'classic' and sim.instrument_state(1)['tool_mode'] != PHASE_TO_RIGHT_TOOL[phase]:
+            e_fwd = quat_rotate(q_r_des, np.array([0.0, 0.0, 1.0]))
+            tr_tgt, jr = tgt - e_fwd * 0.011, 1.0
     else:
         tr_tgt = np.array([-0.014, -0.018, 0.016]) + env._anatomy_offset
 

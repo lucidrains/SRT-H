@@ -46,6 +46,7 @@ type
     pos*, prevPos*, restPos*, vel*: seq[Vec3]
     uv*: seq[array[2, float64]]
     invMass*: seq[float64]
+    bloodStain*: seq[float32]
     tris*: seq[array[3, int32]]
     stretchEdges*: seq[ClothEdge]
     bendEdges*: seq[ClothEdge]
@@ -64,6 +65,7 @@ proc clear*(c: var ClothMesh) =
   c.vel.setLen(0)
   c.uv.setLen(0)
   c.invMass.setLen(0)
+  c.bloodStain.setLen(0)
   c.tris.setLen(0)
   c.stretchEdges.setLen(0)
   c.bendEdges.setLen(0)
@@ -104,6 +106,7 @@ proc initClothGrid*(
       c.vel.add(Vec3Zero)
       c.uv.add([fu, fv])
       c.invMass.add(if fixedFn(iu, iv, nx, ny): 0.0 else: vInvMass)
+      c.bloodStain.add(0.0'f32)
 
   # triangles & structural + shear edges
   for iv in 0 ..< ny:
@@ -589,3 +592,16 @@ proc solveJawClothContact*(
       let f = (-dlam * invH2) * n
       report.force += f
       report.torque += cross(q - g.clevis, f)
+
+proc depositClothStain*(
+  cm: var ClothMesh, p: Vec3, radius: float64, amount: float32,
+) =
+  ## Deposits persistent wet blood stain onto nearby cloth/mesh vertices.
+  if amount <= 0.0'f32 or cm.pos.len == 0 or cm.bloodStain.len != cm.pos.len: return
+  let r2 = radius * radius
+  let invR = 1.0 / max(radius, 1e-6)
+  for i in 0 ..< cm.pos.len:
+    let d2 = norm2(cm.pos[i] - p)
+    if d2 < r2:
+      let f = float32(1.0 - sqrt(d2) * invR)
+      cm.bloodStain[i] = min(1.0'f32, cm.bloodStain[i] + amount * f * f)
