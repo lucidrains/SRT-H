@@ -5,7 +5,7 @@ pytest := if path_exists(".venv/bin/pytest") == "true" { ".venv/bin/pytest" } el
 nim_dir := "SRT_H/envs/nim"
 nim_cache := nim_dir / "__pycache__"
 
-env_tests := "tests/test_cholecystectomy_env.py tests/test_appendectomy_env.py tests/test_inguinal_hernia_env.py tests/test_ventral_hernia_env.py tests/test_suturing_env.py tests/test_visuomotor_renderer.py"
+env_tests := "tests/test_cholecystectomy_env.py tests/test_appendectomy_env.py tests/test_inguinal_hernia_env.py tests/test_ventral_hernia_env.py tests/test_suturing_env.py tests/test_visuomotor_renderer.py tests/test_dvrk_arms.py tests/test_optics_and_staining.py tests/test_anatomical_variants.py tests/test_sim2real_upgrades.py"
 core_tests := "tests/test_model.py tests/test_dagger.py"
 
 # list available recipes
@@ -14,7 +14,7 @@ default:
 
 # typecheck all nim physics modules
 check-nim:
-    for mod in math3d fem contact cloth dvrk optics cavity fascia render chole_core append_core hernia_core ventral_core suture_core; do \
+    for mod in math3d fem contact cloth dvrk optics cavity fascia render appearance physiology chole_core append_core hernia_core ventral_core suture_core; do \
         nim check --hints:off "{{nim_dir}}/${mod}.nim"; \
     done
 

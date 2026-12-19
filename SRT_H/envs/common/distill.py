@@ -46,7 +46,8 @@ def _extract_pixel_proprio_tactile(env) -> tuple[np.ndarray, np.ndarray]:
     jaws = env._inst_jaw if hasattr(env, '_inst_jaw') else env._driver_jaw
     arm_cfg = getattr(env, 'arm_config', None)
     use_meas = bool(getattr(arm_cfg, 'uses_measured_proprio', False))
-    joint = build_proprio_joint(d0, d1, jaws[0], jaws[1], tool_oh, use_measured = use_meas)
+    cam_frame = env.camera_frame() if getattr(env, 'action_frame', 'world') == 'camera' and hasattr(env, 'camera_frame') else None
+    joint = build_proprio_joint(d0, d1, jaws[0], jaws[1], tool_oh, use_measured = use_meas, camera_frame = cam_frame)
     tactile = build_sensor_tactile(
         d0, d1, env.sim.jaw_state(0), env.sim.jaw_state(1),
         sensor_model = getattr(env, '_tactile_sensor', None),

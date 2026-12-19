@@ -10,7 +10,7 @@ import ./math3d
 
 const
   MaxLatencySteps* = 8
-  DvrkStateLen* = 32
+  DvrkStateLen* = 35
   DvrkConfigLen* = 32
 
 type
@@ -113,6 +113,7 @@ type
     cannulaQuat*, shaftQuat*: Quat
 
     # Encoder-side FK readout (pre-backlash, pre-compliance + homing bias + drift + noise)
+    encPos*: Vec3
     measPos*: Vec3
     measQuat*: Quat
     measJaw*: float64
@@ -417,6 +418,7 @@ proc updateMeasuredFk*(arm: var DvrkArm, dt: float64, addNoise: bool) =
     if p.fkNoisePos > 0.0:
       nJaw = nextRandNorm(arm.rngState) * 0.004
 
+  arm.encPos = encPos
   arm.measPos = encPos + p.fkBiasPos + arm.driftPos + nPos
   arm.measQuat = qApplyWorldDtheta(encQuat, p.fkBiasRotVec + arm.driftRotVec + nRot)
   arm.measJaw = clamp(encJaw + p.fkJawBias + nJaw, 0.0, 1.0)
@@ -673,4 +675,6 @@ func packDvrkState*(arm: DvrkArm): array[DvrkStateLen, float64] =
     arm.wristBendRad, arm.insertionM, arm.backlashErrMm, arm.complianceDeflMm,
     # [29..31]: instantaneous compliance deflection vector applied to truePos (m)
     arm.appliedCompDisp.x, arm.appliedCompDisp.y, arm.appliedCompDisp.z,
+    # [32..34]: proximal motor-encoder FK clevis position (m, pre-backlash & pre-compliance; zero oracle distal leak)
+    arm.encPos.x, arm.encPos.y, arm.encPos.z,
   ]

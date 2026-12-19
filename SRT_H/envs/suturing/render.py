@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from SRT_H.envs.common import CameraSpec, overlay_hud, render_quad_from_cameras, wrist_camera
+from SRT_H.envs.common import CameraSpec, EcmRig, overlay_hud, render_quad_from_cameras, wrist_camera
 from SRT_H.envs.suturing.engine import SutureSim
 
 
@@ -26,10 +26,16 @@ def default_multiview_cameras(
     height: int = 224,
     *,
     wrist_cam_jitters: list[dict] | None = None,
+    ecm_rig: EcmRig | None = None,
 ) -> dict[str, CameraSpec]:
+    if ecm_rig is not None:
+        endo_left, endo_right = ecm_rig.stereo_cameras(width, height, left_name = 'endo_left', right_name = 'endo_right')
+    else:
+        endo_left = CameraSpec([-0.004, -0.072, 0.056], [0.0, 0.0, 0.010], fov_deg = 40.0, width = width, height = height, name = 'endo_left')
+        endo_right = CameraSpec([+0.004, -0.072, 0.056], [0.0, 0.0, 0.010], fov_deg = 40.0, width = width, height = height, name = 'endo_right')
     cams = {
-        'endo_left': CameraSpec([-0.004, -0.072, 0.056], [0.0, 0.0, 0.010], fov_deg = 40.0, width = width, height = height, name = 'endo_left'),
-        'endo_right': CameraSpec([+0.004, -0.072, 0.056], [0.0, 0.0, 0.010], fov_deg = 40.0, width = width, height = height, name = 'endo_right'),
+        'endo_left': endo_left,
+        'endo_right': endo_right,
     }
     for arm, key in ((0, 'wrist_left'), (1, 'wrist_right')):
         ds = sim.driver_state(arm)
@@ -53,8 +59,9 @@ def render_multiview_quad(
     hud_lines: list[str] | None = None,
     rig: str = 'diagnostic',
     wrist_cam_jitters: list[dict] | None = None,
+    ecm_rig: EcmRig | None = None,
 ) -> np.ndarray:
-    cams = default_multiview_cameras(sim, width = panel_w, height = panel_h, wrist_cam_jitters = wrist_cam_jitters)
+    cams = default_multiview_cameras(sim, width = panel_w, height = panel_h, wrist_cam_jitters = wrist_cam_jitters, ecm_rig = ecm_rig)
     wl, wr = cams['wrist_left'], cams['wrist_right']
     wl_cam = CameraSpec(wl.eye, wl.target, up = wl.up, fov_deg = wl.fov_deg, width = panel_w, height = panel_h, name = 'Left Wrist Cam')
     wr_cam = CameraSpec(wr.eye, wr.target, up = wr.up, fov_deg = wr.fov_deg, width = panel_w, height = panel_h, name = 'Right Wrist Cam')

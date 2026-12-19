@@ -154,6 +154,241 @@ def wrist_camera(
     eye = tip - axis * back_dist + np.asarray(offset, dtype = np.float64)
     return CameraSpec(eye, tip + axis * 0.008, fov_deg = fov_deg, width = width, height = height, name = name)
 
+
+# Dynamic 4-DoF da Vinci Stereo Endoscope Camera Manipulator (ECM) rig
+
+@dataclass(frozen = True)
+class EcmConfig:
+    """Per-episode randomized & drifting 4-DoF stereo Endoscope Camera Manipulator (ECM) profile."""
+
+    enabled: bool = False
+    pos_jitter_m: float = 0.0          # Per-episode ECM trocar eye XYZ offset (m)
+    target_jitter_m: float = 0.0       # Per-episode look-at target offset (m)
+    roll_jitter_deg: float = 0.0       # 30-deg laparoscope horizon roll angle jitter (deg)
+    zoom_jitter_frac: float = 0.0      # Working-distance insertion zoom scale (+/- frac)
+    fov_jitter_deg: float = 0.0        # Endoscope optical FOV calibration tolerance (deg)
+    baseline_jitter_m: float = 0.0     # Stereo inter-pupillary baseline tolerance (m)
+    drift_pos_mm: float = 0.0          # Intraoperative slow assistant / breathing ECM drift (mm)
+    drift_roll_deg: float = 0.0        # Intraoperative slow horizon roll drift (deg)
+    drift_freq_hz: float = 0.07        # Slow intraoperative ECM drift frequency (Hz)
+    follow_midpoint_gain: float = 0.0  # Optional smooth assistant re-centering toward active bimanual midpoint
+
+
+ECM_CONFIG_PRESETS: dict[str, EcmConfig] = {
+    'fixed': EcmConfig(enabled = False),
+    'dvrk': EcmConfig(
+        enabled = True,
+        pos_jitter_m = 0.014,
+        target_jitter_m = 0.006,
+        roll_jitter_deg = 18.0,
+        zoom_jitter_frac = 0.12,
+        fov_jitter_deg = 3.0,
+        baseline_jitter_m = 0.0010,
+        drift_pos_mm = 2.5,
+        drift_roll_deg = 2.5,
+        drift_freq_hz = 0.07,
+    ),
+    'dvrk_hard': EcmConfig(
+        enabled = True,
+        pos_jitter_m = 0.022,
+        target_jitter_m = 0.010,
+        roll_jitter_deg = 28.0,
+        zoom_jitter_frac = 0.18,
+        fov_jitter_deg = 5.0,
+        baseline_jitter_m = 0.0015,
+        drift_pos_mm = 4.5,
+        drift_roll_deg = 4.5,
+        drift_freq_hz = 0.09,
+    ),
+}
+
+
+def resolve_ecm_config(ecm_config: str | EcmConfig | None) -> EcmConfig:
+    if isinstance(ecm_config, EcmConfig):
+        return ecm_config
+    if ecm_config is None:
+        return ECM_CONFIG_PRESETS['fixed']
+    key = str(ecm_config).strip().lower()
+    if key not in ECM_CONFIG_PRESETS:
+        raise ValueError(f'unknown ecm_config `{ecm_config}`, expected one of {tuple(ECM_CONFIG_PRESETS)}')
+    return ECM_CONFIG_PRESETS[key]
+
+
+class EcmRig:
+    """Stateful deterministic 4-DoF stereo laparoscope ECM rig with horizon roll, zoom, and drift.
+
+    When `cfg.enabled=False` ('fixed'), reproduces exact nominal fixed world stereo cameras to machine precision.
+    Exposes live `frame_rotmat()` (`R_wc = [right, cam_up, fwd]`) and `frame_origin()` for camera-frame actions
+    and proprioception.
+    """
+
+    def __init__(
+        self,
+        nominal_eye: Sequence[float],
+        nominal_target: Sequence[float],
+        *,
+        baseline_m: float = 0.010,
+        fov_deg: float = 44.0,
+        nominal_up: Sequence[float] = (0.0, 0.0, 1.0),
+        cfg: EcmConfig | None = None,
+    ):
+        self.nominal_eye = np.asarray(nominal_eye, dtype = np.float64).reshape(3)
+        self.nominal_target = np.asarray(nominal_target, dtype = np.float64).reshape(3)
+        self.nominal_up = np.asarray(nominal_up, dtype = np.float64).reshape(3)
+        self.nominal_baseline_m = float(baseline_m)
+        self.nominal_fov_deg = float(fov_deg)
+        self.cfg = cfg if cfg is not None else ECM_CONFIG_PRESETS['fixed']
+
+        self._base_eye = self.nominal_eye.copy()
+        self._base_target = self.nominal_target.copy()
+        self._base_roll_rad = 0.0
+        self._baseline_m = self.nominal_baseline_m
+        self._fov_deg = self.nominal_fov_deg
+        self._drift_phase = np.zeros(4, dtype = np.float64)
+        self._follow_offset = np.zeros(3, dtype = np.float64)
+
+        self.eye = self.nominal_eye.copy()
+        self.target = self.nominal_target.copy()
+        self.up = self.nominal_up.copy()
+        self.roll_rad = 0.0
+        self._R_wc = np.eye(3, dtype = np.float64)
+        self._recompute_basis()
+
+    def _recompute_basis(self):
+        fwd = self.target - self.eye
+        fwd /= max(float(np.linalg.norm(fwd)), 1e-9)
+        up0 = self.nominal_up
+        right0 = np.cross(fwd, up0)
+        rn = float(np.linalg.norm(right0))
+        if rn < 1e-6:
+            right0 = np.cross(fwd, np.array([0.0, 1.0, 0.0]))
+            rn = float(np.linalg.norm(right0))
+        right0 /= max(rn, 1e-9)
+        cam_up0 = np.cross(right0, fwd)
+
+        c, s = float(np.cos(self.roll_rad)), float(np.sin(self.roll_rad))
+        right = right0 * c + cam_up0 * s
+        cam_up = -right0 * s + cam_up0 * c
+        self.up = cam_up
+        self._R_wc = np.column_stack([right, cam_up, fwd])
+
+    def reset(
+        self,
+        rng: np.random.Generator | None = None,
+        *,
+        anatomy_offset: Sequence[float] = (0.0, 0.0, 0.0),
+    ):
+        self._follow_offset = np.zeros(3, dtype = np.float64)
+        if not self.cfg.enabled or rng is None:
+            self._base_eye = self.nominal_eye.copy()
+            self._base_target = self.nominal_target.copy()
+            self._base_roll_rad = 0.0
+            self._baseline_m = self.nominal_baseline_m
+            self._fov_deg = self.nominal_fov_deg
+            self._drift_phase = np.zeros(4, dtype = np.float64)
+        else:
+            off = np.asarray(anatomy_offset, dtype = np.float64).reshape(3)
+            tgt = self.nominal_target + off
+            if self.cfg.target_jitter_m > 0.0:
+                tgt = tgt + rng.uniform(-self.cfg.target_jitter_m, self.cfg.target_jitter_m, size = 3)
+            rel_eye = self.nominal_eye - self.nominal_target
+            if self.cfg.zoom_jitter_frac > 0.0:
+                zoom = float(rng.uniform(1.0 - self.cfg.zoom_jitter_frac, 1.0 + self.cfg.zoom_jitter_frac))
+                rel_eye = rel_eye * zoom
+            eye = tgt + rel_eye
+            if self.cfg.pos_jitter_m > 0.0:
+                eye = eye + rng.uniform(-self.cfg.pos_jitter_m, self.cfg.pos_jitter_m, size = 3)
+            self._base_eye = eye
+            self._base_target = tgt
+            self._base_roll_rad = float(np.deg2rad(rng.uniform(-self.cfg.roll_jitter_deg, self.cfg.roll_jitter_deg)))
+            self._baseline_m = max(
+                0.004,
+                self.nominal_baseline_m + float(rng.uniform(-self.cfg.baseline_jitter_m, self.cfg.baseline_jitter_m)),
+            )
+            self._fov_deg = float(np.clip(
+                self.nominal_fov_deg + float(rng.uniform(-self.cfg.fov_jitter_deg, self.cfg.fov_jitter_deg)),
+                26.0, 70.0,
+            ))
+            self._drift_phase = rng.uniform(0.0, 2.0 * np.pi, size = 4)
+
+        self.step(0.0)
+
+    def step(self, sim_time: float, focus_point: np.ndarray | None = None):
+        if not self.cfg.enabled:
+            self.eye = self._base_eye.copy()
+            self.target = self._base_target.copy()
+            self.roll_rad = 0.0
+            self._recompute_basis()
+            return
+
+        t = float(sim_time)
+        w = 2.0 * np.pi * float(self.cfg.drift_freq_hz)
+        ramp = min(1.0, t / 0.25) if t > 0.0 else 0.0
+        amp_m = float(self.cfg.drift_pos_mm) * 1e-3 * ramp
+        d_eye = np.array([
+            np.sin(w * t + self._drift_phase[0]),
+            0.55 * np.sin(w * 0.83 * t + self._drift_phase[1]),
+            0.85 * np.sin(w * 1.17 * t + self._drift_phase[2]),
+        ], dtype = np.float64) * amp_m
+        d_roll = float(np.deg2rad(self.cfg.drift_roll_deg)) * ramp * float(np.sin(w * 0.91 * t + self._drift_phase[3]))
+
+        if focus_point is not None and self.cfg.follow_midpoint_gain > 0.0:
+            fp = np.asarray(focus_point, dtype = np.float64).reshape(3)
+            desired_off = np.clip(fp - self._base_target, -0.015, 0.015) * float(self.cfg.follow_midpoint_gain)
+            self._follow_offset = self._follow_offset + 0.05 * (desired_off - self._follow_offset)
+
+        self.eye = self._base_eye + d_eye
+        self.target = self._base_target + self._follow_offset + d_eye * 0.20
+        self.roll_rad = self._base_roll_rad + d_roll
+        self._recompute_basis()
+
+    def frame_rotmat(self) -> np.ndarray:
+        """3x3 orthonormal camera-to-world rotation matrix `R_wc = [right, cam_up, fwd]`."""
+        return self._R_wc.copy()
+
+    def frame_origin(self) -> np.ndarray:
+        return self.eye.copy()
+
+    def frame_tuple(self) -> tuple[np.ndarray, np.ndarray]:
+        return self._R_wc.copy(), self.eye.copy()
+
+    def stereo_cameras(
+        self,
+        width: int,
+        height: int,
+        *,
+        left_name: str = 'Endoscope Left',
+        right_name: str = 'Endoscope Right',
+    ) -> tuple[CameraSpec, CameraSpec]:
+        right = self._R_wc[:, 0]
+        half_b = 0.5 * self._baseline_m
+        cam_l = CameraSpec(
+            self.eye - right * half_b, self.target, up = self.up,
+            fov_deg = self._fov_deg, width = width, height = height, name = left_name,
+        )
+        cam_r = CameraSpec(
+            self.eye + right * half_b, self.target, up = self.up,
+            fov_deg = self._fov_deg, width = width, height = height, name = right_name,
+        )
+        return cam_l, cam_r
+
+    def mono_camera(self, width: int, height: int, *, name: str = 'Laparoscope Main') -> CameraSpec:
+        return CameraSpec(
+            self.eye, self.target, up = self.up,
+            fov_deg = self._fov_deg, width = width, height = height, name = name,
+        )
+
+    def telemetry(self) -> dict[str, Any]:
+        return {
+            'enabled': bool(self.cfg.enabled),
+            'eye': self.eye.copy(),
+            'target': self.target.copy(),
+            'roll_deg': float(np.rad2deg(self.roll_rad)),
+            'fov_deg': float(self._fov_deg),
+            'baseline_mm': float(self._baseline_m * 1000.0),
+            'R_wc': self._R_wc.copy(),
+        }
+
 # native Nim render marshaling
 
 def pack_camera_specs(cams: Sequence[CameraSpec]) -> list[float]:

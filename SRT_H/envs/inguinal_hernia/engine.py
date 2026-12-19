@@ -5,7 +5,7 @@ from typing import Sequence
 
 import numpy as np
 
-from SRT_H.envs.common import CameraSpec, quat_normalize, render_nim_camera, render_nim_cameras, unpack_arm_state, unpack_jaw_state
+from SRT_H.envs.common import CameraSpec, quat_normalize, render_nim_camera, render_nim_cameras, unpack_arm_state, unpack_jaw_state, unpack_physiology_state
 
 # helpers
 
@@ -93,6 +93,15 @@ class HerniaSim:
 
     def set_optics_config(self, enabled: bool, rng_seed: int, packed_cfg: Sequence[float]):
         self._core.set_optics_config(self._handle, bool(enabled), int(rng_seed), [float(x) for x in packed_cfg])
+
+    def set_appearance_config(self, mode_id: int, rng_seed: int, packed_cfg: Sequence[float]):
+        self._core.set_appearance_config(self._handle, int(mode_id), int(rng_seed), [float(x) for x in packed_cfg])
+
+    def set_physiology_config(self, enabled: bool, rng_seed: int, packed_cfg: Sequence[float]):
+        self._core.set_physiology_config(self._handle, bool(enabled), int(rng_seed), [float(x) for x in packed_cfg])
+
+    def physiology_state(self) -> dict:
+        return unpack_physiology_state(self._core.get_physiology_state(self._handle))
 
     def set_instrument_instant(self, arm: int, pos, quat, jaw: float, tool_mode: int = 0):
         p, q = np.asarray(pos, dtype = np.float64), quat_normalize(quat)

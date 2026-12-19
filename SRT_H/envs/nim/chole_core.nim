@@ -7,7 +7,7 @@
 
 import std/[math, sequtils]
 import nimpy
-import ./[math3d, fem, contact, dvrk, optics, cavity, fascia, render]
+import ./[math3d, fem, contact, dvrk, optics, cavity, fascia, render, appearance, physiology]
 
 type
   ToolMode = enum
@@ -30,7 +30,7 @@ type
 
   Vessel = object
     radius, stretchCompliance, bendCompliance: float64
-    pos, prevPos, vel: seq[Vec3]
+    pos, prevPos, restPos, vel: seq[Vec3]
     invMass, restLen, restBendLen: seq[float64]
     preserveCurve: bool
     segCut, nodeClipped: seq[bool]
@@ -99,6 +99,8 @@ type
     rngState: uint32
     anatomyVariant: int32 # 0=classic, 1=low_parallel_duct, 2=caterpillar_artery
     optics: OpticsParams
+    appearance: AppearanceParams
+    phys: PhysiologyParams
     cavityOff: Vec3
     surround: StaticVisMesh
     fb: FrameBuffer
@@ -188,6 +190,7 @@ proc resetState(s: CholeSim) =
   s.cavityOff = Vec3Zero
   s.surround.clear()
   s.fb.opticsScratch.resetOpticsRuntime()
+  s.phys.resetPhysiologyRuntime()
 
 # anatomy generation
 
@@ -252,7 +255,7 @@ proc initAnatomyImpl(s: CholeSim, offX, offY, offZ, ductZJit, arteryZJit, gbScal
   proc buildVessel(vid: VesselId, radius: float64, pts: seq[Vec3], totalMass: float64, pinEnd: bool, preserveCurve = false) =
     var vs = defaultVessel()
     let n = pts.len
-    vs.radius = radius; vs.pos = pts; vs.prevPos = pts
+    vs.radius = radius; vs.pos = pts; vs.prevPos = pts; vs.restPos = pts
     vs.vel = newSeq[Vec3](n)
     vs.invMass = newSeqWith(n, float64(max(1, n)) / totalMass)
     vs.invMass[0] = 0.0
@@ -688,6 +691,23 @@ proc stepImpl(s: CholeSim, nFrames: int) =
           vs.vel[i] += s.params.gravity * h
           vs.pos[i] += vs.vel[i] * h
           if vs.pos[i].z < 0.002: vs.pos[i].z = 0.002
+
+      if s.phys.enabled:
+        s.phys.updatePhysiologyStep(s.simTime + h, axisScale = vec3(0.35, -0.55, -1.0))
+        s.fem.applyRespToFemAnchors(s.phys)
+        for vid in VesselId:
+          template vs: Vessel = s.vessels[vid]
+          applyRespToVesselAnchors(vs.pos, vs.restPos, vs.invMass, s.phys)
+        # Intact cystic artery systolic pulsation (strictly arterial — ducts/CBD never pulsate!)
+        block:
+          template art: Vessel = s.vessels[vCysticArtery]
+          var perfUpTo = art.pos.len - 1
+          for i in 1 ..< art.pos.len:
+            if art.segCut[i - 1] or art.nodeClipped[i - 1]:
+              perfUpTo = i - 1
+              break
+          applyArteryPulsation(art.pos, art.invMass, s.phys, s.simTime + h, h, perfUpTo)
+
       s.fascia.predictNodes(s.params.gravity, h)
 
       var subGraspF = Vec3Zero
@@ -799,6 +819,8 @@ proc create_sim(): int {.exportpy.} =
   let sim = CholeSim(
     params: defaultParams(), rngState: 1337'u32,
     optics: defaultOpticsParams(),
+    appearance: defaultAppearanceParams(),
+    phys: defaultPhysiologyParams(),
   )
   for a in 0..1: sim.inst[a] = defaultInstrument(a)
   allocHandle(sim)
@@ -809,6 +831,16 @@ proc set_optics_config(h: int, enabled: bool, rngSeed: int, cfg: openArray[float
   let s = sims[h]
   s.optics.applyOpticsConfig(enabled, rngSeed, cfg)
   s.fb.opticsScratch.resetOpticsRuntime()
+
+proc set_appearance_config(h: int, mode: int, rngSeed: int, cfg: openArray[float64]) {.exportpy.} =
+  sims[h].appearance.applyAppearanceConfig(mode, rngSeed, cfg)
+
+proc set_physiology_config(h: int, enabled: bool, rngSeed: int, cfg: openArray[float64]) {.exportpy.} =
+  sims[h].phys.applyPhysiologyConfig(enabled, rngSeed, cfg)
+
+proc get_physiology_state(h: int): array[PhysiologyStateLen, float64] {.exportpy.} =
+  let s = sims[h]
+  packPhysiologyState(s.phys, s.simTime)
 
 proc set_arm_config(
   h, arm: int, rcmEnabled: bool, latencySteps, rngSeed: int, cfg: openArray[float64],
@@ -982,67 +1014,118 @@ proc get_telemetry(h: int): (array[9, float64], array[20, int32]) {.exportpy.} =
 proc renderCholeFrame(s: CholeSim, cam: CamParams, warpDepthSeg = false) =
   s.fb.ensureSize(cam.width, cam.height)
   s.fb.clearEmpty()
+  let ap = s.appearance
 
   # 1. Deformable FEM organs FIRST (early-Z prevents double-shading overdraw on surrounding viscera!)
-  let liverMat = makeTissueMat(
-    rgb(144, 46, 50), specPow = 24.0'f32, specGain = 0.34'f32, fresnel = 0.18'f32,
-    texAmp = 0.22'f32, texFreq = 210.0'f32, texKind = tkLiver, bumpAmp = 0.28'f32, sss = 0.44'f32,
+  let liverMat = ap.styleTissueMat(
+    makeTissueMat(
+      rgb(144, 46, 50), specPow = 24.0'f32, specGain = 0.34'f32, fresnel = 0.18'f32,
+      texAmp = 0.22'f32, texFreq = 210.0'f32, texKind = tkLiver, bumpAmp = 0.28'f32, sss = 0.44'f32,
+    ),
+    clinicalBase = rgb(124, 44, 48), slot = 0, applySteatosis = true,
   )
-  let organMats = [
-    liverMat,
+  let gbMat = ap.styleTissueMat(
     makeTissueMat(
       rgb(70, 152, 92), specPow = 36.0'f32, specGain = 0.48'f32, fresnel = 0.24'f32,
       texAmp = 0.22'f32, texFreq = 240.0'f32, texKind = tkGallbladder, bumpAmp = 0.30'f32, sss = 0.38'f32,
     ),
-  ]
+    clinicalBase = rgb(174, 152, 138), slot = 1, applyInflam = true,
+  )
+  let organMats = [liverMat, gbMat]
   let organSegs = [SegOrgan0, SegOrgan1]
   s.fb.drawFemMesh(cam, s.fem, organMats, organSegs)
 
   # 1b. Seamless surrounding viscera (curved hepatic lobes, falciform fold, duodenum, omentum)
   let surroundMats = [
     liverMat,
-    makeTissueMat(
-      rgb(186, 114, 120), specPow = 26.0'f32, specGain = 0.34'f32, fresnel = 0.18'f32,
-      texAmp = 0.20'f32, texFreq = 210.0'f32, texKind = tkBowel, bumpAmp = 0.26'f32, sss = 0.44'f32,
+    ap.styleTissueMat(
+      makeTissueMat(
+        rgb(186, 114, 120), specPow = 26.0'f32, specGain = 0.34'f32, fresnel = 0.18'f32,
+        texAmp = 0.20'f32, texFreq = 210.0'f32, texKind = tkBowel, bumpAmp = 0.26'f32, sss = 0.44'f32,
+      ),
+      clinicalBase = rgb(178, 120, 118), slot = 2,
     ),
-    makeTissueMat(
-      rgb(212, 174, 96), specPow = 26.0'f32, specGain = 0.36'f32, fresnel = 0.16'f32,
-      texAmp = 0.24'f32, texFreq = 240.0'f32, texKind = tkFat, bumpAmp = 0.32'f32, sss = 0.36'f32,
+    ap.styleTissueMat(
+      makeTissueMat(
+        rgb(212, 174, 96), specPow = 26.0'f32, specGain = 0.36'f32, fresnel = 0.16'f32,
+        texAmp = 0.24'f32, texFreq = 240.0'f32, texKind = tkFat, bumpAmp = 0.32'f32, sss = 0.36'f32,
+      ),
+      clinicalBase = ap.drFatCol, slot = 3,
     ),
-    makeTissueMat(
-      rgb(228, 212, 198), specPow = 32.0'f32, specGain = 0.40'f32, fresnel = 0.18'f32,
-      texAmp = 0.14'f32, texFreq = 240.0'f32, texKind = tkLigament, bumpAmp = 0.20'f32, sss = 0.28'f32,
+    ap.styleTissueMat(
+      makeTissueMat(
+        rgb(228, 212, 198), specPow = 32.0'f32, specGain = 0.40'f32, fresnel = 0.18'f32,
+        texAmp = 0.14'f32, texFreq = 240.0'f32, texKind = tkLigament, bumpAmp = 0.20'f32, sss = 0.28'f32,
+      ),
+      clinicalBase = rgb(216, 198, 184), slot = 3,
     ),
   ]
-  s.fb.drawStaticVisMesh(cam, s.surround, surroundMats, SegBackground)
+  s.fb.drawStaticVisMesh(cam, s.surround, surroundMats, SegBackground, offset = s.phys.curRespDisp)
 
-  # 2. Tubular vessels (CBD, Cystic Duct, Cystic Artery) — translucent cobweb fascia renders after cavity pass!
+  # 2. Tubular vessels (CBD, Cystic Duct, Cystic Artery) with live intact arterial systolic pulsation!
   let vesselMats = [
-    makeTissueMat(rgb(188, 156, 62), specPow = 28.0'f32, specGain = 0.38'f32, fresnel = 0.20'f32, texAmp = 0.18'f32, texFreq = 260.0'f32, texKind = tkVessel, bumpAmp = 0.18'f32, sss = 0.34'f32),
-    makeTissueMat(rgb(142, 206, 76), specPow = 30.0'f32, specGain = 0.40'f32, fresnel = 0.22'f32, texAmp = 0.18'f32, texFreq = 280.0'f32, texKind = tkVessel, bumpAmp = 0.18'f32, sss = 0.36'f32),
-    makeTissueMat(rgb(222, 42, 52), specPow = 36.0'f32, specGain = 0.46'f32, fresnel = 0.24'f32, texAmp = 0.16'f32, texFreq = 300.0'f32, texKind = tkVessel, bumpAmp = 0.16'f32, sss = 0.46'f32),
+    ap.styleTissueMat(
+      makeTissueMat(rgb(188, 156, 62), specPow = 28.0'f32, specGain = 0.38'f32, fresnel = 0.20'f32, texAmp = 0.18'f32, texFreq = 260.0'f32, texKind = tkVessel, bumpAmp = 0.18'f32, sss = 0.34'f32),
+      clinicalBase = rgb(186, 148, 130), slot = 0, isVessel = true,
+    ),
+    ap.styleTissueMat(
+      makeTissueMat(rgb(142, 206, 76), specPow = 30.0'f32, specGain = 0.40'f32, fresnel = 0.22'f32, texAmp = 0.18'f32, texFreq = 280.0'f32, texKind = tkVessel, bumpAmp = 0.18'f32, sss = 0.36'f32),
+      clinicalBase = rgb(194, 154, 140), slot = 1, isVessel = true,
+    ),
+    ap.styleTissueMat(
+      makeTissueMat(rgb(222, 42, 52), specPow = 36.0'f32, specGain = 0.46'f32, fresnel = 0.24'f32, texAmp = 0.16'f32, texFreq = 300.0'f32, texKind = tkVessel, bumpAmp = 0.16'f32, sss = 0.46'f32),
+      clinicalBase = rgb(182, 86, 86), slot = 2, isVessel = true,
+    ),
   ]
   let vesselSegs = [SegVessel0, SegVessel1, SegVessel2]
   for vid in VesselId:
     template vs: Vessel = s.vessels[vid]
-    let vMat = vesselMats[ord(vid)]
+    let baseMat = vesselMats[ord(vid)]
     let vSeg = vesselSegs[ord(vid)]
+    let isArtery = vid == vCysticArtery
+    var perfused = isArtery
     var arcS = 0.0
     for i in 0 ..< max(0, vs.pos.len - 1):
       let segLen = norm(vs.pos[i + 1] - vs.pos[i])
+      if isArtery and i > 0 and (vs.segCut[i - 1] or vs.nodeClipped[i - 1]):
+        perfused = false
       if not vs.segCut[i]:
-        let pinch = if vs.nodeClipped[i] or vs.nodeClipped[i + 1]: 0.55 else: 1.0
-        s.fb.drawCapsule(cam, vs.pos[i], vs.pos[i + 1], vs.radius * pinch, vMat, vSeg, minPixelRadius = 0.9, uOffset = arcS)
+        let clippedSeg = vs.nodeClipped[i] or vs.nodeClipped[i + 1]
+        let pinch = if clippedSeg: 0.55 else: 1.0
+        let (radScale, blush) =
+          if isArtery and perfused and not clippedSeg:
+            s.phys.arteryRenderPulse(s.simTime, arcS, true)
+          else:
+            (1.0, 0.0'f32)
+        let vMat = stylePulsingArteryMat(baseMat, blush)
+        s.fb.drawCapsule(cam, vs.pos[i], vs.pos[i + 1], vs.radius * pinch * radScale, vMat, vSeg, minPixelRadius = 0.9, uOffset = arcS)
       arcS += segLen
 
   # 4. Sleek metallic titanium surgical clips
-  let clipOkMat = makeMetalMat(rgb(218, 228, 244), specPow = 72.0'f32, specGain = 0.88'f32, texKind = tkBrushedMetal, bumpAmp = 0.06'f32, warmEnv = true)
-  let clipBadMat = makeMetalMat(rgb(255, 110, 90), specPow = 44.0'f32, specGain = 0.60'f32, texKind = tkBrushedMetal, bumpAmp = 0.06'f32, warmEnv = true)
+  let clipOkMat = makeMetalMat(
+    if ap.clinicalTools: rgb(196, 202, 210) else: rgb(218, 228, 244),
+    specPow = 72.0'f32, specGain = 0.88'f32, texKind = tkBrushedMetal, bumpAmp = 0.06'f32, warmEnv = true,
+  )
+  let clipBadMat =
+    if ap.clinicalTools: clipOkMat
+    else: makeMetalMat(rgb(255, 110, 90), specPow = 44.0'f32, specGain = 0.60'f32, texKind = tkBrushedMetal, bumpAmp = 0.06'f32, warmEnv = true)
   for c in s.clips:
     let p = s.vessels[c.vesselId].pos[c.nodeIdx]
     let ax = normalized(c.axis, vec3(0.0, 1.0, 0.0))
     let cMat = if c.vesselId == vCbd: clipBadMat else: clipOkMat
     s.fb.drawCapsule(cam, p - ax * 0.0029, p + ax * 0.0029, 0.00085, cMat, SegFastener, minPixelRadius = 1.0)
+
+  # 4b. Opaque dissectible hepatocystic fat & visceral peritoneal sheath + Calot's lymph node of Lund
+  # Drawn BEFORE instruments so approaching tools visibly penetrate into the fat veil while burying
+  # cystic duct & artery behind opaque visceral adipose until bluntly dissected!
+  if ap.drFatOpacity > 0.01'f32:
+    s.fb.drawDissectibleFatVeil(
+      cam, s.fascia,
+      fatCol = ap.drFatCol, peritCol = ap.drPeritCol, nodeCol = ap.drNodeCol,
+      opacity = ap.drFatOpacity, thicknessM = ap.drFatThick,
+      lundNodeRadM = ap.drNodeRad, anteriorDir = vec3(0.0, -1.0, 0.0),
+      segId = SegFiber,
+    )
 
   # 5. Wet glossy fluid droplets (blood & bile)
   let bloodMat = makeTissueMat(rgb(228, 20, 30), specPow = 54.0'f32, specGain = 0.72'f32, fresnel = 0.28'f32, texAmp = 0.0'f32, texKind = tkNone, bumpAmp = 0.0'f32, sss = 0.45'f32)
@@ -1056,25 +1139,26 @@ proc renderCholeFrame(s: CholeSim, cam: CamParams, warpDepthSeg = false) =
   # 6. Articulated 3-capsule bimanual instruments (brushed steel + serrated jaws + warm tissue bounce)
   for a in 0..1:
     template d: Instrument = s.inst[a]
-    let (collarCol, jawCol) =
-      if a == 0: (rgb(56, 148, 245), rgb(202, 218, 236))
+    let (tbCollar, tbJaw, tVar) =
+      if a == 0: (rgb(56, 148, 245), rgb(202, 218, 236), 0)
       else:
         case d.toolMode
-        of tmDissector: (rgb(242, 178, 48), rgb(224, 208, 178))
-        of tmClipApplier: (rgb(44, 212, 236), rgb(210, 236, 248))
-        of tmScissors: (rgb(238, 68, 138), rgb(236, 238, 246))
+        of tmDissector: (rgb(242, 178, 48), rgb(224, 208, 178), 1)
+        of tmClipApplier: (rgb(44, 212, 236), rgb(210, 236, 248), 2)
+        of tmScissors: (rgb(238, 68, 138), rgb(236, 238, 246), 3)
+    let (collarCol, jawCol) = ap.styleToolColors(tbCollar, tbJaw, tVar)
     let segId = if a == 0: SegToolLeft else: SegToolRight
     s.fb.drawInstrument(cam, d.lastGeom, collarCol, jawCol, segId, warmEnv = true)
     if a == 1 and d.toolMode == tmClipApplier and d.jawAngle > 0.35:
       s.fb.drawCapsule(cam, d.lastGeom.uTip, d.lastGeom.lTip, 0.00055, clipOkMat, SegFastener, minPixelRadius = 0.8)
 
-  s.fb.fillPeritonealCavity(cam, vec3(0.0, -0.024, 0.032) + s.cavityOff)
+  s.fb.fillPeritonealCavity(cam, vec3(0.0, -0.024, 0.032) + s.cavityOff + s.phys.curRespDisp)
   # Translucent AAA cobweb areolar fascia & cystic-plate "angel-hair" serosa (Z-tested against all opaque geometry!)
   s.fb.drawFasciaWeb(
     cam, s.fascia,
-    windowCol = rgb(246, 230, 226),
-    serosalCol = rgb(240, 218, 204),
-    isFattyWindow = false,
+    windowCol = if ap.isClinical(): ap.drPeritCol else: rgb(246, 230, 226),
+    serosalCol = if ap.isClinical(): lerpRgb(ap.drPeritCol, ap.drFatCol, 0.35'f32) else: rgb(240, 218, 204),
+    isFattyWindow = ap.isClinical(),
     segId = SegFiber,
   )
   s.fb.applyOptics(cam, s.optics, warmCavity = true, warpDepthSeg = warpDepthSeg)

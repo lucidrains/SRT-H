@@ -218,8 +218,9 @@ def pack_arm_config(
 
 
 def unpack_arm_state(raw) -> dict[str, Any]:
-    """Unpacks the 32-float array exported by Nim `get_arm_state`."""
+    """Unpacks the 35-float array exported by Nim `get_arm_state`."""
     s = np.asarray(raw, dtype = np.float64)
+    enc_pos = s[32:35].copy() if len(s) >= 35 else s[17:20].copy()
     return {
         'joints': s[0:7].copy(),
         'rcm_pos': s[7:10].copy(),
@@ -235,6 +236,7 @@ def unpack_arm_state(raw) -> dict[str, Any]:
         'backlash_err_mm': float(s[27]),
         'compliance_defl_mm': float(s[28]),
         'compliance_disp': s[29:32].copy(),
+        'encoder_pos': enc_pos,
     }
 
 
@@ -324,8 +326,22 @@ def sync_commanded_poses(
     inst_states: Sequence[dict[str, Any]],
     arm_cfg: DvrkArmConfig,
 ) -> tuple[list[np.ndarray], list[np.ndarray]]:
-    """Updates commanded pose anchors with anti-windup under cable lag/backlash."""
+    """Updates commanded pose anchors with anti-windup under cable lag/backlash.
+
+    Crucially, when realistic actuator hysteresis/lag or encoder-side proprioception is enabled,
+    anti-windup anchors strictly on proximal motor-encoder FK (`encoder_pos`, pre-backlash &
+    pre-compliance) rather than the unobservable true deflected distal tip pose (`pos`),
+    preventing oracle tissue-deflection/backlash leakage into the controller setpoint.
+    """
     if not arm_cfg.has_hysteresis_or_lag:
+        if arm_cfg.uses_measured_proprio:
+            return (
+                [
+                    inst_states[0].get('encoder_pos', inst_states[0]['pos']).copy(),
+                    inst_states[1].get('encoder_pos', inst_states[1]['pos']).copy(),
+                ],
+                [inst_states[0]['quat'].copy(), inst_states[1]['quat'].copy()],
+            )
         return (
             [inst_states[0]['pos'].copy(), inst_states[1]['pos'].copy()],
             [inst_states[0]['quat'].copy(), inst_states[1]['quat'].copy()],
@@ -334,10 +350,11 @@ def sync_commanded_poses(
     out_p, out_q = [], []
     max_lead = max(0.004, float(arm_cfg.cmd_lead_max_m))
     for arm in (0, 1):
-        tp = inst_states[arm]['pos']
-        diff = cmd_pos[arm] - tp
+        # Anchor strictly on proximal motor-side encoder FK (zero distal backlash / compliance oracle leak!)
+        anchor_p = inst_states[arm].get('encoder_pos', inst_states[arm].get('measured_pos', inst_states[arm]['pos']))
+        diff = cmd_pos[arm] - anchor_p
         dn = float(np.linalg.norm(diff))
-        clamped_p = tp + diff * (max_lead / dn) if dn > max_lead else cmd_pos[arm].copy()
+        clamped_p = anchor_p + diff * (max_lead / dn) if dn > max_lead else cmd_pos[arm].copy()
         out_p.append(clamped_p)
         out_q.append(quat_normalize(cmd_quat[arm]))
     return out_p, out_q

@@ -14,7 +14,7 @@
 
 import std/[math, sequtils]
 import nimpy
-import ./[math3d, fem, contact, cloth, dvrk, optics, cavity, render]
+import ./[math3d, fem, contact, cloth, dvrk, optics, cavity, render, appearance, physiology]
 
 type
   ToolMode = enum
@@ -31,7 +31,7 @@ type
 
   Vessel = object
     radius, stretchCompliance, bendCompliance: float64
-    pos, prevPos, vel: seq[Vec3]
+    pos, prevPos, restPos, vel: seq[Vec3]
     invMass, restLen: seq[float64]
     segCut: seq[bool]
     bleeding: bool
@@ -112,6 +112,8 @@ type
     bloodLossMl, maxSacStress, wallPeakStress: float64
     rngState: uint32
     optics: OpticsParams
+    appearance: AppearanceParams
+    phys: PhysiologyParams
     surround: StaticVisMesh
     fb: FrameBuffer
 
@@ -220,6 +222,7 @@ proc resetState(s: HerniaSim) =
   s.rngState = 4096'u32
   s.surround.clear()
   s.fb.opticsScratch.resetOpticsRuntime()
+  s.phys.resetPhysiologyRuntime()
 
 # anatomy generation
 
@@ -312,6 +315,7 @@ proc initAnatomyImpl(s: HerniaSim, offX, offY, offZ, defXJit, defZJit, sacScale:
     vs.radius = radius
     vs.pos = pts
     vs.prevPos = pts
+    vs.restPos = pts
     vs.vel = newSeq[Vec3](n)
     vs.invMass = newSeqWith(n, float64(max(1, n)) / totalMass)
     vs.invMass[0] = 0.0
@@ -1011,6 +1015,23 @@ proc stepImpl(s: HerniaSim, nFrames: int) =
           if vs.invMass[i] <= 0.0: continue
           vs.pos[i] += vs.vel[i] * h
 
+      if s.phys.enabled:
+        # Anterior pelvic wall breathes primarily anterior-posterior + mild cranio-caudal
+        s.phys.updatePhysiologyStep(s.simTime + h, axisScale = vec3(0.20, -0.75, -0.35))
+        s.fem.applyRespToFemAnchors(s.phys)
+        for vid in VesselId:
+          template vs: Vessel = s.vessels[vid]
+          applyRespToVesselAnchors(vs.pos, vs.restPos, vs.invMass, s.phys)
+        # External iliac & inferior epigastric arteries pulsate; vas deferens, gonadal cord & nerves never pulsate!
+        for vid in [vExtIliac, vInfEpigastric]:
+          template art: Vessel = s.vessels[vid]
+          var perfUpTo = art.pos.len - 1
+          for i in 1 ..< art.pos.len:
+            if art.segCut[i - 1]:
+              perfUpTo = i - 1
+              break
+          applyArteryPulsation(art.pos, art.invMass, s.phys, s.simTime + h, h, perfUpTo, pulseAxisHint = vec3(0.0, -1.0, 0.0))
+
       # Predict Peritoneum & Surgical Mesh (lightweight Trendelenburg gravity; gentle staging hold on mesh before touched)
       s.peritoneum.predictCloth(s.params.gravity, h, floorZ = 0.004, gravityScale = 0.65)
       if s.inst[0].clothGrasp.active and s.inst[0].clothGrasp.clothId == int32(clMesh) and
@@ -1179,6 +1200,8 @@ proc create_sim(): int {.exportpy.} =
   let sim = HerniaSim(
     params: defaultParams(), rngState: 4096'u32,
     optics: defaultOpticsParams(),
+    appearance: defaultAppearanceParams(),
+    phys: defaultPhysiologyParams(),
   )
   for a in 0..1: sim.inst[a] = defaultInstrument(a)
   allocHandle(sim)
@@ -1189,6 +1212,16 @@ proc set_optics_config(h: int, enabled: bool, rngSeed: int, cfg: openArray[float
   let s = sims[h]
   s.optics.applyOpticsConfig(enabled, rngSeed, cfg)
   s.fb.opticsScratch.resetOpticsRuntime()
+
+proc set_appearance_config(h: int, mode: int, rngSeed: int, cfg: openArray[float64]) {.exportpy.} =
+  sims[h].appearance.applyAppearanceConfig(mode, rngSeed, cfg)
+
+proc set_physiology_config(h: int, enabled: bool, rngSeed: int, cfg: openArray[float64]) {.exportpy.} =
+  sims[h].phys.applyPhysiologyConfig(enabled, rngSeed, cfg)
+
+proc get_physiology_state(h: int): array[PhysiologyStateLen, float64] {.exportpy.} =
+  let s = sims[h]
+  packPhysiologyState(s.phys, s.simTime)
 
 proc set_arm_config(
   h, arm: int, rcmEnabled: bool, latencySteps, rngSeed: int, cfg: openArray[float64],
@@ -1471,80 +1504,123 @@ proc get_telemetry(h: int): (array[12, float64], array[25, int32]) {.exportpy.} 
 proc renderHerniaFrame(s: HerniaSim, cam: CamParams, warpDepthSeg = false) =
   s.fb.ensureSize(cam.width, cam.height)
   s.fb.clearEmpty()
+  let ap = s.appearance
+  let resp = s.phys.curRespDisp
 
   # 1. Deformable FEM anatomy FIRST (early-Z avoids overdraw on surrounding parietal wall arch)
-  let wallMat = makeTissueMat(
-    rgb(186, 94, 98), specPow = 24.0'f32, specGain = 0.32'f32, fresnel = 0.16'f32,
-    texAmp = 0.22'f32, texFreq = 220.0'f32, texKind = tkMuscleWall, bumpAmp = 0.28'f32, sss = 0.44'f32,
+  let wallMat = ap.styleTissueMat(
+    makeTissueMat(
+      rgb(186, 94, 98), specPow = 24.0'f32, specGain = 0.32'f32, fresnel = 0.16'f32,
+      texAmp = 0.22'f32, texFreq = 220.0'f32, texKind = tkMuscleWall, bumpAmp = 0.28'f32, sss = 0.44'f32,
+    ),
+    clinicalBase = rgb(174, 102, 104), slot = 0, applyInflam = true,
   )
-  let organMats = [
-    wallMat,
+  let sacMat = ap.styleTissueMat(
     makeTissueMat(
       rgb(228, 184, 96), specPow = 28.0'f32, specGain = 0.40'f32, fresnel = 0.20'f32,
       texAmp = 0.24'f32, texFreq = 260.0'f32, texKind = tkFat, bumpAmp = 0.34'f32, sss = 0.38'f32,
     ),
+    clinicalBase = ap.drFatCol, slot = 1,
+  )
+  let cooperMat = ap.styleTissueMat(
     makeTissueMat(
       rgb(232, 226, 214), specPow = 36.0'f32, specGain = 0.46'f32, fresnel = 0.20'f32,
       texAmp = 0.16'f32, texFreq = 240.0'f32, texKind = tkLigament, bumpAmp = 0.22'f32, sss = 0.26'f32,
     ),
-  ]
+    clinicalBase = rgb(214, 198, 184), slot = 2,
+  )
+  let organMats = [wallMat, sacMat, cooperMat]
   let organSegs = [SegOrgan0, SegOrgan1, SegOrgan2]
   s.fb.drawFemMesh(cam, s.fem, organMats, organSegs)
 
   # 1b. Continuous curved anterior parietal abdominal wall arch & inferior pelvic viscera
   let surroundMats = [
     wallMat,
-    makeTissueMat(
-      rgb(220, 178, 94), specPow = 26.0'f32, specGain = 0.36'f32, fresnel = 0.18'f32,
-      texAmp = 0.24'f32, texFreq = 250.0'f32, texKind = tkFat, bumpAmp = 0.32'f32, sss = 0.38'f32,
+    ap.styleTissueMat(
+      makeTissueMat(
+        rgb(220, 178, 94), specPow = 26.0'f32, specGain = 0.36'f32, fresnel = 0.18'f32,
+        texAmp = 0.24'f32, texFreq = 250.0'f32, texKind = tkFat, bumpAmp = 0.32'f32, sss = 0.38'f32,
+      ),
+      clinicalBase = ap.drFatCol, slot = 1,
     ),
-    makeTissueMat(
-      rgb(196, 118, 122), specPow = 26.0'f32, specGain = 0.34'f32, fresnel = 0.18'f32,
-      texAmp = 0.22'f32, texFreq = 220.0'f32, texKind = tkBowel, bumpAmp = 0.28'f32, sss = 0.44'f32,
+    ap.styleTissueMat(
+      makeTissueMat(
+        rgb(196, 118, 122), specPow = 26.0'f32, specGain = 0.34'f32, fresnel = 0.18'f32,
+        texAmp = 0.22'f32, texFreq = 220.0'f32, texKind = tkBowel, bumpAmp = 0.28'f32, sss = 0.44'f32,
+      ),
+      clinicalBase = rgb(184, 124, 124), slot = 3,
     ),
   ]
-  s.fb.drawStaticVisMesh(cam, s.surround, surroundMats, SegBackground)
+  s.fb.drawStaticVisMesh(cam, s.surround, surroundMats, SegBackground, offset = resp)
 
   # Subtle dark recessed shadow ring inside hernia defect orifice so defect is unmistakable at any resolution
   let defShadowCol = rgb(72, 22, 28)
-  let ringMat = makeTissueMat(rgb(218, 168, 166), specPow = 28.0'f32, specGain = 0.36'f32, fresnel = 0.18'f32, texAmp = 0.12'f32, texKind = tkLigament, bumpAmp = 0.14'f32, sss = 0.30'f32)
+  let ringMat = ap.styleTissueMat(
+    makeTissueMat(rgb(218, 168, 166), specPow = 28.0'f32, specGain = 0.36'f32, fresnel = 0.18'f32, texAmp = 0.12'f32, texKind = tkLigament, bumpAmp = 0.14'f32, sss = 0.30'f32),
+    clinicalBase = rgb(198, 152, 148), slot = 2,
+  )
   const nRing = 14
-  var prevR = s.defectCenter + vec3(s.defectRadius, -0.0008, 0.0)
+  let defC = s.defectCenter + resp
+  var prevR = defC + vec3(s.defectRadius, -0.0008, 0.0)
   for k in 1 .. nRing:
     let th = 2.0 * PI * float64(k) / float64(nRing)
-    let curR = s.defectCenter + vec3(cos(th) * s.defectRadius, -0.0008, sin(th) * s.defectRadius)
+    let curR = defC + vec3(cos(th) * s.defectRadius, -0.0008, sin(th) * s.defectRadius)
     s.fb.drawCapsule(cam, prevR, curR, 0.00075, ringMat, SegOrgan0, minPixelRadius = 0.7)
     prevR = curR
   # Dark cavity core disc slightly inside the defect pocket
   let pocketMat = makeTissueMat(defShadowCol, specPow = 12.0'f32, specGain = 0.14'f32, fresnel = 0.06'f32, texAmp = 0.0'f32, texKind = tkNone, bumpAmp = 0.0'f32, sss = 0.15'f32)
-  s.fb.drawSphere(cam, s.defectCenter + vec3(0.0, 0.0065, 0.0), s.defectRadius * 0.72, pocketMat, SegOrgan0, minPixelRadius = 1.0)
+  s.fb.drawSphere(cam, defC + vec3(0.0, 0.0065, 0.0), s.defectRadius * 0.72, pocketMat, SegOrgan0, minPixelRadius = 1.0)
 
   # 2. Critical Neurovascular Landmarks (External Iliac, Inferior Epigastric, Vas Deferens, Gonadal)
   let vesselMats = [
-    makeTissueMat(rgb(212, 24, 34), specPow = 40.0'f32, specGain = 0.54'f32, fresnel = 0.24'f32, texAmp = 0.16'f32, texFreq = 280.0'f32, texKind = tkVessel, bumpAmp = 0.18'f32, sss = 0.48'f32),
-    makeTissueMat(rgb(220, 42, 54), specPow = 36.0'f32, specGain = 0.48'f32, fresnel = 0.22'f32, texAmp = 0.16'f32, texFreq = 280.0'f32, texKind = tkVessel, bumpAmp = 0.18'f32, sss = 0.46'f32),
-    makeTissueMat(rgb(236, 224, 198), specPow = 34.0'f32, specGain = 0.44'f32, fresnel = 0.20'f32, texAmp = 0.14'f32, texFreq = 260.0'f32, texKind = tkVessel, bumpAmp = 0.16'f32, sss = 0.32'f32),
-    makeTissueMat(rgb(132, 46, 88), specPow = 34.0'f32, specGain = 0.44'f32, fresnel = 0.22'f32, texAmp = 0.16'f32, texFreq = 280.0'f32, texKind = tkVessel, bumpAmp = 0.18'f32, sss = 0.42'f32),
+    ap.styleTissueMat(
+      makeTissueMat(rgb(212, 24, 34), specPow = 40.0'f32, specGain = 0.54'f32, fresnel = 0.24'f32, texAmp = 0.16'f32, texFreq = 280.0'f32, texKind = tkVessel, bumpAmp = 0.18'f32, sss = 0.48'f32),
+      clinicalBase = rgb(168, 72, 78), slot = 0, isVessel = true,
+    ),
+    ap.styleTissueMat(
+      makeTissueMat(rgb(220, 42, 54), specPow = 36.0'f32, specGain = 0.48'f32, fresnel = 0.22'f32, texAmp = 0.16'f32, texFreq = 280.0'f32, texKind = tkVessel, bumpAmp = 0.18'f32, sss = 0.46'f32),
+      clinicalBase = rgb(178, 86, 88), slot = 1, isVessel = true,
+    ),
+    ap.styleTissueMat(
+      makeTissueMat(rgb(236, 224, 198), specPow = 34.0'f32, specGain = 0.44'f32, fresnel = 0.20'f32, texAmp = 0.14'f32, texFreq = 260.0'f32, texKind = tkVessel, bumpAmp = 0.16'f32, sss = 0.32'f32),
+      clinicalBase = rgb(212, 192, 178), slot = 2, isVessel = true,
+    ),
+    ap.styleTissueMat(
+      makeTissueMat(rgb(132, 46, 88), specPow = 34.0'f32, specGain = 0.44'f32, fresnel = 0.22'f32, texAmp = 0.16'f32, texFreq = 280.0'f32, texKind = tkVessel, bumpAmp = 0.18'f32, sss = 0.42'f32),
+      clinicalBase = rgb(148, 76, 94), slot = 3, isVessel = true,
+    ),
   ]
   let vesselSegs = [SegVessel0, SegVessel1, SegVessel2, SegVessel2]
   for vid in VesselId:
     template vs: Vessel = s.vessels[vid]
-    let vMat = vesselMats[ord(vid)]
+    let baseMat = vesselMats[ord(vid)]
     let vSeg = vesselSegs[ord(vid)]
+    let isArtery = vid in {vExtIliac, vInfEpigastric}
+    var perfused = isArtery
     var arcS = 0.0
     for i in 0 ..< max(0, vs.pos.len - 1):
       let segLen = norm(vs.pos[i + 1] - vs.pos[i])
-      s.fb.drawCapsule(cam, vs.pos[i], vs.pos[i + 1], vs.radius, vMat, vSeg, minPixelRadius = 0.9, uOffset = arcS)
+      if isArtery and i > 0 and vs.segCut[i - 1]: perfused = false
+      let (radScale, blush) =
+        if isArtery and perfused: s.phys.arteryRenderPulse(s.simTime, arcS, true)
+        else: (1.0, 0.0'f32)
+      let vMat = stylePulsingArteryMat(baseMat, blush)
+      s.fb.drawCapsule(cam, vs.pos[i], vs.pos[i + 1], vs.radius * radScale, vMat, vSeg, minPixelRadius = 0.9, uOffset = arcS)
       arcS += segLen
 
-  # 3. Inguinal Nerves inside the Triangle of Pain (glistening pale golden-yellow myelinated trunks)
-  let nerveCol = if s.nerveInjured: rgb(255, 112, 76) else: rgb(246, 224, 128)
-  let nerveMat = makeTissueMat(nerveCol, specPow = 36.0'f32, specGain = 0.46'f32, fresnel = 0.22'f32, texAmp = 0.16'f32, texFreq = 260.0'f32, texKind = tkNerve, bumpAmp = 0.16'f32, sss = 0.34'f32)
+  # 3. Inguinal Nerves inside the Triangle of Pain (never pulsate; muted cream-tan in clinical mode!)
+  let nerveCol = if s.nerveInjured and not ap.clinicalTools: rgb(255, 112, 76) else: rgb(246, 224, 128)
+  let nerveMat = ap.styleTissueMat(
+    makeTissueMat(nerveCol, specPow = 36.0'f32, specGain = 0.46'f32, fresnel = 0.22'f32, texAmp = 0.16'f32, texFreq = 260.0'f32, texKind = tkNerve, bumpAmp = 0.16'f32, sss = 0.34'f32),
+    clinicalBase = rgb(214, 192, 148), slot = 3, isVessel = true,
+  )
   for k in 0..1:
     var arcS = 0.0
     for i in 0 ..< max(0, s.nerves[k].pos.len - 1):
-      let segLen = norm(s.nerves[k].pos[i + 1] - s.nerves[k].pos[i])
-      s.fb.drawCapsule(cam, s.nerves[k].pos[i], s.nerves[k].pos[i + 1], s.nerves[k].radius, nerveMat, SegNerve, minPixelRadius = 0.85, uOffset = arcS)
+      let pa = s.nerves[k].pos[i] + resp
+      let pb = s.nerves[k].pos[i + 1] + resp
+      let segLen = norm(pb - pa)
+      s.fb.drawCapsule(cam, pa, pb, s.nerves[k].radius, nerveMat, SegNerve, minPixelRadius = 0.85, uOffset = arcS)
       arcS += segLen
 
   # 4. Adhesion & Peritoneal Reflection Fibers
@@ -1558,21 +1634,22 @@ proc renderHerniaFrame(s: HerniaSim, cam: CamParams, warpDepthSeg = false) =
       s.fb.drawCapsule(cam, s.fem.pos[f.sacVert], s.fem.pos[f.wallVert], 0.00056, sacFibMat, SegFiber, minPixelRadius = 0.7)
 
   # 5. Fill remaining background cavity pixels before porous mesh & translucent peritoneal flap
-  s.fb.fillPeritonealCavity(cam, vec3(0.0, -0.024, 0.030) + s.off)
-  # Macroporous Polypropylene Surgical Mesh (alpha-cutout woven strands + blue surgical orientation lines!)
+  s.fb.fillPeritonealCavity(cam, vec3(0.0, -0.024, 0.030) + s.off + resp)
+  # Macroporous Polypropylene Surgical Mesh (alpha-cutout woven strands + orientation lines)
   let meshMat = makeTissueMat(
-    rgb(236, 244, 252), specPow = 48.0'f32, specGain = 0.62'f32, fresnel = 0.24'f32,
+    if ap.isClinical(): rgb(224, 228, 234) else: rgb(236, 244, 252),
+    specPow = 48.0'f32, specGain = 0.62'f32, fresnel = 0.24'f32,
     texAmp = 0.18'f32, texFreq = 320.0'f32, texKind = tkSurgicalMesh, bumpAmp = 0.0'f32, sss = 0.08'f32,
   )
   s.fb.drawClothMesh(
     cam, s.mesh, meshMat, SegMesh,
     isPorousMesh = true, poresU = 12.0'f32, poresV = 8.0'f32,
-    stripeCol = rgb(32, 118, 242),
+    stripeCol = ap.styleStripeColor(rgb(32, 118, 242)),
   )
 
   # 6. Deployed Helical Titanium/Absorbable Tacks
   for tk in s.tacks:
-    s.fb.drawHelicalTack(cam, tk.pos, tk.normal, isUnsafe = tk.isUnsafe, warmEnv = true)
+    s.fb.drawHelicalTack(cam, tk.pos, tk.normal, isUnsafe = tk.isUnsafe, warmEnv = true, clinicalMetal = ap.clinicalTools)
 
   # 7. Arterial Blood Droplets (if Triangle of Doom or Epigastric injured!)
   let bloodMat = makeTissueMat(rgb(228, 20, 30), specPow = 54.0'f32, specGain = 0.72'f32, fresnel = 0.28'f32, texAmp = 0.0'f32, texKind = tkNone, bumpAmp = 0.0'f32, sss = 0.45'f32)
@@ -1580,9 +1657,12 @@ proc renderHerniaFrame(s: HerniaSim, cam: CamParams, warpDepthSeg = false) =
     s.fb.drawSphere(cam, dr.pos, 0.00115, bloodMat, SegBlood, minPixelRadius = 1.0)
 
   # 8. Translucent Peritoneal Flap
-  let peritMat = makeTissueMat(
-    rgb(218, 134, 144), specPow = 32.0'f32, specGain = 0.44'f32, fresnel = 0.24'f32,
-    texAmp = 0.20'f32, texFreq = 230.0'f32, texKind = tkPeritoneum, bumpAmp = 0.22'f32, sss = 0.46'f32,
+  let peritMat = ap.styleTissueMat(
+    makeTissueMat(
+      rgb(218, 134, 144), specPow = 32.0'f32, specGain = 0.44'f32, fresnel = 0.24'f32,
+      texAmp = 0.20'f32, texFreq = 230.0'f32, texKind = tkPeritoneum, bumpAmp = 0.22'f32, sss = 0.46'f32,
+    ),
+    clinicalBase = ap.drPeritCol, slot = 2,
   )
   s.fb.drawClothMesh(cam, s.peritoneum, peritMat, SegMembrane, isPorousMesh = false, translucentAlpha = 0.58'f32)
 
@@ -1591,15 +1671,17 @@ proc renderHerniaFrame(s: HerniaSim, cam: CamParams, warpDepthSeg = false) =
     template d: Instrument = s.inst[a]
     let segId = if a == 0: SegToolLeft else: SegToolRight
     if a == 1 and d.toolMode == tmTacker:
-      s.fb.drawHelicalTacker(cam, d.lastGeom, rgb(32, 198, 214), segId, firing = d.tackerFiring, warmEnv = true)
+      let (tCol, _) = ap.styleToolColors(rgb(32, 198, 214), rgb(206, 232, 244), 2)
+      s.fb.drawHelicalTacker(cam, d.lastGeom, tCol, segId, firing = d.tackerFiring, warmEnv = true, clinicalMetal = ap.clinicalTools)
     else:
-      let (collarCol, jawCol) =
-        if a == 0: (rgb(56, 148, 245), rgb(202, 218, 236))
+      let (tbCollar, tbJaw, tVar) =
+        if a == 0: (rgb(56, 148, 245), rgb(202, 218, 236), 0)
         else:
           case d.toolMode
-          of tmDissector: (rgb(242, 178, 48), rgb(224, 208, 178))
-          of tmScissors: (rgb(238, 68, 138), rgb(236, 238, 246))
-          of tmTacker: (rgb(32, 198, 214), rgb(206, 232, 244))
+          of tmDissector: (rgb(242, 178, 48), rgb(224, 208, 178), 1)
+          of tmScissors: (rgb(238, 68, 138), rgb(236, 238, 246), 3)
+          of tmTacker: (rgb(32, 198, 214), rgb(206, 232, 244), 2)
+      let (collarCol, jawCol) = ap.styleToolColors(tbCollar, tbJaw, tVar)
       s.fb.drawInstrument(cam, d.lastGeom, collarCol, jawCol, segId, warmEnv = true)
 
   s.fb.applyOptics(cam, s.optics, warmCavity = true, warpDepthSeg = warpDepthSeg)

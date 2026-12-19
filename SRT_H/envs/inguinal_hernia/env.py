@@ -9,17 +9,24 @@ import numpy as np
 from gymnasium import spaces
 
 from SRT_H.envs.common import (
+    AppearanceConfig,
     DvrkArmConfig,
+    EcmConfig,
+    EcmRig,
     OpticsConfig,
+    PhysiologyConfig,
     SRT_CAMERA_NAMES,
     TactileSensorModel,
+    VALID_ACTION_FRAMES,
     VALID_OBS_MODES,
     build_arm_telemetry,
     build_obs_space,
     build_proprio_joint,
     build_sensor_tactile,
+    configure_sim_appearance,
     configure_sim_arms,
     configure_sim_optics,
+    configure_sim_physiology,
     decode_bimanual_action,
     encode_bimanual_action,
     quat_from_z_dir,
@@ -27,8 +34,11 @@ from SRT_H.envs.common import (
     quat_rotate,
     quat_to_rot6d,
     render_obs_views,
+    resolve_appearance_config,
     resolve_arm_config,
+    resolve_ecm_config,
     resolve_optics_config,
+    resolve_physiology_config,
     sync_commanded_poses,
 )
 from SRT_H.envs.inguinal_hernia.engine import (
@@ -119,13 +129,26 @@ class InguinalHerniaEnv(gym.Env):
         include_seg: bool = False,
         arm_config: str | DvrkArmConfig = 'nominal',
         optics_config: str | OpticsConfig | None = None,
+        appearance_config: str | AppearanceConfig | None = None,
+        physiology_config: str | PhysiologyConfig | None = None,
+        ecm_config: str | EcmConfig | None = None,
+        action_frame: str = 'world',
     ):
         super().__init__()
         assert obs_mode in VALID_OBS_MODES, f'invalid obs_mode `{obs_mode}`, expected one of {VALID_OBS_MODES}'
         assert hernia_type in VALID_HERNIA_TYPES, f'invalid hernia_type `{hernia_type}`, expected one of {VALID_HERNIA_TYPES}'
+        assert action_frame in VALID_ACTION_FRAMES, f'invalid action_frame `{action_frame}`, expected one of {VALID_ACTION_FRAMES}'
         self.sim = HerniaSim(default(config, HerniaConfig()))
         self.arm_config = resolve_arm_config(arm_config)
         self.optics_config = resolve_optics_config(optics_config, self.arm_config)
+        self.appearance_config = resolve_appearance_config(appearance_config)
+        self.physiology_config = resolve_physiology_config(physiology_config)
+        self.ecm_config = resolve_ecm_config(ecm_config)
+        self.action_frame = action_frame
+        self._ecm_rig = EcmRig(
+            (0.002, -0.102, 0.039), (0.002, 0.014, 0.028),
+            baseline_m = 0.010, fov_deg = 47.0, cfg = self.ecm_config,
+        )
         self._tactile_sensor = TactileSensorModel(self.arm_config)
         self._wrist_cam_jitters: list[dict[str, np.ndarray]] | None = None
         self.max_steps = max_steps
@@ -193,6 +216,9 @@ class InguinalHerniaEnv(gym.Env):
         )
         self._tactile_sensor.reset(self.rng)
         configure_sim_optics(self.sim, self.optics_config, self.rng)
+        configure_sim_appearance(self.sim, self.appearance_config, self.rng)
+        configure_sim_physiology(self.sim, self.physiology_config, self.rng)
+        self._ecm_rig.reset(self.rng, anatomy_offset = off)
 
         # Left grasper enters from medial-inferior trocar pointing anterior-laterally toward anterior wall (+y)
         # Right tool enters from lateral-inferior trocar pointing anterior-medially toward anterior wall (+y)
@@ -205,12 +231,19 @@ class InguinalHerniaEnv(gym.Env):
         self._set_inst_immediate(1, p_right, q_right, 1.0, TOOL_DISSECTOR)
         self.sim.step(4)
 
+    def camera_frame(self) -> tuple[np.ndarray, np.ndarray]:
+        return self._ecm_rig.frame_tuple()
+
     def compute_relative_action(self, left_target, right_target) -> np.ndarray:
-        return encode_bimanual_action(self._inst_pos, self._inst_quat, left_target, right_target, self.pos_step_scale)
+        return encode_bimanual_action(
+            self._inst_pos, self._inst_quat, left_target, right_target, self.pos_step_scale,
+            action_frame = self.action_frame,
+            camera_rotmat = self._ecm_rig.frame_rotmat() if self.action_frame == 'camera' else None,
+        )
 
     def _all_cameras(self, width: int, height: int):
-        cams = default_hernia_cameras(self.sim, width = width, height = height, wrist_cam_jitters = self._wrist_cam_jitters)
-        cams.update(srt_hernia_cameras(self.sim, width = width, height = height, wrist_cam_jitters = self._wrist_cam_jitters))
+        cams = default_hernia_cameras(self.sim, width = width, height = height, wrist_cam_jitters = self._wrist_cam_jitters, ecm_rig = self._ecm_rig)
+        cams.update(srt_hernia_cameras(self.sim, width = width, height = height, wrist_cam_jitters = self._wrist_cam_jitters, ecm_rig = self._ecm_rig))
         return cams
 
     def _render_obs_views(self) -> dict[str, np.ndarray]:
@@ -230,6 +263,7 @@ class InguinalHerniaEnv(gym.Env):
             joint = build_proprio_joint(
                 d0, d1, self._inst_jaw[0], self._inst_jaw[1], tool_oh,
                 use_measured = self.arm_config.uses_measured_proprio,
+                camera_frame = self._ecm_rig.frame_tuple() if self.action_frame == 'camera' else None,
             )
             tactile = build_sensor_tactile(
                 d0, d1, self.sim.jaw_state(0), self.sim.jaw_state(1),
@@ -333,6 +367,8 @@ class InguinalHerniaEnv(gym.Env):
             'is_success': False,
             'telemetry': tel,
             'arm_telemetry': build_arm_telemetry(d0, d1),
+            'ecm_pose': self._ecm_rig.telemetry(),
+            'physiology': self.sim.physiology_state(),
             'phase': HERNIA_PHASES[0],
         }
 
@@ -343,6 +379,8 @@ class InguinalHerniaEnv(gym.Env):
         targets = decode_bimanual_action(
             action, self._inst_pos, self._inst_quat, self.pos_step_scale,
             [-0.08, -0.06, -0.01], [0.08, 0.05, 0.08],
+            action_frame = self.action_frame,
+            camera_rotmat = self._ecm_rig.frame_rotmat() if self.action_frame == 'camera' else None,
         )
         for arm, (new_p, new_q, jaw) in enumerate(targets):
             self._inst_pos[arm], self._inst_quat[arm], self._inst_jaw[arm] = new_p, new_q, jaw
@@ -353,6 +391,7 @@ class InguinalHerniaEnv(gym.Env):
         self._inst_pos, self._inst_quat = sync_commanded_poses(self._inst_pos, self._inst_quat, (d0, d1), self.arm_config)
         self._step_count += 1
         tel = self.sim.telemetry()
+        self._ecm_rig.step(tel['time'], focus_point = 0.5 * (d0['tip'] + d1['tip']))
         obs = self._get_obs(d0, d1, tel)
 
         is_success = bool(tel['procedure_complete'])
@@ -367,18 +406,20 @@ class InguinalHerniaEnv(gym.Env):
             'is_success': is_success,
             'telemetry': tel,
             'arm_telemetry': build_arm_telemetry(d0, d1),
+            'ecm_pose': self._ecm_rig.telemetry(),
+            'physiology': self.sim.physiology_state(),
             'right_tool': self._right_tool,
         }
         return obs, float(reward), is_success, self._step_count >= self.max_steps, info
 
     def render(self) -> np.ndarray:
-        cam = default_hernia_cameras(self.sim, width = self.render_size[0], height = self.render_size[1])['endo_main']
+        cam = default_hernia_cameras(self.sim, width = self.render_size[0], height = self.render_size[1], ecm_rig = self._ecm_rig)['endo_main']
         return render_hernia_camera(self.sim, cam)
 
     def render_multiview(self) -> dict[str, np.ndarray]:
         cams = srt_hernia_cameras(
             self.sim, width = self.render_size[0], height = self.render_size[1],
-            wrist_cam_jitters = self._wrist_cam_jitters,
+            wrist_cam_jitters = self._wrist_cam_jitters, ecm_rig = self._ecm_rig,
         )
         keys = list(cams.keys())
         imgs = self.sim.render_cameras([cams[k] for k in keys])
@@ -387,5 +428,5 @@ class InguinalHerniaEnv(gym.Env):
     def render_quad(self, hud_lines: list[str] | None = None, *, rig: str = 'diagnostic') -> np.ndarray:
         return render_hernia_quad(
             self.sim, panel_w = self.render_size[0], panel_h = self.render_size[1],
-            hud_lines = hud_lines, rig = rig, wrist_cam_jitters = self._wrist_cam_jitters,
+            hud_lines = hud_lines, rig = rig, wrist_cam_jitters = self._wrist_cam_jitters, ecm_rig = self._ecm_rig,
         )

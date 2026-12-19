@@ -47,16 +47,27 @@ from SRT_H.envs.cholecystectomy import (
     srt_chole_cameras,
 )
 from SRT_H.envs.common import (
+    APPEARANCE_CONFIG_PRESETS,
     ARM_CONFIG_PRESETS,
+    ECM_CONFIG_PRESETS,
     OPTICS_CONFIG_PRESETS,
+    PHYSIOLOGY_CONFIG_PRESETS,
     SEG_NAMES,
     SRT_CAMERA_NAMES,
+    VALID_ACTION_FRAMES,
     VALID_TACTILE_MODES,
+    AppearanceConfig,
     DvrkArmConfig,
+    EcmConfig,
+    EcmRig,
     OpticsConfig,
+    PhysiologyConfig,
     TactileSensorModel,
+    resolve_appearance_config,
     resolve_arm_config,
+    resolve_ecm_config,
     resolve_optics_config,
+    resolve_physiology_config,
 )
 from SRT_H.envs.inguinal_hernia import (
     HERNIA_CORRECTIVE_COMMANDS,

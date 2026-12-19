@@ -4,7 +4,7 @@
 
 import std/[algorithm, math, sequtils]
 import nimpy
-import ./[math3d, fem, contact, dvrk, optics, render]
+import ./[math3d, fem, contact, dvrk, optics, render, appearance, physiology]
 
 type
   GraspKind = enum
@@ -97,6 +97,8 @@ type
     drvJawLamT: array[2, seq[Vec3]]
     simTime: float64
     optics: OpticsParams
+    appearance: AppearanceParams
+    phys: PhysiologyParams
     fb: FrameBuffer
 
 func defaultParams(): SimParams =
@@ -208,6 +210,7 @@ proc clearAll(w: SutureWorld) =
   w.driversEnabled = false
   w.simTime = 0.0
   w.fb.opticsScratch.resetOpticsRuntime()
+  w.phys.resetPhysiologyRuntime()
 
 proc initSutureImpl(w: SutureWorld, ptsFlat: openArray[float64]) =
   let nPts = ptsFlat.len div 3
@@ -781,6 +784,11 @@ proc substep(w: SutureWorld, h, invH2: float64, frameClash: var bool) =
     w.fem.vel[i] = (w.fem.vel[i] + w.params.gravity * h) * tisDamp
     w.fem.pos[i] += w.fem.vel[i] * h
 
+  if w.phys.enabled and w.fem.pos.len > 0:
+    # Subtle in-vivo breathing excursion on sutured tissue bed
+    w.phys.updatePhysiologyStep(w.simTime, axisScale = vec3(0.15, -0.20, -0.35))
+    w.fem.applyRespToFemAnchors(w.phys)
+
   w.buildSutureSelfContacts()
   w.cylLamN.setLen(nSeg); w.cylLamT.setLen(nSeg)
   if nSeg > 0:
@@ -946,6 +954,8 @@ proc create_world(): int {.exportpy.} =
     cylinder: RigidCylinder(radius: 0.005, muS: 0.35, muD: 0.30),
     lastTipTet: [-1, -1], drivers: [defaultDriver(0), defaultDriver(1)],
     optics: defaultOpticsParams(),
+    appearance: defaultAppearanceParams(),
+    phys: defaultPhysiologyParams(),
   ))
 
 proc destroy_world(h: int) {.exportpy.} = releaseHandle(h)
@@ -955,6 +965,16 @@ proc set_optics_config(h: int, enabled: bool, rngSeed: int, cfg: openArray[float
   let w = worlds[h]
   w.optics.applyOpticsConfig(enabled, rngSeed, cfg)
   w.fb.opticsScratch.resetOpticsRuntime()
+
+proc set_appearance_config(h: int, mode: int, rngSeed: int, cfg: openArray[float64]) {.exportpy.} =
+  worlds[h].appearance.applyAppearanceConfig(mode, rngSeed, cfg)
+
+proc set_physiology_config(h: int, enabled: bool, rngSeed: int, cfg: openArray[float64]) {.exportpy.} =
+  worlds[h].phys.applyPhysiologyConfig(enabled, rngSeed, cfg)
+
+proc get_physiology_state(h: int): array[PhysiologyStateLen, float64] {.exportpy.} =
+  let w = worlds[h]
+  packPhysiologyState(w.phys, w.simTime)
 
 proc set_arm_config(
   h, arm: int, rcmEnabled: bool, latencySteps, rngSeed: int, cfg: openArray[float64],
@@ -1141,6 +1161,7 @@ proc get_telemetry(h: int): array[11, float64] {.exportpy.} =
 
 proc renderSutureFrame(w: SutureWorld, cam: CamParams, showAnchors, showGrid: bool, warpDepthSeg = false) =
   w.fb.ensureSize(cam.width, cam.height)
+  let ap = w.appearance
   w.fb.clearBackdrop(rgb(20, 24, 34), vignetteScale = 0.56'f32, cavityTexture = false)
 
   # 1. Z-buffered textured silicone surgical benchtop floor grid
@@ -1155,31 +1176,44 @@ proc renderSutureFrame(w: SutureWorld, cam: CamParams, showAnchors, showGrid: bo
   # 3. Deformable FEM dermal wound tissue lips (skin pores -> moist fibrous subcutaneous wound edge)
   if w.fem.surfTris.len > 0:
     let lipMats = [
-      makeTissueMat(
-        rgb(220, 134, 122), specPow = 20.0'f32, specGain = 0.28'f32, fresnel = 0.16'f32,
-        texAmp = 0.20'f32, texFreq = 310.0'f32, texKind = tkSkinLip, bumpAmp = 0.22'f32, sss = 0.42'f32, warmEnv = false,
+      ap.styleTissueMat(
+        makeTissueMat(
+          rgb(220, 134, 122), specPow = 20.0'f32, specGain = 0.28'f32, fresnel = 0.16'f32,
+          texAmp = 0.20'f32, texFreq = 310.0'f32, texKind = tkSkinLip, bumpAmp = 0.22'f32, sss = 0.42'f32, warmEnv = false,
+        ),
+        clinicalBase = ap.drSkinTone, slot = 0,
       ),
-      makeTissueMat(
-        rgb(214, 126, 118), specPow = 20.0'f32, specGain = 0.28'f32, fresnel = 0.16'f32,
-        texAmp = 0.20'f32, texFreq = 310.0'f32, texKind = tkSkinLip, bumpAmp = 0.22'f32, sss = 0.42'f32, warmEnv = false,
+      ap.styleTissueMat(
+        makeTissueMat(
+          rgb(214, 126, 118), specPow = 20.0'f32, specGain = 0.28'f32, fresnel = 0.16'f32,
+          texAmp = 0.20'f32, texFreq = 310.0'f32, texKind = tkSkinLip, bumpAmp = 0.22'f32, sss = 0.42'f32, warmEnv = false,
+        ),
+        clinicalBase = lerpRgb(ap.drSkinTone, rgb(196, 122, 112), 0.15'f32), slot = 1,
       ),
     ]
-    let woundMat = makeTissueMat(
-      rgb(176, 54, 62), specPow = 32.0'f32, specGain = 0.42'f32, fresnel = 0.22'f32,
-      texAmp = 0.24'f32, texFreq = 330.0'f32, texKind = tkSkinLip, bumpAmp = 0.28'f32, sss = 0.48'f32, warmEnv = false,
+    let woundMat = ap.styleTissueMat(
+      makeTissueMat(
+        rgb(176, 54, 62), specPow = 32.0'f32, specGain = 0.42'f32, fresnel = 0.22'f32,
+        texAmp = 0.24'f32, texFreq = 330.0'f32, texKind = tkSkinLip, bumpAmp = 0.28'f32, sss = 0.48'f32, warmEnv = false,
+      ),
+      clinicalBase = rgb(162, 58, 64), slot = 2, applyInflam = true,
     )
     let lipSegs = [SegOrgan0, SegOrgan1]
     w.fb.drawFemMesh(cam, w.fem, lipMats, lipSegs, innerWoundHighlight = true, woundMat = woundMat)
 
-  # 4. Active piercing anchors (stress-colored)
+  # 4. Active piercing anchors (stress-colored in textbook mode; muted suture dimples in clinical mode)
   if showAnchors:
     for anc in w.anchors:
       if not anc.active or anc.tetId < 0 or anc.tetId >= w.fem.tets.len: continue
       let t = w.fem.tets[anc.tetId]
       let p = w.fem.pos[t.idx[0]] * anc.w[0] + w.fem.pos[t.idx[1]] * anc.w[1] +
               w.fem.pos[t.idx[2]] * anc.w[2] + w.fem.pos[t.idx[3]] * anc.w[3]
-      let ts = float32(clamp(anc.lateralForce / max(w.params.tissueTearForce, 0.5), 0.0, 1.0))
-      let aMat = makeMetalMat(rgb(255.0'f32, 220.0'f32 * (1.0'f32 - ts) + 40.0'f32 * ts, 60.0'f32 * (1.0'f32 - ts)), specPow = 36.0'f32, specGain = 0.50'f32, texKind = tkNone, bumpAmp = 0.0'f32, warmEnv = false)
+      let aCol =
+        if ap.clinicalTools: ap.drSutureCol
+        else:
+          let ts = float32(clamp(anc.lateralForce / max(w.params.tissueTearForce, 0.5), 0.0, 1.0))
+          rgb(255.0'f32, 220.0'f32 * (1.0'f32 - ts) + 40.0'f32 * ts, 60.0'f32 * (1.0'f32 - ts))
+      let aMat = makeMetalMat(aCol, specPow = 36.0'f32, specGain = 0.50'f32, texKind = tkNone, bumpAmp = 0.0'f32, warmEnv = false)
       w.fb.drawSphere(cam, p, 0.00085, aMat, SegSuture, minPixelRadius = 1.4)
 
   # 5. Polished surgical-steel curved needle
@@ -1197,10 +1231,12 @@ proc renderSutureFrame(w: SutureWorld, cam: CamParams, showAnchors, showGrid: bo
       arcN += norm(curN - prevN)
       prevN = curN
 
-  # 6. Braided Cosserat suture thread (continuous helical weave + arc-length color gradient)
+  # 6. Braided Cosserat suture thread (uniform clinical suture in clinical/randomized mode; rainbow gradient in textbook mode)
   if w.numNodes >= 2:
     let nSeg = w.numNodes - 1
     proc sutColor(idx: int): Rgb =
+      if ap.sutureUniform:
+        return ap.drSutureCol
       let frac = float32(idx) / float32(max(1, nSeg))
       if frac < 0.72'f32:
         let uc = frac / 0.72'f32
@@ -1216,12 +1252,13 @@ proc renderSutureFrame(w: SutureWorld, cam: CamParams, showAnchors, showGrid: bo
       w.fb.drawCapsule(cam, w.pos[k], w.pos[k + 1], w.params.sutureRadius, m0, m1, SegSuture, minPixelRadius = 0.85, uOffset = arcS)
       arcS += segLen
 
-  # 7. Articulated 3-capsule bimanual needle drivers (brushed steel + serrated jaws)
+  # 7. Articulated 3-capsule bimanual needle drivers (NO neon collars or green grasp-highlight cheat in clinical mode!)
   if w.driversEnabled:
     for a in 0..1:
       template d: NeedleDriver = w.drivers[a]
-      let collarCol = if a == 0: rgb(80, 175, 255) else: rgb(255, 130, 95)
-      let jawCol = if d.graspKind != gkNone: rgb(110, 245, 165) else: rgb(195, 206, 220)
+      let tbCollar = if a == 0: rgb(80, 175, 255) else: rgb(255, 130, 95)
+      let tbJaw = if d.graspKind != gkNone: rgb(110, 245, 165) else: rgb(195, 206, 220)
+      let (collarCol, jawCol) = ap.styleToolColors(tbCollar, tbJaw, a)
       let segId = if a == 0: SegToolLeft else: SegToolRight
       w.fb.drawInstrument(cam, d.lastGeom, collarCol, jawCol, segId, warmEnv = false)
 

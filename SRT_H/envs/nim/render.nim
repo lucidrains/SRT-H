@@ -873,6 +873,7 @@ proc drawStaticVisMesh*(
   mesh: StaticVisMesh,
   mats: openArray[Material],
   segId: byte = SegBackground,
+  offset: Vec3 = Vec3Zero,
 ) =
   ## Fast Z-buffered rasterizer for precomputed surrounding anatomical viscera & cavity skirts.
   let nv = mesh.pos.len
@@ -880,7 +881,7 @@ proc drawStaticVisMesh*(
 
   fb.projU.setLen(nv); fb.projV.setLen(nv); fb.projZ.setLen(nv)
   for i in 0 ..< nv:
-    let (u, v, z) = cam.projectPoint(mesh.pos[i])
+    let (u, v, z) = cam.projectPoint(mesh.pos[i] + offset)
     fb.projU[i] = u; fb.projV[i] = v; fb.projZ[i] = z
 
   let w = fb.width; let h = fb.height
@@ -889,7 +890,7 @@ proc drawStaticVisMesh*(
     let (z0, z1, z2) = (fb.projZ[i0], fb.projZ[i1], fb.projZ[i2])
     if z0 <= NearPlane or z1 <= NearPlane or z2 <= NearPlane: continue
 
-    let (p0, p1, p2) = (mesh.pos[i0], mesh.pos[i1], mesh.pos[i2])
+    let (p0, p1, p2) = (mesh.pos[i0] + offset, mesh.pos[i1] + offset, mesh.pos[i2] + offset)
     let faceN = cross(p1 - p0, p2 - p0)
     let fn2 = norm2(faceN)
     if fn2 < 1e-22: continue
@@ -1476,6 +1477,7 @@ proc drawHelicalTacker*(
   segId: byte,
   firing = false,
   warmEnv = true,
+  clinicalMetal = false,
 ) =
   let sDir = if norm2(g.eShaft) > 0.25: g.eShaft else: g.eFwd
   let collarPos = g.clevis - sDir * 0.015
@@ -1487,8 +1489,11 @@ proc drawHelicalTacker*(
   collarMat.metallic = 0.28'f32
   let clevisMat = makeMetalMat(rgb(176, 188, 204), specPow = 68.0'f32, specGain = 0.86'f32, texKind = tkBrushedMetal, bumpAmp = 0.07'f32, warmEnv = warmEnv)
   let barrelMat = makeMetalMat(rgb(212, 224, 238), specPow = 68.0'f32, specGain = 0.86'f32, texKind = tkBrushedMetal, bumpAmp = 0.08'f32, warmEnv = warmEnv)
-  let coilCol = if firing: rgb(110, 255, 224) else: rgb(180, 232, 252)
-  let coilMat = makeMetalMat(coilCol, specPow = 74.0'f32, specGain = 0.90'f32, emissive = (if firing: 0.42'f32 else: 0.0'f32), texKind = tkBrushedMetal, bumpAmp = 0.06'f32, warmEnv = warmEnv)
+  let coilCol =
+    if clinicalMetal: (if firing: rgb(214, 220, 226) else: rgb(192, 198, 206))
+    else: (if firing: rgb(110, 255, 224) else: rgb(180, 232, 252))
+  let coilEm = if clinicalMetal: 0.0'f32 elif firing: 0.42'f32 else: 0.0'f32
+  let coilMat = makeMetalMat(coilCol, specPow = 74.0'f32, specGain = 0.90'f32, emissive = coilEm, texKind = tkBrushedMetal, bumpAmp = 0.06'f32, warmEnv = warmEnv)
 
   fb.drawCapsule(cam, g.sBack, collarPos, g.profile.shaftRadius, shaftMat, segId, minPixelRadius = 0.9, refDir = g.eOpen)
   fb.drawCapsule(cam, collarPos, clevisBack, g.profile.shaftRadius * 1.15, collarMat, segId, minPixelRadius = 0.9, refDir = g.eOpen)
@@ -1502,14 +1507,19 @@ proc drawHelicalTack*(
   center, normal: Vec3,
   isUnsafe = false,
   warmEnv = true,
+  clinicalMetal = false,
 ) =
   ## Renders a gleaming titanium/absorbable laparoscopic spiral helical tack flush on mesh or flap.
   let ax = normalized(normal, vec3(0.0, -1.0, 0.0))
   let refV = if abs(ax.z) < 0.9: vec3(0.0, 0.0, 1.0) else: vec3(1.0, 0.0, 0.0)
   let uB = normalized(cross(ax, refV))
   let vB = cross(ax, uB)
-  let tackCol = if isUnsafe: rgb(255, 76, 76) else: rgb(172, 238, 255)
-  let tMat = makeMetalMat(tackCol, specPow = 72.0'f32, specGain = 0.92'f32, emissive = (if isUnsafe: 0.28'f32 else: 0.08'f32), texKind = tkBrushedMetal, bumpAmp = 0.06'f32, warmEnv = warmEnv)
+  let tackCol =
+    if clinicalMetal: rgb(196, 202, 210)
+    elif isUnsafe: rgb(255, 76, 76)
+    else: rgb(172, 238, 255)
+  let tackEm = if clinicalMetal: 0.0'f32 elif isUnsafe: 0.28'f32 else: 0.08'f32
+  let tMat = makeMetalMat(tackCol, specPow = 72.0'f32, specGain = 0.92'f32, emissive = tackEm, texKind = tkBrushedMetal, bumpAmp = 0.06'f32, warmEnv = warmEnv)
   const nSeg = 8
   let rad = 0.0019
   var prevP = center + uB * rad + ax * 0.0005
@@ -2027,3 +2037,235 @@ proc drawFasciaWeb*(
       if aWisp > 0.03'f32:
         fb.drawGossamerStrand(cam, st.pa, st.q[0], 0.00028, 0.00010, col, aWisp, segId = segId, blanch = 0.5'f32)
         fb.drawGossamerStrand(cam, st.pb, st.q[2], 0.00028, 0.00010, col, aWisp, segId = segId, blanch = 0.5'f32)
+
+# Opaque Dissectible Hepatocystic / Mesoappendix Adipose & Visceral Peritoneal Fat Sheath
+# Physically occludes underlying vessels (cystic duct & artery / appendiceal base & artery) in
+# clinical/randomized mode until the dissector spreads and tears the fascia strands!
+
+proc drawFatVeilTriangle*(
+  fb: var FrameBuffer,
+  cam: CamParams,
+  p0, p1, p2: Vec3,
+  u0, v0, u1, v1, u2, v2: float32,
+  e0, e1, e2: float32,
+  fatCol, peritCol: Rgb,
+  opacity: float32,
+  segId: byte = SegFiber,
+) =
+  let (su0, sv0, z0) = cam.projectPoint(p0)
+  let (su1, sv1, z1) = cam.projectPoint(p1)
+  let (su2, sv2, z2) = cam.projectPoint(p2)
+  if z0 <= NearPlane or z1 <= NearPlane or z2 <= NearPlane: return
+
+  let area = edgeFn(su0, sv0, su1, sv1, su2, sv2)
+  if abs(area) < 1e-5: return
+  let invArea = 1.0 / area
+
+  let w = fb.width; let h = fb.height
+  let xMin = max(0, int(floor(min3(su0, su1, su2))))
+  let xMax = min(w - 1, int(ceil(max3(su0, su1, su2))))
+  let yMin = max(0, int(floor(min3(sv0, sv1, sv2))))
+  let yMax = min(h - 1, int(ceil(max3(sv0, sv1, sv2))))
+  if xMin > xMax or yMin > yMax: return
+
+  var n = normalized(cross(p1 - p0, p2 - p0), vec3(0.0, -1.0, 0.0))
+  let cent = (p0 + p1 + p2) * (1.0 / 3.0)
+  let toCam = cam.eye - cent
+  let distCam = max(0.012, norm(toCam))
+  let viewDir = toCam / distCam
+  if dot(n, viewDir) < 0.0: n = -n
+
+  let toLight = cam.lightPos - cent
+  let distL = max(0.012, norm(toLight))
+  let lDir = toLight / distL
+  let ndotv = float32(max(0.0, dot(n, viewDir)))
+  let ndotl = float32(max(0.0, dot(n, lDir)))
+  let halfV = normalized(lDir + viewDir, n)
+  let ndothBase = float32(max(0.0, dot(n, halfV)))
+  let atten = float32(clamp(0.105 / (0.042 + 0.58 * distL + 2.0 * distL * distL), 0.45, 1.32))
+  let isLowRes = w <= 96
+  let (iz0, iz1, iz2) = (1.0 / z0, 1.0 / z1, 1.0 / z2)
+  let capCol = rgb(184, 58, 66)
+
+  for py in yMin .. yMax:
+    let yf = float64(py) + 0.5
+    let rowBase = py * w
+    for px in xMin .. xMax:
+      let xf = float64(px) + 0.5
+      let s0 = edgeFn(su1, sv1, su2, sv2, xf, yf) * invArea
+      if s0 < -1e-5: continue
+      let s1 = edgeFn(su2, sv2, su0, sv0, xf, yf) * invArea
+      if s1 < -1e-5: continue
+      let s2 = 1.0 - s0 - s1
+      if s2 < -1e-5: continue
+
+      let invZ = s0 * iz0 + s1 * iz1 + s2 * iz2
+      if invZ <= 0.0: continue
+      let z = 1.0 / invZ
+      let idx = rowBase + px
+      if float32(z) >= fb.depth[idx]: continue
+
+      let w0 = float32(s0 * iz0 * z)
+      let w1 = float32(s1 * iz1 * z)
+      let w2 = 1.0'f32 - w0 - w1
+      let uu = u0 * w0 + u1 * w1 + u2 * w2
+      let vv = v0 * w0 + v1 * w1 + v2 * w2
+      let edgeM = e0 * w0 + e1 * w1 + e2 * w2
+
+      # Organic lobulated visceral adipose globules & peritoneal septa
+      let nWarp = vnoise2(uu * 5.2'f32 + 2.1'f32, vv * 4.4'f32 - 1.7'f32) - 0.5'f32
+      let (edLob, cellId) = voronoiEdge2D((uu + nWarp * 0.08'f32) * 5.8'f32, (vv + nWarp * 0.07'f32) * 4.2'f32, fast2x2 = isLowRes)
+      let lobuleMound = smoothstepf(0.03'f32, 0.34'f32, edLob)
+      let septum = 1.0'f32 - smoothstepf(0.0'f32, 0.14'f32, edLob)
+
+      # Soft tapered rim on exposed/dissected edges & outer vessel overhang borders
+      let endEdge = min(vv, 1.0'f32 - vv)
+      let endFade = smoothstepf(0.0'f32, 0.13'f32, endEdge + nWarp * 0.06'f32)
+      var sideFade = 1.0'f32
+      if edgeM < 0.99'f32:
+        sideFade = smoothstepf(0.08'f32, 0.56'f32, edgeM + nWarp * 0.36'f32 + lobuleMound * 0.16'f32)
+      let cov = endFade * sideFade
+      if cov <= 0.04'f32: continue
+
+      let alpha = clamp(opacity * cov * (0.86'f32 + 0.14'f32 * lobuleMound), 0.0'f32, 1.0'f32)
+      if alpha < 0.05'f32: continue
+
+      # Blend golden-ochre adipose globules with translucent pink-tan visceral peritoneum & capillary septa
+      let fatMix = clamp(0.45'f32 + 0.45'f32 * lobuleMound + 0.18'f32 * (cellId - 0.5'f32), 0.0'f32, 1.0'f32)
+      var col = lerpRgb(peritCol, fatCol, fatMix)
+      if septum > 0.15'f32:
+        col = lerpRgb(col, capCol, 0.42'f32 * septum * (0.55'f32 + 0.45'f32 * cellId))
+
+      # Wet coaxial mucosal illumination + lobule specular highlights
+      let wrapD = clamp(0.32'f32 + 0.68'f32 * ndotl + 0.14'f32 * (lobuleMound - 0.5'f32), 0.22'f32, 1.18'f32)
+      let spec = fastSpecPow(clamp(ndothBase + 0.10'f32 * (lobuleMound - 0.4'f32), 0.0'f32, 1.0'f32), 30.0) * (0.34'f32 + 0.18'f32 * lobuleMound)
+      let fres = (1.0'f32 - ndotv) * (1.0'f32 - ndotv) * 0.16'f32
+      let lit = rgb(
+        min(255.0'f32, (col.r * wrapD + 255.0'f32 * spec + 224.0'f32 * fres) * atten),
+        min(255.0'f32, (col.g * wrapD + 242.0'f32 * spec + 188.0'f32 * fres) * atten),
+        min(255.0'f32, (col.b * wrapD + 228.0'f32 * spec + 172.0'f32 * fres) * atten),
+      )
+
+      if alpha >= 0.72'f32:
+        # Opaque fatty blanket writes Z-buffer & SegFiber, physically occluding buried vessels!
+        fb.writePixel(idx, float32(z), lit, segId)
+      else:
+        fb.blendPixel(idx, lit, alpha)
+        if alpha >= 0.36'f32:
+          fb.seg[idx] = segId
+
+proc drawDissectibleFatVeil*(
+  fb: var FrameBuffer,
+  cam: CamParams,
+  w: FasciaWeb,
+  fatCol, peritCol, nodeCol: Rgb,
+  opacity: float32,
+  thicknessM: float32,
+  lundNodeRadM: float32 = 0.0'f32,
+  anteriorDir: Vec3 = vec3(0.0, -1.0, 0.0),
+  segId: byte = SegFiber,
+) =
+  ## Renders an opaque dissectible hepatocystic / mesoappendix visceral adipose & peritoneal
+  ## blanket anchored directly to intact window strands (`kind == 0`). Drapes anteriorly over
+  ## both bounding vessels so vessels are concealed until bluntly dissected, plus an optional
+  ## Calot's lymph node of Lund lobule over the central intact window strands.
+  if opacity <= 0.01'f32 or w.strands.len == 0: return
+  let nS = min(w.strands.len, 64)
+  let isLowRes = cam.width <= 96
+  let thick = float64(max(0.0014'f32, thicknessM))
+  let overhang = max(0.0034, thick * 1.45)
+  let bd = normalized(anteriorDir, vec3(0.0, -1.0, 0.0))
+
+  var leftConn, rightConn: array[64, bool]
+  for bay in w.bays:
+    if bay.kind == 0'i32 and bay.sA < 64'i32 and bay.sB < 64'i32 and
+       w.strands[bay.sA].intact and w.strands[bay.sB].intact:
+      rightConn[bay.sA] = true
+      leftConn[bay.sB] = true
+
+  # Build anterior billowing fat blanket across every intact window bay (overhanging both vessels!)
+  for bay in w.bays:
+    if bay.kind != 0'i32: continue
+    template stA: FasciaStrand = w.strands[bay.sA]
+    template stB: FasciaStrand = w.strands[bay.sB]
+    if not (stA.intact and stB.intact): continue
+
+    let edgeA = if leftConn[bay.sA]: 1.0'f32 else: 0.0'f32
+    let edgeB = if rightConn[bay.sB]: 1.0'f32 else: 0.0'f32
+
+    proc buildBlanketSpine(st: FasciaStrand): array[5, Vec3] =
+      let span = st.pb - st.pa
+      let spanDir = normalized(span, vec3(0.0, 0.0, 1.0))
+      # Extend past pa & pb to drape over the anterior walls of both cystic duct & artery / appendiceal vessels
+      result[0] = st.pa - spanDir * overhang + bd * (thick * 0.92)
+      result[1] = st.q[0] + bd * (thick * 1.18)
+      result[2] = st.q[1] + bd * (thick * 1.28)
+      result[3] = st.q[2] + bd * (thick * 1.18)
+      result[4] = st.pb + spanDir * overhang + bd * (thick * 0.92)
+
+    var ptsA = buildBlanketSpine(stA)
+    var ptsB = buildBlanketSpine(stB)
+    # Organic retracted curve on dissected / torn boundaries
+    if edgeA < 0.5'f32:
+      for r in 1..3:
+        let pinch = 0.24 * sin(float64(r) * 0.25 * PI)
+        ptsA[r] = ptsA[r] * (1.0 - pinch) + ptsB[r] * pinch
+    if edgeB < 0.5'f32:
+      for r in 1..3:
+        let pinch = 0.24 * sin(float64(r) * 0.25 * PI)
+        ptsB[r] = ptsB[r] * (1.0 - pinch) + ptsA[r] * pinch
+
+    if isLowRes:
+      const rows = [(0, 2), (2, 4)]
+      for (r0, r1) in rows:
+        let v0 = float32(r0) * 0.25'f32
+        let v1 = float32(r1) * 0.25'f32
+        fb.drawFatVeilTriangle(
+          cam, ptsA[r0], ptsB[r0], ptsB[r1],
+          bay.u0, v0, bay.u1, v0, bay.u1, v1,
+          edgeA, edgeB, edgeB, fatCol, peritCol, opacity, segId = segId,
+        )
+        fb.drawFatVeilTriangle(
+          cam, ptsA[r0], ptsB[r1], ptsA[r1],
+          bay.u0, v0, bay.u1, v1, bay.u0, v1,
+          edgeA, edgeB, edgeA, fatCol, peritCol, opacity, segId = segId,
+        )
+    else:
+      for r in 0..3:
+        let v0 = float32(r) * 0.25'f32
+        let v1 = float32(r + 1) * 0.25'f32
+        fb.drawFatVeilTriangle(
+          cam, ptsA[r], ptsB[r], ptsB[r + 1],
+          bay.u0, v0, bay.u1, v0, bay.u1, v1,
+          edgeA, edgeB, edgeB, fatCol, peritCol, opacity, segId = segId,
+        )
+        fb.drawFatVeilTriangle(
+          cam, ptsA[r], ptsB[r + 1], ptsA[r + 1],
+          bay.u0, v0, bay.u1, v1, bay.u0, v1,
+          edgeA, edgeB, edgeA, fatCol, peritCol, opacity, segId = segId,
+        )
+
+  # Optional Calot's lymph node (of Lund) nestled over the central intact hepatocystic strands
+  if lundNodeRadM > 0.0005'f32:
+    var sumP = Vec3Zero
+    var sumSpan = Vec3Zero
+    var nIntact = 0
+    for i in 0 ..< nS:
+      template st: FasciaStrand = w.strands[i]
+      if st.kind == 0'i32 and st.intact and st.uCoord >= 0.25'f32 and st.uCoord <= 0.72'f32:
+        # Nestled slightly toward the superior/arterial side of Calot's triangle (anatomical location of Lund's node!)
+        sumP += st.q[1] * 0.45 + st.q[2] * 0.55
+        sumSpan += normalized(st.pb - st.pa, vec3(0.0, 0.0, 1.0))
+        inc nIntact
+    if nIntact >= 2:
+      let invN = 1.0 / float64(nIntact)
+      let cent = sumP * invN
+      let ax = normalized(cross(bd, sumSpan * invN), vec3(1.0, 0.0, 0.0))
+      let rad = float64(lundNodeRadM) * clamp(float64(nIntact) / 4.0, 0.55, 1.0)
+      let nodeMat = makeTissueMat(
+        nodeCol, specPow = 30.0'f32, specGain = 0.42'f32, fresnel = 0.22'f32,
+        texAmp = 0.18'f32, texFreq = 260.0'f32, texKind = tkBowel, bumpAmp = 0.24'f32, sss = 0.46'f32,
+      )
+      let nCenter = cent + bd * (thick * 1.10)
+      # Kidney-bean ovoid lymph node rendered as a smooth short capsule
+      fb.drawCapsule(cam, nCenter - ax * (rad * 0.55), nCenter + ax * (rad * 0.55), rad, nodeMat, segId, minPixelRadius = 1.0)

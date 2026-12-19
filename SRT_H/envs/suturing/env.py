@@ -9,17 +9,24 @@ import numpy as np
 from gymnasium import spaces
 
 from SRT_H.envs.common import (
+    AppearanceConfig,
     DvrkArmConfig,
+    EcmConfig,
+    EcmRig,
     OpticsConfig,
+    PhysiologyConfig,
     SRT_CAMERA_NAMES,
     TactileSensorModel,
+    VALID_ACTION_FRAMES,
     VALID_OBS_MODES,
     build_arm_telemetry,
     build_obs_space,
     build_proprio_joint,
     build_sensor_tactile,
+    configure_sim_appearance,
     configure_sim_arms,
     configure_sim_optics,
+    configure_sim_physiology,
     decode_bimanual_action,
     encode_bimanual_action,
     quat_from_axis_angle,
@@ -28,8 +35,11 @@ from SRT_H.envs.common import (
     quat_rotate,
     quat_to_rot6d,
     render_obs_views,
+    resolve_appearance_config,
     resolve_arm_config,
+    resolve_ecm_config,
     resolve_optics_config,
+    resolve_physiology_config,
     sync_commanded_poses,
 )
 from SRT_H.envs.suturing.engine import SutureConfig, SutureSim
@@ -72,10 +82,15 @@ class SuturingEnv(gym.Env):
         include_seg: bool = False,
         arm_config: str | DvrkArmConfig = 'nominal',
         optics_config: str | OpticsConfig | None = None,
+        appearance_config: str | AppearanceConfig | None = None,
+        physiology_config: str | PhysiologyConfig | None = None,
+        ecm_config: str | EcmConfig | None = None,
+        action_frame: str = 'world',
     ):
         super().__init__()
         assert task in ('knot_tying', 'needle_drive', 'full_suture')
         assert obs_mode in VALID_OBS_MODES, f'invalid obs_mode `{obs_mode}`, expected one of {VALID_OBS_MODES}'
+        assert action_frame in VALID_ACTION_FRAMES, f'invalid action_frame `{action_frame}`, expected one of {VALID_ACTION_FRAMES}'
         self.task = task
         self.target_knot = target_knot
         self.max_steps = max_steps
@@ -89,6 +104,14 @@ class SuturingEnv(gym.Env):
         self.include_seg = bool(include_seg)
         self.arm_config = resolve_arm_config(arm_config)
         self.optics_config = resolve_optics_config(optics_config, self.arm_config)
+        self.appearance_config = resolve_appearance_config(appearance_config)
+        self.physiology_config = resolve_physiology_config(physiology_config)
+        self.ecm_config = resolve_ecm_config(ecm_config)
+        self.action_frame = action_frame
+        self._ecm_rig = EcmRig(
+            (0.0, -0.072, 0.056), (0.0, 0.0, 0.010),
+            baseline_m = 0.008, fov_deg = 40.0, cfg = self.ecm_config,
+        )
         self._tactile_sensor = TactileSensorModel(self.arm_config)
         self._wrist_cam_jitters: list[dict[str, np.ndarray]] | None = None
 
@@ -158,6 +181,9 @@ class SuturingEnv(gym.Env):
             )
             self._tactile_sensor.reset(self.rng)
             configure_sim_optics(self.sim, self.optics_config, self.rng)
+            configure_sim_appearance(self.sim, self.appearance_config, self.rng)
+            configure_sim_physiology(self.sim, self.physiology_config, self.rng)
+            self._ecm_rig.reset(self.rng, anatomy_offset = jitter)
 
             self._set_driver_immediate(0, p_left, q_left, 0.0)
             self._set_driver_immediate(1, p_right, q_right, 1.0)
@@ -180,6 +206,9 @@ class SuturingEnv(gym.Env):
             )
             self._tactile_sensor.reset(self.rng)
             configure_sim_optics(self.sim, self.optics_config, self.rng)
+            configure_sim_appearance(self.sim, self.appearance_config, self.rng)
+            configure_sim_physiology(self.sim, self.physiology_config, self.rng)
+            self._ecm_rig.reset(self.rng)
 
             self.sim.init_needle(p_ndl, q_ndl, radius = R_n, angle = ang_n, mass = 0.001, swage_to_suture = True)
             swage = self.sim.needle_arc_points(16)[-1]
@@ -224,14 +253,21 @@ class SuturingEnv(gym.Env):
                 self._bite_pinned = False
                 self._tail_grasped_once = True
 
+    def camera_frame(self) -> tuple[np.ndarray, np.ndarray]:
+        return self._ecm_rig.frame_tuple()
+
     def compute_relative_action(self, left_target, right_target) -> np.ndarray:
-        return encode_bimanual_action(self._driver_pos, self._driver_quat, left_target, right_target, self.pos_step_scale)
+        return encode_bimanual_action(
+            self._driver_pos, self._driver_quat, left_target, right_target, self.pos_step_scale,
+            action_frame = self.action_frame,
+            camera_rotmat = self._ecm_rig.frame_rotmat() if self.action_frame == 'camera' else None,
+        )
 
     def _render_obs_views(self) -> dict[str, np.ndarray]:
         w, h = self.obs_image_size
         return render_obs_views(
             self.sim,
-            default_multiview_cameras(self.sim, width = w, height = h, wrist_cam_jitters = self._wrist_cam_jitters),
+            default_multiview_cameras(self.sim, width = w, height = h, wrist_cam_jitters = self._wrist_cam_jitters, ecm_rig = self._ecm_rig),
             self.camera_names,
             include_depth = self.include_depth, include_seg = self.include_seg,
             show_anchors = False, show_grid = True,
@@ -253,6 +289,7 @@ class SuturingEnv(gym.Env):
             joint = build_proprio_joint(
                 d0, d1, self._driver_jaw[0], self._driver_jaw[1],
                 use_measured = self.arm_config.uses_measured_proprio,
+                camera_frame = self._ecm_rig.frame_tuple() if self.action_frame == 'camera' else None,
             )
             tactile = build_sensor_tactile(
                 d0, d1, self.sim.jaw_state(0), self.sim.jaw_state(1),
@@ -298,12 +335,16 @@ class SuturingEnv(gym.Env):
             'phase': self._phase_command,
             'is_success': False,
             'arm_telemetry': build_arm_telemetry(d0, d1),
+            'ecm_pose': self._ecm_rig.telemetry(),
+            'physiology': self.sim.physiology_state(),
         }
 
     def step(self, action: np.ndarray):
         targets = decode_bimanual_action(
             action, self._driver_pos, self._driver_quat, self.pos_step_scale,
             [-0.12, -0.12, -0.01], [0.12, 0.12, 0.11],
+            action_frame = self.action_frame,
+            camera_rotmat = self._ecm_rig.frame_rotmat() if self.action_frame == 'camera' else None,
         )
         for arm, (new_p, new_q, jaw) in enumerate(targets):
             self.set_driver_world_target(arm, new_p, new_q, jaw)
@@ -312,6 +353,7 @@ class SuturingEnv(gym.Env):
         d0, d1 = self.sim.driver_state(0), self.sim.driver_state(1)
         self._driver_pos, self._driver_quat = sync_commanded_poses(self._driver_pos, self._driver_quat, (d0, d1), self.arm_config)
         tel = self.sim.telemetry()
+        self._ecm_rig.step(tel['time'], focus_point = 0.5 * (d0['tip'] + d1['tip']))
         if self.task == 'knot_tying' and self._bite_pinned and not self._tail_pinned and tel['right_grasp_type'] == 2:
             self.sim.set_suture_pinned(self._bite_idx, False)
             self._bite_pinned = False
@@ -342,6 +384,7 @@ class SuturingEnv(gym.Env):
 
         info: dict[str, Any] = {
             'is_success': is_success, 'telemetry': tel, 'arm_telemetry': build_arm_telemetry(d0, d1),
+            'ecm_pose': self._ecm_rig.telemetry(), 'physiology': self.sim.physiology_state(),
             'wound_gap': self.sim.wound_gap(),
             'peak_wraps': float(self._peak_wraps), 'tail_grasped': bool(self._tail_grasped_once),
             'phase': self._phase_command,
@@ -351,13 +394,13 @@ class SuturingEnv(gym.Env):
         return obs, float(reward), is_success, self._step_count >= self.max_steps, info
 
     def render(self) -> np.ndarray:
-        cam = default_multiview_cameras(self.sim, width = self.render_size[0], height = self.render_size[1])['endo_left']
+        cam = default_multiview_cameras(self.sim, width = self.render_size[0], height = self.render_size[1], ecm_rig = self._ecm_rig)['endo_left']
         return render_camera(self.sim, cam)
 
     def render_multiview(self) -> dict[str, np.ndarray]:
         cams = default_multiview_cameras(
             self.sim, width = self.render_size[0], height = self.render_size[1],
-            wrist_cam_jitters = self._wrist_cam_jitters,
+            wrist_cam_jitters = self._wrist_cam_jitters, ecm_rig = self._ecm_rig,
         )
         keys = list(cams.keys())
         imgs = self.sim.render_cameras([cams[k] for k in keys])
@@ -366,5 +409,5 @@ class SuturingEnv(gym.Env):
     def render_quad(self, hud_lines: list[str] | None = None, *, rig: str = 'diagnostic') -> np.ndarray:
         return render_multiview_quad(
             self.sim, panel_w = self.render_size[0], panel_h = self.render_size[1],
-            hud_lines = hud_lines, rig = rig, wrist_cam_jitters = self._wrist_cam_jitters,
+            hud_lines = hud_lines, rig = rig, wrist_cam_jitters = self._wrist_cam_jitters, ecm_rig = self._ecm_rig,
         )
