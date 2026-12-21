@@ -69,10 +69,14 @@ $ python -m SRT_H.envs.ventral_hernia.eval_srt --obs_mode pixels --image_size 22
 
 ## Sparse-Reward Suturing (SGS + MuJoCo Warp)
 
-Bimanual dVRK curved-needle pickup and two-hole wound-lip threading learned from pure binary sparse reward via Success-Guided Sampling ([`env-ssl-wrapper`](https://github.com/lucidrains/env-ssl-wrapper)), [`x-ppo`](https://github.com/lucidrains/x-ppo), and [`mujoco_warp_lucidrains_fork`](https://github.com/lucidrains/mujoco_warp).
+True bimanual dVRK curved-needle pickup, two-hole wound-lip threading (`5.2 -> 3.6 -> 2.4 mm`), left-forceps distal handoff, and curved pull-through extraction on deformable porcine dermis learned from 100% pure binary sparse reward via Success-Guided Sampling ([`env-ssl-wrapper`](https://github.com/lucidrains/env-ssl-wrapper)), [`x-ppo`](https://github.com/lucidrains/x-ppo), and [`mujoco_warp_lucidrains_fork`](https://github.com/lucidrains/mujoco_warp).
 
 ```bash
-$ python train_suture_sgs.py --video-out assets/suture_sgs.mp4
+# Train hierarchical skills + online skill-chaining at tightest 2.4 mm holes (pure {0, 1} sparse reward)
+$ python train_suture_sgs.py --task thread --updates 420 --native-polish 80 --save-ckpt ckpts/drive.pt
+$ python train_suture_sgs.py --task handoff --updates 240 --native-polish 60 --save-ckpt ckpts/handoff.pt
+$ python train_suture_sgs.py --task handoff --hole-schedule 0.0024 --load-ckpt ckpts/handoff.pt --chain-from-drive ckpts/drive.pt --updates 150 --lr 2e-4 --save-ckpt ckpts/handoff_chained.pt
+$ python train_suture_sgs.py --eval-hierarchical --drive-ckpt ckpts/drive.pt --handoff-ckpt ckpts/handoff_chained.pt --hole-schedule 0.0024 --video-out assets/suture_sgs.mp4 --webp-out assets/suture_sgs.webp
 ```
 
 <a href="./assets/suture_sgs.mp4"><img src="./assets/suture_sgs.webp" width="640px"></img></a>

@@ -20,6 +20,7 @@ from suture_warp.assets import (
     LIP_L_POS,
     LIP_R_POS,
     SKIN_TOP,
+    SKIN_VIS_NAMES,
     build_mj_assets,
     build_suture_xml,
     compute_normals,
@@ -27,7 +28,7 @@ from suture_warp.assets import (
 )
 from suture_warp.env import BimanualSutureEnv, apply_bimanual_delta, sample_reset_state
 
-# firm 3d Neo-Hookean porcine dermis FEM (`FlexNeDOEngine`) with subtle hole-rim elasticity
+# firm 3d Neo-Hookean porcine dermis FEM (`FlexNeDOEngine`) with per-world wound offset support
 
 class DeformablePigskinNeDO:
     """Firm porcine-dermis 3D Neo-Hookean FEM (`FlexNeDOEngine`, E = 260 kPa) with subtle elastic rim response."""
@@ -40,7 +41,6 @@ class DeformablePigskinNeDO:
         self.lip_info: dict[str, dict] = {}
         self.hole_weights: dict[str, mx.array] = {}
 
-        # firm porcine dermis (~260 kPa, nearly incompressible, crisp elastic rebound)
         cfg = NeDOConfig(
             dt = 0.005,
             iterations = 14,
@@ -76,7 +76,6 @@ class DeformablePigskinNeDO:
             self.engines[name] = FlexNeDOEngine.from_tet_mesh(verts, tets, pinned = pinned, geoms = [geom_l], config = cfg, nworld = 1)
             self.rest_tet[name] = verts.copy()
 
-            # normalized Gaussian force footprint around each surgical hole rim for crisp local tenting/lift
             d2 = np.sum((verts - hole_p[None]) ** 2, axis = -1)
             w = np.exp(-d2 / (0.0042 ** 2)).astype(np.float32)
             w *= (verts[:, 2] >= SKIN_TOP - 0.0040).astype(np.float32)
@@ -129,7 +128,6 @@ class DeformablePigskinNeDO:
                     else:
                         tets.extend([[c100, c110, c010, c111], [c000, c100, c010, c001], [c100, c101, c111, c001], [c010, c011, c111, c001], [c100, c010, c111, c001]])
 
-        # anchor bottom fascia + outer tray perimeter; inner wound margin & top epidermis remain elastically free
         outer_x = (verts[:, 0] >= hi[0] - 1e-4) if outer_side > 0 else (verts[:, 0] <= lo[0] + 1e-4)
         outer_y = (verts[:, 1] <= lo[1] + 1e-4) | (verts[:, 1] >= hi[1] - 1e-4)
         pinned = (verts[:, 2] <= lo[2] + 1e-4) | outer_x | outer_y
@@ -139,17 +137,18 @@ class DeformablePigskinNeDO:
         v0, nv = info['v0'], info['nv']
         n0, n_norm = info['n0'], info['n_norm']
         self.mjm_vis.mesh_vert[v0 : v0 + nv] = verts
-        self.mjm_vis.mesh_normal[n0 : n0 + n_norm] = compute_normals(verts, info['faces'])
+        self.mjm_vis.mesh_normal[n0 : n_norm + n0] = compute_normals(verts, info['faces'])
         mujoco.mjr_uploadMesh(self.mjm_vis, ren._mjr_context, info['mid'])
 
-    def reset(self, ren: mujoco.Renderer | None = None):
+    def reset(self, ren: mujoco.Renderer | None = None, wound_off: np.ndarray | None = None):
+        off = np.zeros(3, dtype = np.float32) if not exists(wound_off) else np.asarray(wound_off, dtype = np.float32)
         for eng in self.engines.values():
             eng.reset()
 
         if exists(ren):
             ren._gl_context.make_current()
             for info in self.lip_info.values():
-                self.mjm_vis.geom_pos[info['bore_gid']] = info['bore_pos0']
+                self.mjm_vis.geom_pos[info['bore_gid']] = info['bore_pos0'] + off
                 self._upload_mesh(ren, info, info['rest_v'])
 
     def step_and_upload(
@@ -160,14 +159,18 @@ class DeformablePigskinNeDO:
         tip_dir: np.ndarray,
         l_jaw_w: np.ndarray,
         *,
+        wound_off: np.ndarray | None = None,
         passed_hole_1: bool = False,
         crossed_wound: bool = False,
+        handed_off: bool = False,
     ) -> float:
-        tip = np.asarray(tip_w, dtype = np.float32)
-        arc = np.asarray(arc_mid_w, dtype = np.float32)
+        off = np.zeros(3, dtype = np.float32) if not exists(wound_off) else np.asarray(wound_off, dtype = np.float32)
+        # Transform tool/needle positions into canonical wound-rest frame for NeDO FEM
+        tip = np.asarray(tip_w, dtype = np.float32) - off
+        arc = np.asarray(arc_mid_w, dtype = np.float32) - off
         t_hat = np.asarray(tip_dir, dtype = np.float32)
         t_hat = t_hat / max(float(np.linalg.norm(t_hat)), 1e-8)
-        l_jaw = np.asarray(l_jaw_w, dtype = np.float32)
+        l_jaw = np.asarray(l_jaw_w, dtype = np.float32) - off
 
         max_disp = 0.
         ren._gl_context.make_current()
@@ -178,24 +181,20 @@ class DeformablePigskinNeDO:
             g.prev_pos = g.pos.copy()
             g.pos = l_jaw.copy()
 
-            # physical Newton-scale (-F . x) Neo-Hookean coupling at the hole rim:
-            # right lip dimples cleanly downward on entry; left lip lifts/tents upward with emerging needle!
             d_tip = float(np.linalg.norm(tip - info['hole_p']))
             d_arc = float(np.linalg.norm(arc - info['hole_p']))
             d_min = min(d_tip, d_arc)
             extra_fn = None
 
             if info['side'] > 0 and d_min < 0.0080 and tip[2] < SKIN_TOP + 0.003:
-                # Hole 1 entry: firm downward dermal dimple (~1.2 mm)
                 gain = max(0., 1. - d_min / 0.0080)
-                f_vec = mx.array(np.array([[[t_hat[0] * 1.2, t_hat[1] * 1.0, -3.8]]] * 1, dtype = np.float32) * gain) * self.hole_weights[name]
+                f_vec = mx.array(np.array([[[t_hat[0] * 1.2, t_hat[1] * 1.0, -3.5]]] * 1, dtype = np.float32) * gain) * self.hole_weights[name]
                 extra_fn = lambda x, _xp, _f = f_vec: -mx.sum(_f * x)
-            elif info['side'] < 0 and (passed_hole_1 or crossed_wound) and d_min < 0.0110:
-                # Hole 2 exit: crisp upward elastic skin lift/tenting (~2.0-2.5 mm) only when needle lifts from below!
-                lifting = (tip[2] < SKIN_TOP + 0.005) and (t_hat[2] > 0.15)
+            elif info['side'] < 0 and (passed_hole_1 or crossed_wound or handed_off) and d_min < 0.0120:
+                lifting = (arc[2] < SKIN_TOP + 0.008) and (t_hat[2] > 0.10 or handed_off)
                 if lifting:
-                    gain = max(0.35, 1. - d_min / 0.0110)
-                    f_vec = mx.array(np.array([[[-1.2 * gain, t_hat[1] * 0.8 * gain, 6.8 * gain]]], dtype = np.float32)) * self.hole_weights[name]
+                    gain = max(0.30, 1. - d_min / 0.0120)
+                    f_vec = mx.array(np.array([[[-0.9 * gain, t_hat[1] * 0.6 * gain, 4.8 * gain]]], dtype = np.float32)) * self.hole_weights[name]
                     extra_fn = lambda x, _xp, _f = f_vec: -mx.sum(_f * x)
 
             eng.step(1, extra_energy_fn = extra_fn, evaluate = True)
@@ -204,10 +203,9 @@ class DeformablePigskinNeDO:
             dg = disp_flat.reshape(self.nx, self.ny, self.nz, 3)
             max_disp = max(max_disp, float(np.linalg.norm(dg, axis = -1).max()))
 
-            # slightly recessed so the circular bore stays flush inside the lifting dermal lip (no cap protrusion)
             disp_bore = disp_flat[info['hole_idx']].copy()
             disp_bore[2] = disp_bore[2] * 0.72 - 0.00025
-            self.mjm_vis.geom_pos[info['bore_gid']] = info['bore_pos0'] + disp_bore
+            self.mjm_vis.geom_pos[info['bore_gid']] = info['bore_pos0'] + off + disp_bore
 
             uvw = info['uvw']
             fx, fy, fz = uvw[:, 0] * (self.nx - 1), uvw[:, 1] * (self.ny - 1), uvw[:, 2] * (self.nz - 1)
@@ -240,35 +238,58 @@ def record_native_video(
     policy,
     video_path: Path,
     *,
-    max_steps: int = 140,
+    max_steps: int = 180,
     substeps: int = 5,
     hole_half: float = HOLE_COL_HALF,
     w: float = 1.,
+    task: str = 'bimanual',
+    wound_dr: bool = True,
+    wide_dr: bool = True,
     n_episodes: int = 4,
     seed: int = 999,
     webp_path: Path | None = None,
 ) -> float:
-    env = BimanualSutureEnv(n_envs = 1, max_steps = max_steps, substeps = substeps, hole_half = hole_half)
+    env = BimanualSutureEnv(n_envs = 1, max_steps = max_steps, substeps = substeps, hole_half = hole_half, task = task)
     mjm_vis = mujoco.MjModel.from_xml_string(build_suture_xml(visual = True, hole_half = hole_half), assets = build_mj_assets())
     mjd_vis = mujoco.MjData(mjm_vis)
     ren = mujoco.Renderer(mjm_vis, height = 288, width = 384)
     skin_nedo = DeformablePigskinNeDO(mjm_vis)
 
+    vis_skin_gids = np.array([mujoco.mj_name2id(mjm_vis, mujoco.mjtObj.mjOBJ_GEOM, n) for n in SKIN_VIS_NAMES], dtype = np.int32)
+    base_vis_pos = mjm_vis.geom_pos.copy()
+
     rng = np.random.default_rng(seed)
     all_frames, best_frames, best_ok, n_ok = [], [], False, 0
 
     for ep in range(n_episodes):
-        obs = env.reset_all(lambda: (0, sample_reset_state(rng, w = w)))
-        skin_nedo.reset(ren)
+        obs = env.reset_all(lambda: (0, sample_reset_state(rng, w = w, task = task, wound_dr = wound_dr, wide_dr = wide_dr)))
+        woff = env.wound_off[0].copy()
+        mjm_vis.geom_pos[:] = base_vis_pos
+        mjm_vis.geom_pos[vis_skin_gids] += woff[None]
+        skin_nedo.reset(ren, wound_off = woff)
         ep_frames, ep_ok = [], False
 
-        def render_quad(step_i: int, def_mm: float, held: bool, hole1: bool, wound: bool, done: bool) -> np.ndarray:
+        def render_quad(step_i: int, def_mm: float, geo: dict[str, np.ndarray], done: bool) -> np.ndarray:
             mjd_vis.qpos[:] = env.qpos[0]
             mujoco.mj_forward(mjm_vis, mjd_vis)
-            tag = 'THREADED BOTH HOLES!' if done else ('HOLE 1 -> WOUND' if wound else ('HOLE 1 ENTERED' if hole1 else ('HELD' if held else 'APPROACH')))
+            if done:
+                tag = 'EXTRACTED (BIMANUAL)!' if task in ('bimanual', 'handoff') else 'THREADED BOTH HOLES!'
+            elif bool(geo['handed_off'][0]):
+                tag = 'L-FORCEPS PULL-THROUGH'
+            elif bool(geo['exited_hole_2'][0]):
+                tag = 'HOLE 2 EXIT -> HANDOFF'
+            elif bool(geo['crossed_wound'][0]):
+                tag = 'HOLE 1 -> WOUND'
+            elif bool(geo['passed_hole_1'][0]):
+                tag = 'HOLE 1 ENTERED'
+            elif bool(geo['r_held'][0]):
+                tag = 'R-DRIVER HELD'
+            else:
+                tag = 'APPROACH & PICK'
+
             cams = (
                 ('endo_left', f'Endoscope | Ep {ep + 1} t={step_i:03d} | {tag}'),
-                ('closeup', f'Macro Two-Hole Bite | Firm NeDO Def={def_mm:.1f}mm'),
+                ('closeup', f'Macro Two-Hole Bite | NeDO Def={def_mm:.1f}mm'),
                 ('wrist_l', 'Left Wrist Cam (Fenestrated Bipolar Forceps)'),
                 ('wrist_r', 'Right Wrist Cam (Large Needle Driver)'),
             )
@@ -279,12 +300,13 @@ def record_native_video(
             return np.vstack([np.hstack(panels[:2]), np.hstack(panels[2:])])
 
         geo0 = env.geometry(env.qpos, update_progress = False)
-        ep_frames.append(render_quad(0, 0., bool(geo0['held'][0]), False, False, False))
+        ep_frames.append(render_quad(0, 0., geo0, False))
 
+        # Render every 2nd substep (smooth 25 fps, concise mp4/webp size)
         for t in range(1, max_steps + 1):
             act, _, _ = policy.act(torch.from_numpy(obs), deterministic = True)
             env.ctrl = apply_bimanual_delta(env.ctrl, act.numpy())
-            bad_step, threaded = False, False
+            bad_step, goal = False, False
 
             for s_i in range(substeps):
                 qp, qv = env.eng.step_np(ctrl = env.ctrl, substeps = 1)
@@ -294,24 +316,32 @@ def record_native_video(
 
                 env.qpos, env.qvel = qp, qv
                 geo = env.geometry(env.qpos, update_progress = (s_i == substeps - 1))
-                held = bool(geo['held'][0])
-                hole1 = bool(geo['passed_hole_1'][0])
-                wound = bool(geo['crossed_wound'][0])
-                threaded = bool(geo['threaded'][0])
+                goal = bool(geo['threaded'][0])
 
-                near_skin = (geo['tip_w'][0, 2] < SKIN_TOP + 0.012) or (geo['l_pinch'][0, 2] < SKIN_TOP + 0.010)
-                def_mm = skin_nedo.step_and_upload(ren, geo['tip_w'][0], geo['arc_mid_w'][0], geo['tip_dir'][0], geo['l_pinch'][0], passed_hole_1 = hole1, crossed_wound = wound) if near_skin else 0.
-                ep_frames.append(render_quad(t, def_mm, held, hole1, wound, threaded))
+                near_skin = (geo['tip_w'][0, 2] < SKIN_TOP + 0.015) or (geo['arc_mid_w'][0, 2] < SKIN_TOP + 0.012) or (geo['l_pinch'][0, 2] < SKIN_TOP + 0.010)
+                def_mm = skin_nedo.step_and_upload(
+                    ren, geo['tip_w'][0], geo['arc_mid_w'][0], geo['tip_dir'][0], geo['l_pinch'][0],
+                    wound_off = woff,
+                    passed_hole_1 = bool(geo['passed_hole_1'][0]),
+                    crossed_wound = bool(geo['crossed_wound'][0]),
+                    handed_off = bool(geo['handed_off'][0]),
+                ) if near_skin else 0.
+
+                if s_i in (1, substeps - 1) or goal:
+                    ep_frames.append(render_quad(t, def_mm, geo, goal))
 
             if bad_step:
                 break
 
             obs = env.get_obs(geo)
-            if threaded:
+            if goal:
                 ep_ok = True
-                for _ in range(14):
-                    def_mm = skin_nedo.step_and_upload(ren, geo['tip_w'][0], geo['arc_mid_w'][0], geo['tip_dir'][0], geo['l_pinch'][0], passed_hole_1 = True, crossed_wound = True)
-                    ep_frames.append(render_quad(t, def_mm, True, True, True, True))
+                for _ in range(12):
+                    def_mm = skin_nedo.step_and_upload(
+                        ren, geo['tip_w'][0], geo['arc_mid_w'][0], geo['tip_dir'][0], geo['l_pinch'][0],
+                        wound_off = woff, passed_hole_1 = True, crossed_wound = True, handed_off = bool(geo['handed_off'][0]),
+                    )
+                    ep_frames.append(render_quad(t, def_mm, geo, True))
                 break
 
         n_ok += int(ep_ok)

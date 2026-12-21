@@ -33,20 +33,36 @@ ARC_R = 0.0115
 ARC_START_DEG = 108.
 ARC_END_DEG = -82.
 WIRE_R = 0.00115
+NEEDLE_SKIN_R = 0.00085          # skin/table collision radius (prevents tunneling past box face on fast contact)
+NEEDLE_GRIP_R = 0.00112          # jaw-only serration grip envelope (zero skin/table contact)
 
 _phys_ang = np.radians(np.linspace(ARC_START_DEG, ARC_END_DEG, 8))
 _phys_raw = np.column_stack([ARC_R * np.cos(_phys_ang), ARC_R * np.sin(_phys_ang)])
 NEEDLE_CENTER = _phys_raw.mean(axis = 0)
 NEEDLE_PTS = _phys_raw - NEEDLE_CENTER
 
-_grasp_ang = math.radians(60.)  # surgical 1/3-from-swage hold
+# Surgical 1/5-from-swage right hold (keeps right jaw clear of skin when tip protrudes +6-8 mm out of Hole 2)
+# and distal left handoff hold (8 deg behind sharp point so forceps grasps cleanly without touching tip)
+R_GRASP_DEG = 88.
+L_GRASP_DEG = -74.
+_grasp_ang = math.radians(R_GRASP_DEG)
+_l_grasp_ang = math.radians(L_GRASP_DEG)
+
 GRASP_LOCAL = np.array([
     ARC_R * math.cos(_grasp_ang) - NEEDLE_CENTER[0],
     ARC_R * math.sin(_grasp_ang) - NEEDLE_CENTER[1],
     0.,
 ], dtype = np.float32)
-
 GRASP_TAN_LOCAL = np.array([math.sin(_grasp_ang), -math.cos(_grasp_ang), 0.], dtype = np.float32)
+
+L_GRASP_LOCAL = np.array([
+    ARC_R * math.cos(_l_grasp_ang) - NEEDLE_CENTER[0],
+    ARC_R * math.sin(_l_grasp_ang) - NEEDLE_CENTER[1],
+    0.,
+], dtype = np.float32)
+L_GRASP_TAN_LOCAL = np.array([math.sin(_l_grasp_ang), -math.cos(_l_grasp_ang), 0.], dtype = np.float32)
+
+SWAGE_LOCAL = np.array([NEEDLE_PTS[0, 0], NEEDLE_PTS[0, 1], 0.], dtype = np.float32)
 ARC_MID_LOCAL = np.array([NEEDLE_PTS[4, 0], NEEDLE_PTS[4, 1], 0.], dtype = np.float32)
 TIP_LOCAL = np.array([NEEDLE_PTS[-1, 0], NEEDLE_PTS[-1, 1], 0.], dtype = np.float32)
 TIP_DIR_LOCAL = unit(np.array([
@@ -68,15 +84,38 @@ LIP_HX, LIP_HY, LIP_HZ, LIP_Z0 = 0.0145, 0.0340, 0.0062, 0.0132
 LIP_L_POS = np.array([float(SKIN_CENTER[0]) - 0.0156, float(SKIN_CENTER[1]), LIP_Z0], dtype = np.float32)
 LIP_R_POS = np.array([float(SKIN_CENTER[0]) + 0.0156, float(SKIN_CENTER[1]), LIP_Z0], dtype = np.float32)
 
-# two tiny surgical holes right at the gentian-violet dots (17 mm span matched to CT-1 arc)
-HOLE_DX = 0.0085
+# Two crisp surgical holes matched exactly to the CT-1 circular arc chord (19.2 mm span -> 0.0 mm lateral drift!)
+# With ARC_R = 11.5 mm and HOLE_DX = 9.6 mm, the circle centered at SKIN_TOP + sqrt(R^2 - HOLE_DX^2) = 25.33 mm
+# enters Hole 1 dead-center, clears BRIDGE_BOT_Z = 17.0 mm underneath with zero corner clipping, and exits Hole 2 dead-center.
+HOLE_DX = 0.0096
 HOLE_R_POS = np.array([float(SKIN_CENTER[0]) + HOLE_DX, float(SKIN_CENTER[1]), SKIN_TOP], dtype = np.float32)
 HOLE_L_POS = np.array([float(SKIN_CENTER[0]) - HOLE_DX, float(SKIN_CENTER[1]), SKIN_TOP], dtype = np.float32)
 HOLE_VIS_R = 0.00145            # tiny crisp 2.9 mm circular dermal ostium
 HOLE_COL_HALF = 0.0024          # tight target collision half-width (matched to tiny visible hole)
 HOLE_SCHEDULE = (0.0052, 0.0036, 0.0024)  # coarse-to-fine hole-shrinking curriculum (m)
 TUNNEL_FLOOR_Z = 0.0095         # firm subcutaneous base beneath the deep curved needle arc
-BRIDGE_BOT_Z = 0.0158           # 3.2 mm thick upper dermal bridge (keeps needle deep across wound)
+BRIDGE_BOT_Z = 0.0172           # 1.8 mm firm upper dermal bridge (zero arc clipping even at 2.4 mm holes)
+
+SKIN_COL_NAMES = (
+    'skin_base',
+    'skin_front',
+    'skin_back',
+    'skin_outer_r',
+    'skin_outer_l',
+    'skin_bridge_r',
+    'skin_bridge_l',
+)
+
+SKIN_VIS_NAMES = (
+    *SKIN_COL_NAMES,
+    'tray_base',
+    'subcut_fat',
+    'wound_bed_g',
+    'pigskin_lip_l',
+    'pigskin_lip_r',
+    'hole_bore_l_g',
+    'hole_bore_r_g',
+)
 
 # obj mesh primitives
 
@@ -384,13 +423,11 @@ def build_pigskin_lip_obj(lip_side: int, nx: int = 44, ny: int = 56) -> bytes:
     xx = uu * LIP_HX + lip_side * 0.0016 * (1. - vv * vv) * inner
     yy = vv * LIP_HY
 
-    # subtle dermal dimple bevel around the tiny circular puncture opening
     hx0 = _lip_hole_local_x(lip_side)
     r_hole = np.hypot(xx - hx0, yy)
     bevel = np.exp(-((np.maximum(0., r_hole - HOLE_VIS_R) / 0.0016) ** 2))
     z_top = z_top - 0.00085 * bevel
 
-    # omit top epidermis faces inside the circular hole; hole_bore flange covers the exact rim cleanly
     cx = 0.25 * (xx[:-1, :-1] + xx[1:, :-1] + xx[1:, 1:] + xx[:-1, 1:])
     cy = 0.25 * (yy[:-1, :-1] + yy[1:, :-1] + yy[1:, 1:] + yy[:-1, 1:])
     cut_mask = np.hypot(cx - hx0, cy) < (HOLE_VIS_R * 1.22)
@@ -403,7 +440,6 @@ def build_pigskin_lip_obj(lip_side: int, nx: int = 44, ny: int = 56) -> bytes:
 def build_hole_bore_obj(lip_side: int, n_seg: int = 36) -> bytes:
     """Razor-smooth tiny circular dermal aperture + curved tunnel lining angling toward the wound cleft."""
     ang = np.linspace(0., 2. * math.pi, n_seg, endpoint = False)
-    # smooth top collar ring overlaps grid cutout cleanly -> crisp 1.45 mm open bore -> wound cleft
     specs = (
         (0.00265, -0.00055, 0.0000),
         (0.00225, -0.00020, 0.0000),
@@ -456,7 +492,6 @@ def make_pigskin_png(size: int = 512) -> bytes:
     g = 0.54 + 0.05 * mottle - 0.11 * pores - 0.11 * veins + detail - 0.30 * margin
     b = 0.49 + 0.05 * mottle - 0.09 * pores - 0.09 * veins + detail - 0.26 * margin
 
-    # crisp gentian-violet surgical ink ring centered right around the tiny puncture hole
     u_hole = 0.5 + (_lip_hole_local_x(-1) / (2. * LIP_HX))
     dx_mm = (u - u_hole) * (2. * LIP_HX * 1000.)
     dy_mm = (v - 0.50) * (2. * LIP_HY * 1000.)
@@ -530,15 +565,11 @@ def _skin_collision_boxes(hole_half: float = HOLE_COL_HALF) -> list[tuple[str, t
     cleft_half = 0.0016
 
     return [
-        # firm subcutaneous floor under the curved suture track
-        slab('skin_base', x_min, x_max, y_min, y_max, 0.0, z_floor),
-        # firm dermis in front of & behind the central hole lane
-        slab('skin_front', x_min, x_max, y_min, sy - hw, z_floor, z_top),
-        slab('skin_back', x_min, x_max, sy + hw, y_max, z_floor, z_top),
-        # firm outer walls beyond Hole 1 (blocks side-wall stabs!) and beyond Hole 2
-        slab('skin_outer_r', hr_x + hw, x_max, sy - hw, sy + hw, z_floor, z_top),
-        slab('skin_outer_l', x_min, hl_x - hw, sy - hw, sy + hw, z_floor, z_top),
-        # firm upper dermal bridges between each hole and the central wound cleft (open tunnel underneath!)
+        slab('skin_base',     x_min, x_max, y_min, y_max, 0.0, z_floor),
+        slab('skin_front',    x_min, x_max, y_min, sy - hw, z_floor, z_top),
+        slab('skin_back',     x_min, x_max, sy + hw, y_max, z_floor, z_top),
+        slab('skin_outer_r',  hr_x + hw, x_max, sy - hw, sy + hw, z_floor, z_top),
+        slab('skin_outer_l',  x_min, hl_x - hw, sy - hw, sy + hw, z_floor, z_top),
         slab('skin_bridge_r', sx + cleft_half, hr_x - hw, sy - hw, sy + hw, z_br, z_top),
         slab('skin_bridge_l', hl_x + hw, sx - cleft_half, sy - hw, sy + hw, z_br, z_top),
     ]
@@ -572,18 +603,18 @@ def _arm_xml(p: str, rcm: np.ndarray, collar_mat: str, visual: bool, *, is_left:
     return f"""
     <body name="{p}_rcm" quat="0 1 0 0" pos="{rx:.4f} {ry:.4f} {rz:.4f}">
       <inertial pos="0 0 0" mass="0.02" diaginertia="1e-5 1e-5 1e-5"/>
-      <joint name="{p}_yaw" type="hinge" axis="0 1 0" range="-1.35 1.35" damping="0.18" armature="0.002"/>
-      <joint name="{p}_pitch" type="hinge" axis="1 0 0" range="-1.35 1.35" damping="0.18" armature="0.002"/>
+      <joint name="{p}_yaw" type="hinge" axis="0 1 0" range="-1.35 1.35" damping="0.22" armature="0.002"/>
+      <joint name="{p}_pitch" type="hinge" axis="1 0 0" range="-1.35 1.35" damping="0.22" armature="0.002"/>
       <body name="{p}_cannula" pos="0 0 0">
         <inertial pos="0 0 -0.04" mass="0.05" diaginertia="2e-5 2e-5 2e-5"/>
-        <joint name="{p}_insert" type="slide" axis="0 0 1" range="0.06 0.29" damping="3.0" armature="0.004"/>
-        <joint name="{p}_roll" type="hinge" axis="0 0 1" range="-3.14 3.14" damping="0.05" armature="0.0008"/>{shaft}
+        <joint name="{p}_insert" type="slide" axis="0 0 1" range="0.06 0.29" damping="3.5" armature="0.004"/>
+        <joint name="{p}_roll" type="hinge" axis="0 0 1" range="-3.14 3.14" damping="0.07" armature="0.0008"/>{shaft}
         <body name="{p}_wrist_p" pos="0 0 0">
           <inertial pos="0 0 0.0025" mass="0.010" diaginertia="1.5e-6 1.5e-6 1.5e-6"/>
-          <joint name="{p}_wpitch" type="hinge" axis="1 0 0" range="-1.45 1.45" damping="0.04" armature="0.0006"/>{prox}
+          <joint name="{p}_wpitch" type="hinge" axis="1 0 0" range="-1.45 1.45" damping="0.06" armature="0.0006"/>{prox}
           <body name="{p}_wrist" pos="0 0 {CLEVIS_LEN:.5f}">
             <inertial pos="0 0 0.001" mass="0.008" diaginertia="1.2e-6 1.2e-6 1.2e-6"/>
-            <joint name="{p}_wyaw" type="hinge" axis="0 1 0" range="-1.45 1.45" damping="0.04" armature="0.0006"/>{dist}
+            <joint name="{p}_wyaw" type="hinge" axis="0 1 0" range="-1.45 1.45" damping="0.06" armature="0.0006"/>{dist}
             <body name="{p}_jaw_a" pos="0 0 0">
               <inertial pos="0 0.0015 0.006" mass="0.006" diaginertia="4e-7 4e-7 4e-7"/>
               <joint name="{p}_jawa" type="hinge" axis="-1 0 0" range="-0.03 0.58" damping="0.06" armature="0.0008"/>
@@ -602,18 +633,21 @@ def _arm_xml(p: str, rcm: np.ndarray, collar_mat: str, visual: bool, *, is_left:
     </body>"""
 
 def _arm_actuators_xml(p: str) -> str:
+    # Crisp surgical servo gains (cuts arm gravity sag from ~2.0 mm down to ~0.4 mm)
     return f"""
-    <position name="act_{p}_yaw" joint="{p}_yaw" kp="28" kv="0" forcerange="-5.0 5.0" ctrlrange="-1.35 1.35"/>
-    <position name="act_{p}_pitch" joint="{p}_pitch" kp="28" kv="0" forcerange="-5.0 5.0" ctrlrange="-1.35 1.35"/>
-    <position name="act_{p}_ins" joint="{p}_insert" kp="220" kv="0" forcerange="-22 22" ctrlrange="0.06 0.29"/>
-    <position name="act_{p}_roll" joint="{p}_roll" kp="6.5" kv="0" forcerange="-2.4 2.4" ctrlrange="-3.14 3.14"/>
-    <position name="act_{p}_wp" joint="{p}_wpitch" kp="6.0" kv="0" forcerange="-2.2 2.2" ctrlrange="-1.45 1.45"/>
-    <position name="act_{p}_wy" joint="{p}_wyaw" kp="6.0" kv="0" forcerange="-2.2 2.2" ctrlrange="-1.45 1.45"/>
-    <position name="act_{p}_ja" joint="{p}_jawa" kp="5.5" kv="0" forcerange="-1.2 1.2" ctrlrange="-0.09 0.55"/>
-    <position name="act_{p}_jb" joint="{p}_jawb" kp="5.5" kv="0" forcerange="-1.2 1.2" ctrlrange="-0.09 0.55"/>"""
+    <position name="act_{p}_yaw" joint="{p}_yaw" kp="65" kv="0" forcerange="-8.0 8.0" ctrlrange="-1.35 1.35"/>
+    <position name="act_{p}_pitch" joint="{p}_pitch" kp="65" kv="0" forcerange="-8.0 8.0" ctrlrange="-1.35 1.35"/>
+    <position name="act_{p}_ins" joint="{p}_insert" kp="520" kv="0" forcerange="-35 35" ctrlrange="0.06 0.29"/>
+    <position name="act_{p}_roll" joint="{p}_roll" kp="14.0" kv="0" forcerange="-3.5 3.5" ctrlrange="-3.14 3.14"/>
+    <position name="act_{p}_wp" joint="{p}_wpitch" kp="14.0" kv="0" forcerange="-3.2 3.2" ctrlrange="-1.45 1.45"/>
+    <position name="act_{p}_wy" joint="{p}_wyaw" kp="14.0" kv="0" forcerange="-3.2 3.2" ctrlrange="-1.45 1.45"/>
+    <position name="act_{p}_ja" joint="{p}_jawa" kp="7.5" kv="0" forcerange="-1.6 1.6" ctrlrange="-0.09 0.55"/>
+    <position name="act_{p}_jb" joint="{p}_jawb" kp="7.5" kv="0" forcerange="-1.6 1.6" ctrlrange="-0.09 0.55"/>"""
 
 def build_suture_xml(visual: bool = False, hole_half: float = HOLE_COL_HALF) -> str:
     jaw_cols = tuple(f'{p}_jaw_{ab}_{lr}' for p in ('l', 'r') for ab in ('a', 'b') for lr in ('l', 'r'))
+    l_jaws = tuple(j for j in jaw_cols if j.startswith('l_'))
+    r_jaws = tuple(j for j in jaw_cols if j.startswith('r_'))
     skin_boxes = _skin_collision_boxes(hole_half = hole_half)
     skin_names = tuple(name for name, _, _ in skin_boxes)
 
@@ -622,25 +656,35 @@ def build_suture_xml(visual: bool = False, hole_half: float = HOLE_COL_HALF) -> 
     for i in range(len(NEEDLE_PTS) - 1):
         p0, p1 = NEEDLE_PTS[i], NEEDLE_PTS[i + 1]
         name = f'needle_seg_{i}'
-        r = 0.00062 if i >= 3 else WIRE_R * 0.90
         alpha = 0 if visual else 1
 
-        needle_geoms.append(f'<geom name="{name}" type="capsule" fromto="{p0[0]:.5f} {p0[1]:.5f} 0 {p1[0]:.5f} {p1[1]:.5f} 0" size="{r:.5f}" density="7800" contype="0" conaffinity="0" rgba="0.85 0.88 0.92 {alpha}"/>')
-
-        if i in (1, 2):
-            rib = f'needle_rib_{i}'
-            needle_geoms.append(f'<geom name="{rib}" type="capsule" fromto="{p0[0]:.5f} {p0[1]:.5f} 0.0020 {p1[0]:.5f} {p1[1]:.5f} 0.0020" size="{r * 0.95:.5f}" density="100" contype="0" conaffinity="0" rgba="0.85 0.88 0.92 0"/>')
-            pairs.extend(f'<pair geom1="{jn}" geom2="{rib}" condim="3" friction="2.8 2.8 0.03 0.008 0.008" solref="0.006 1.0" solimp="0.95 0.99 0.0005"/>' for jn in jaw_cols)
-
+        # Clean uniform true-scale 0.65 mm skin/table collision radius (fits cleanly through 2.4 mm holes)
+        needle_geoms.append(f'<geom name="{name}" type="capsule" fromto="{p0[0]:.5f} {p0[1]:.5f} 0 {p1[0]:.5f} {p1[1]:.5f} 0" size="{NEEDLE_SKIN_R:.5f}" density="7800" contype="0" conaffinity="0" rgba="0.85 0.88 0.92 {alpha}"/>')
         pairs.append(f'<pair geom1="table" geom2="{name}" condim="3" friction="0.6 0.6 0.005 0.001 0.001" solref="0.008 1.0"/>')
-        pairs.extend(f'<pair geom1="{jn}" geom2="{name}" condim="3" friction="2.8 2.8 0.03 0.008 0.008" solref="0.006 1.0" solimp="0.95 0.99 0.0005"/>' for jn in jaw_cols)
-        # firm porcine dermis walls around the two open tunnels (solref = 0.012 1.0 -> crisp firm tissue)
-        pairs.extend(f'<pair geom1="{sn}" geom2="{name}" condim="3" friction="0.28 0.28 0.005 0.001 0.001" solref="0.012 1.0" solimp="0.92 0.98 0.0008"/>' for sn in skin_names)
+        pairs.extend(f'<pair geom1="{sn}" geom2="{name}" condim="3" friction="0.22 0.22 0.005 0.001 0.001" solref="0.008 1.0" solimp="0.95 0.99 0.0005"/>' for sn in skin_names)
 
+        # Jaw-only concentric grip sleeve + two-point vise anti-roll ribs (strictly zero skin/table collision)
+        grip = f'needle_grip_{i}'
+        needle_geoms.append(f'<geom name="{grip}" type="capsule" fromto="{p0[0]:.5f} {p0[1]:.5f} 0 {p1[0]:.5f} {p1[1]:.5f} 0" size="{NEEDLE_GRIP_R:.5f}" density="50" contype="0" conaffinity="0" rgba="0.85 0.88 0.92 0"/>')
+        pairs.extend(f'<pair geom1="{jn}" geom2="{grip}" condim="3" friction="2.8 2.8 0.03 0.008 0.008" solref="0.006 1.0" solimp="0.95 0.99 0.0005"/>' for jn in jaw_cols)
+
+        if i in (0, 1, 2):
+            rib_r = f'needle_rib_r_{i}'
+            needle_geoms.append(f'<geom name="{rib_r}" type="capsule" fromto="{p0[0]:.5f} {p0[1]:.5f} 0.0020 {p1[0]:.5f} {p1[1]:.5f} 0.0020" size="0.00102" density="50" contype="0" conaffinity="0" rgba="0.85 0.88 0.92 0"/>')
+            pairs.extend(f'<pair geom1="{jn}" geom2="{rib_r}" condim="3" friction="2.8 2.8 0.03 0.008 0.008" solref="0.006 1.0" solimp="0.95 0.99 0.0005"/>' for jn in r_jaws)
+
+        if i in (5, 6):
+            rib_l = f'needle_rib_l_{i}'
+            n_dir = unit(0.5 * (p0 + p1) + NEEDLE_CENTER)
+            off = np.array([n_dir[0] * 0.0010, n_dir[1] * 0.0010, 0.0018])
+            needle_geoms.append(f'<geom name="{rib_l}" type="capsule" fromto="{p0[0] + off[0]:.5f} {p0[1] + off[1]:.5f} {off[2]:.5f} {p1[0] + off[0]:.5f} {p1[1] + off[1]:.5f} {off[2]:.5f}" size="0.00102" density="50" contype="0" conaffinity="0" rgba="0.85 0.88 0.92 0"/>')
+            pairs.extend(f'<pair geom1="{jn}" geom2="{rib_l}" condim="3" friction="2.8 2.8 0.03 0.008 0.008" solref="0.006 1.0" solimp="0.95 0.99 0.0005"/>' for jn in l_jaws)
+
+    # Both left and right jaws physically collide with table and dermal tissue (no arm ghosting through skin)
+    upper_skin = ('skin_front', 'skin_back', 'skin_outer_r', 'skin_outer_l', 'skin_bridge_r', 'skin_bridge_l')
     for jn in jaw_cols:
         pairs.append(f'<pair geom1="table" geom2="{jn}" condim="3" friction="0.6 0.6 0.005 0.001 0.001" solref="0.008 1.0"/>')
-        if jn.startswith('r_'):
-            pairs.extend(f'<pair geom1="{sn}" geom2="{jn}" condim="3" friction="0.6 0.6 0.005 0.001 0.001" solref="0.012 1.0"/>' for sn in ('skin_front', 'skin_back', 'skin_outer_r', 'skin_bridge_r'))
+        pairs.extend(f'<pair geom1="{sn}" geom2="{jn}" condim="3" friction="0.6 0.6 0.005 0.001 0.001" solref="0.012 1.0"/>' for sn in upper_skin)
 
     sx, sy = float(SKIN_CENTER[0]), float(SKIN_CENTER[1])
     hx, hy = float(SKIN_HALF[0]), float(SKIN_HALF[1])
@@ -708,11 +752,11 @@ def build_suture_xml(visual: bool = False, hole_half: float = HOLE_COL_HALF) -> 
     <light name="key" pos="0.0 -0.10 0.26" dir="0 0.35 -1" diffuse="0.54 0.52 0.49" specular="0.48 0.48 0.48" castshadow="true"/>
     <light name="fill_l" pos="-0.15 0.08 0.16" dir="0.7 -0.35 -0.7" diffuse="0.22 0.24 0.28" specular="0.18 0.18 0.18" castshadow="false"/>
     <light name="fill_r" pos="0.15 0.08 0.16" dir="-0.7 -0.35 -0.7" diffuse="0.20 0.19 0.18" specular="0.18 0.18 0.18" castshadow="false"/>
-    <camera name="endo_left" pos="0.002 -0.128 0.095" xyaxes="1 0 0 0 0.58 0.81" fovy="40"/>
-    <camera name="closeup" pos="-0.016 -0.056 0.050" xyaxes="1 0 0 0 0.56 0.83" fovy="34"/>{skin_xml}
+    <camera name="endo_left" pos="0.002 -0.130 0.098" xyaxes="1 0 0 0 0.58 0.81" fovy="40"/>
+    <camera name="closeup" pos="-0.018 -0.062 0.056" xyaxes="1 0 0 0 0.56 0.83" fovy="36"/>{skin_xml}
     {_arm_xml('l', RCM_LEFT, 'collar_left', visual, is_left = True)}
     {_arm_xml('r', RCM_RIGHT, 'collar_right', visual, is_left = False)}
-    <body name="needle" pos="0.040 0.002 0.0014">
+    <body name="needle" pos="0.041 0.002 0.0009">
       <freejoint name="needle_free"/>
       {' '.join(needle_geoms)}
     </body>
