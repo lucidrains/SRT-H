@@ -192,7 +192,22 @@ def test_hierarchical_composer_env_and_checkpoints(tmp_path):
     p_atom = tmp_path / 'wind.pt'
     save_knot_ckpt(bank.get('wind'), p_atom, kind = 'atomic', name = 'wind')
     pol_re, meta_re = load_atomic_ckpt(p_atom)
-    assert pol_re.act_dim == ACT_DIM and meta_re['name'] == 'wind'
+    assert pol_re.act_dim == ACT_DIM and pol_re.arch == 'hyperbolic' and meta_re['name'] == 'wind'
+    assert len(pol_re.curvature_parameters()) == 2
+
+    for arch, hk in [
+        ('hyperbolic', dict(hyp_mode = 'hyperplane', hyp_hybrid = False, residual = True, use_rmsnorm = True)),
+        ('hyperbolic', dict(hyp_mode = 'hyperplane', hyp_hybrid = True, curvature = 0.25)),
+        ('hyperbolic', dict(hyp_mode = 'antipodal', curvature = 0.25)),
+        ('resnorm', None),
+    ]:
+        mgr = HierarchicalComposerPolicy(arch = arch, hyp_kwargs = hk)
+        p_mgr = tmp_path / f'mgr_{arch}.pt'
+        save_knot_ckpt(mgr, p_mgr, kind = 'composer', name = 'overhand')
+        mgr_re, meta_m = load_composer_ckpt(p_mgr)
+        assert meta_m['name'] == 'overhand' and mgr_re.arch == arch
+        if arch == 'hyperbolic':
+            assert len(mgr_re.curvature_parameters()) == 2
 
     mgr = HierarchicalComposerPolicy()
     p_mgr = tmp_path / 'mgr.pt'
@@ -223,3 +238,31 @@ def test_pbr_dynamic_suture_renderer():
     ctrl[2] = ctrl[10] = 0.14
     frame = scene.render_quad(ctrl, pts, header_tl = 'Test TL', header_tr = 'Test TR', success = True)
     assert frame.shape == (288, 384, 3) and frame.dtype == np.uint8 and frame.std() > 10.0
+
+
+def test_mps_fused_hyperbolic_policies():
+    import pytest
+    from x_mlps_pytorch import is_mps_hyperbolic_available
+
+    if not is_mps_hyperbolic_available():
+        pytest.skip('MPS hyperbolic kernel not available')
+
+    for mode in ('hyperplane', 'antipodal'):
+        hk = dict(hyp_mode = mode, residual = True, use_rmsnorm = True, curvature = 0.25, use_fused_kernel = True)
+        pol = KnotActorCritic(OBS_DIM, ACT_DIM, hidden = 128, arch = 'hyperbolic', hyp_kwargs = hk).to('mps')
+        obs_cpu = torch.randn(32, OBS_DIM)
+        act, logp, val = pol.act(obs_cpu)
+        assert act.device.type == 'cpu' and act.shape == (32, ACT_DIM) and torch.isfinite(act).all()
+        dist, v = pol.dist_and_value(obs_cpu.to('mps'))
+        loss = dist.log_prob(act.to('mps')).mean() + dist.entropy().mean() + v.square().mean()
+        loss.backward()
+        assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in pol.parameters() if p.requires_grad)
+
+        mgr = HierarchicalComposerPolicy(HI_OBS_DIM, len(ATOMIC_SKILLS), hidden = 128, arch = 'hyperbolic', hyp_kwargs = hk).to('mps')
+        hi_cpu = torch.randn(16, HI_OBS_DIM)
+        ha, lp1, v1 = mgr.act(hi_cpu)
+        assert ha.device.type == 'cpu' and ha.shape == (16, HI_ACT_DIM)
+        lp2, se, me, ge, v2 = mgr.evaluate_actions(hi_cpu.to('mps'), ha.to('mps'))
+        assert torch.allclose(lp1, lp2.cpu(), atol = 1e-4) and torch.allclose(v1, v2.cpu(), atol = 1e-4)
+        (lp2.mean() + v2.square().mean() - (se + me + ge).mean()).backward()
+        assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in mgr.parameters() if p.requires_grad)

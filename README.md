@@ -81,42 +81,11 @@ $ python train_suture_sgs.py --eval-hierarchical --drive-ckpt ckpts/drive.pt --h
 
 <a href="./assets/suture_sgs.mp4"><img src="./assets/suture_sgs.webp" width="640px"></img></a>
 
-### Hierarchical Knot Tying (Atomic SGS Tiers & E2E Learned Skill Composition)
+### Hierarchical Knot Tying
 
-Pure Metal GPU XPBD suture rod physics ([`suture_warp/knot_physics.py`](./suture_warp/knot_physics.py)) paired with an exact multi-view Alexander Laurent polynomial $\Delta(t)$ + writhe topological verifier ([`suture_warp/topology.py`](./suture_warp/topology.py)) and **zero knot-specific inductive bias or scripted robot motions**:
-
-- **Tier 1 (Uniform 14-DoF Knot-Agnostic Atomic Skills + Rail-Free Porcine Dermal Stitching, 100% pure `{0, 1}` binary SGS)**:
-  - Uniform 104-dim physical + generic goal-command observation (zero verifier leaks) and uniform full 14-DoF bimanual action space across every skill (`grasp_reach`: `100.0%`, barrel-steady `wind`: `100.0%`, `thread_through`: `100.0%`, unlocked-jaw `tension_lock`: `95.0%`), with exact bilateral `x -> -x` mirror symmetry.
-  - `skin_stitch`: 14-DoF rigid curved CT-1 needle & braided suture threading through both 2.4 mm porcine dermal holes with 33-point zero-gap bridge collision & analytical jaw-skin clearance (zero circular rails, zero orientation snaps) — **`79.2%` (`19/24` held-out DR at `w = 1.00`, `100.0%` zero tunneling)**.
-- **Tier 2 (End-to-End Learned Hierarchical Skill Composer, [`suture_warp/knot_composer.py`](./suture_warp/knot_composer.py))**:
-  - A neural Manager (`HierarchicalComposerPolicy`, `HI_OBS_DIM = 82`, `HI_GOAL_DIM = 9`) freely outputs `(skill_id, mirror_bit, goal_z)` over all frozen Tier-1 skills with zero precondition masks, zero goal overrides, and fixed `macro_k = 8` steps, trained end-to-end via SGS + `x-ppo` strictly from binary Alexander polynomial verification (+ real 2-hole porcine dermal bridge passage with zero pins for `skin_overhand`).
-
-| Target (Audited Zero-Bias Retrain) | Verification | Cinch `w = 1.00` (`n = 24` DR) | Honest Post-Release Locked (`n = 24, w = 1.00`) | Zero Tunnel | Training Progression (`upd 1 -> mid -> final`) |
-| :--- | :--- | :---: | :---: | :---: | :--- |
-| **Pig-Skin Stitch** (rail-free) | 33-pt CT-1 needle + 2.4 mm dermal holes | **79.2%** (`19/24`) | **79.2%** (`in_skin = 79.2%`) | **100.0%** | `0% → 0% (upd 190) → 62.5% (upd 340) → 79.2%` |
-| **Pig-Skin Overhand ($3_1$, 0 pins)** | $\Delta(t) = t^{-1}-1+t$ + dermal bridge | **91.7%** (`22/24`) | **62.5%** (`15/24`, dual-verified) | **100.0%** | `0% → 4.2% (upd 90) → 50.0% (upd 135) → 62.5%` |
-| **Overhand ($3_1$)** | $\Delta(t) = t^{-1} - 1 + t$ ($\det=3$) | **100.0%** (`24/24`) | **95.8%** (`23/24`) | **100.0%** | `0% → 33.3% (upd 90) → 79.2% (upd 135) → 95.8%` |
-| **Double Overhand ($5_1$)** | $\Delta(t) = t^{-2}-t^{-1}+1-t+t^2$ ($\det=5$) | 0.0% (`w0.50 = 100%`, `w0.75 = 8.3%`) | 0.0% (`w0.50 = 100%`) | 83.3% | Reached `f* = 0.76–0.90` in 180 upds; needs longer credit horizon |
-| **Figure-Eight ($4_1$, 0-twist start)** | $\Delta(t) = -t^{-1} + 3 - t$ ($\det=5$) | 0.0% (`w0.50 = 45.8%`) | 0.0% (`w0.50 = 25.0%`) | 100.0% | Stalled at `f* = 0.53` (needs a free-bight twist primitive) |
-
-```bash
-# Tier 1: train uniform 14-DoF atomic skills & rail-free pig-skin stitching (pure {0, 1} SGS)
-$ python train_knot_sgs.py --tier 1 --skill grasp_reach    --updates 160 --native-polish 30 --save-ckpt ckpts/knot/grasp_reach.pt    --save-stages-dir ckpts/knot/stages
-$ python train_knot_sgs.py --tier 1 --skill wind           --updates 200 --native-polish 30 --save-ckpt ckpts/knot/wind.pt           --save-stages-dir ckpts/knot/stages
-$ python train_knot_sgs.py --tier 1 --skill thread_through --updates 160 --native-polish 30 --save-ckpt ckpts/knot/thread_through.pt --save-stages-dir ckpts/knot/stages
-$ python train_knot_sgs.py --tier 1 --skill tension_lock   --updates 140 --native-polish 30 --save-ckpt ckpts/knot/tension_lock.pt   --save-stages-dir ckpts/knot/stages
-$ python train_knot_sgs.py --tier 1 --skill skin_stitch    --n-envs 96 --updates 320 --native-polish 60 --save-ckpt ckpts/knot/skin_stitch.pt --save-stages-dir ckpts/knot/stages
-
-# Tier 2: learn zero-override, zero-mask hierarchical skill composition at fixed macro_k = 8
-$ python train_knot_sgs.py --tier 2 --target skin_overhand   --n-envs 48 --hi-rollout-steps 16 --macro-k 8 --max-macro-steps 16 --lr 4e-4 --updates 140 --native-polish 40 --save-ckpt ckpts/knot/compose_skin_overhand.pt --save-stages-dir ckpts/knot/stages
-$ python train_knot_sgs.py --tier 2 --target overhand        --n-envs 48 --hi-rollout-steps 16 --macro-k 8 --max-macro-steps 16 --lr 4e-4 --updates 140 --native-polish 40 --save-ckpt ckpts/knot/compose_overhand.pt --save-stages-dir ckpts/knot/stages
-$ python train_knot_sgs.py --tier 2 --target double_overhand --n-envs 48 --hi-rollout-steps 16 --macro-k 8 --max-macro-steps 18 --lr 4e-4 --updates 140 --native-polish 40 --save-ckpt ckpts/knot/compose_double_overhand.pt --save-stages-dir ckpts/knot/stages
-$ python train_knot_sgs.py --tier 2 --target figure_eight    --n-envs 48 --hi-rollout-steps 16 --macro-k 8 --max-macro-steps 18 --lr 4e-4 --updates 140 --native-polish 40 --save-ckpt ckpts/knot/compose_figure_eight.pt --save-stages-dir ckpts/knot/stages
-```
+Bimanual knot tying learned from pure binary topological reward (Alexander polynomial + writhe) via Metal GPU XPBD suture physics, SGS, and `x-ppo` (`train_knot_sgs.py`).
 
 <a href="./assets/knot_sgs.mp4"><img src="./assets/knot_sgs.webp" width="640px"></img></a>
-
-*Early → Mid → Final training progression on the same held-out DR seed (`2026`, zero cherry-picking): rail-free curved-needle pig-skin stitching (`0% → 79.2%`), zero-pin pig-skin overhand (`0% → 62.5%` post-release locked), and free-space overhand (`0% → 95.8%` post-release locked).*
 
 ## Citations
 

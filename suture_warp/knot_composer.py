@@ -10,6 +10,7 @@ import torch
 from torch import Tensor, cat, exp, nn, sigmoid, softmax, tanh
 from torch.distributions import Bernoulli, Categorical, Normal
 from torch.nn import LayerNorm, Linear, Module, Parameter, Sequential, SiLU
+from x_mlps_pytorch import HyperbolicMLP
 
 from suture_warp.assets import default, exists
 from suture_warp.knot_env import (
@@ -64,26 +65,162 @@ def _res_mlp(in_dim: int, hidden: int, out_dim: int | None = None, out_gain: flo
     return Sequential(*layers)
 
 
+DEFAULT_HYP_KWARGS: dict = dict(
+    depth = 2,
+    hyp_mode = 'hyperplane',
+    hyp_hybrid = True,
+    curvature = 0.25,
+    learnable_curvature = True,
+    per_layer_curvature = False,
+    feature_scaling = True,
+    scaling_alpha = 0.95,
+    residual = True,
+    use_rmsnorm = True,
+    activation = 'auto',
+    actor_out_scale = 0.5,
+    critic_out_scale = 1.5,
+    use_fused_kernel = True,
+)
+
+
+def resolve_device(device: str = 'auto') -> torch.device:
+    if device == 'auto':
+        if torch.cuda.is_available():
+            return torch.device('cuda')
+        if torch.backends.mps.is_available():
+            return torch.device('mps')
+        return torch.device('cpu')
+    return torch.device(device)
+
+
+def _make_activation(name: str, hyp_mode: str) -> Module:
+    if name == 'auto':
+        return nn.Tanh() if hyp_mode == 'antipodal' else nn.SiLU()
+    if name == 'silu':
+        return nn.SiLU()
+    if name == 'tanh':
+        return nn.Tanh()
+    if name == 'relu':
+        return nn.ReLU()
+    raise ValueError(f'unknown activation {name!r}')
+
+
+def _hyperbolic_mlp(
+    in_dim: int,
+    hidden: int,
+    out_dim: int,
+    *,
+    out_gain: float = 0.05,
+    squeeze_out: bool = False,
+    depth: int = 2,
+    hyp_mode: str = 'hyperplane',
+    hyp_hybrid: bool = False,
+    curvature: float = 0.1,
+    learnable_curvature: bool = True,
+    per_layer_curvature: bool = False,
+    feature_scaling: bool = True,
+    scaling_alpha: float = 0.95,
+    residual: bool = False,
+    use_rmsnorm: bool = False,
+    activation: str = 'auto',
+    use_fused_kernel: bool = True,
+) -> HyperbolicMLP:
+    dims = (in_dim, *([hidden] * max(int(depth), 1)), out_dim)
+    is_hyperplane = hyp_mode == 'hyperplane'
+    return HyperbolicMLP(
+        *dims,
+        activation = _make_activation(activation, hyp_mode),
+        mode = hyp_mode,
+        hybrid = bool(hyp_hybrid) and is_hyperplane,
+        curvature = float(curvature),
+        learnable_curvature = bool(learnable_curvature),
+        per_layer_curvature = bool(per_layer_curvature),
+        feature_scaling = bool(feature_scaling) and is_hyperplane,
+        scaling_alpha = float(scaling_alpha),
+        residual = bool(residual),
+        use_rmsnorm = bool(use_rmsnorm),
+        output_init_scale = float(out_gain),
+        squeeze_out = squeeze_out,
+        use_fused_kernel = bool(use_fused_kernel),
+    )
+
+
+def _collect_curvature_params(*nets: Module) -> list[Parameter]:
+    return [
+        p
+        for net in nets
+        if hasattr(net, 'curvature_parameters')
+        for p in net.curvature_parameters()
+    ]
+
+
+def _curvature_summary(actor: Module, critic: Module) -> dict[str, float]:
+    out: dict[str, float] = {}
+    if hasattr(actor, 'curvature'):
+        out['actor'] = float(actor.curvature.detach().mean().item())
+    if hasattr(critic, 'curvature'):
+        out['critic'] = float(critic.curvature.detach().mean().item())
+    return out
+
+
 # policies
 
 class KnotActorCritic(Module):
-    """Uniform 14-DoF ResNorm actor-critic for Tier-1 atomic skills."""
+    """Uniform 14-DoF actor-critic for Tier-1 atomic skills (HyperbolicMLP or ResNorm)."""
 
-    def __init__(self, obs_dim: int = OBS_DIM, act_dim: int = ACT_DIM, hidden: int = 256):
+    def __init__(
+        self,
+        obs_dim: int = OBS_DIM,
+        act_dim: int = ACT_DIM,
+        hidden: int = 256,
+        arch: str = 'hyperbolic',
+        hyp_kwargs: dict | None = None,
+    ):
         super().__init__()
         self.obs_dim = int(obs_dim)
         self.act_dim = int(act_dim)
         self.hidden = int(hidden)
+        self.arch = str(arch)
+        self.hyp_kwargs = {**DEFAULT_HYP_KWARGS, **default(hyp_kwargs, {})}
 
-        self.actor = _res_mlp(obs_dim, hidden, act_dim, out_gain = 0.05)
-        self.critic = _res_mlp(obs_dim, hidden, 1, out_gain = 0.25)
+        if self.arch == 'hyperbolic':
+            hk = {k: v for k, v in self.hyp_kwargs.items() if k not in ('actor_out_scale', 'critic_out_scale')}
+            self.actor = _hyperbolic_mlp(obs_dim, hidden, act_dim, out_gain = self.hyp_kwargs['actor_out_scale'], **hk)
+            self.critic = _hyperbolic_mlp(obs_dim, hidden, 1, out_gain = self.hyp_kwargs['critic_out_scale'], squeeze_out = True, **hk)
+        elif self.arch == 'resnorm':
+            self.actor = _res_mlp(obs_dim, hidden, act_dim, out_gain = 0.05)
+            self.critic = _res_mlp(obs_dim, hidden, 1, out_gain = 0.25)
+        else:
+            raise ValueError(f'unknown arch {self.arch!r}')
+
         self.log_std = Parameter(torch.full((act_dim,), -1.15))
 
+    @property
+    def device(self) -> torch.device:
+        return self.log_std.device
+
+    def curvature_parameters(self) -> list[Parameter]:
+        return _collect_curvature_params(self.actor, self.critic)
+
+    def curvature_summary(self) -> dict[str, float]:
+        return _curvature_summary(self.actor, self.critic)
+
+    def _clamped_std(self, min_log_std: float | Tensor) -> Tensor:
+        if isinstance(min_log_std, (int, float)):
+            return exp(self.log_std.clamp(min = float(min_log_std), max = -1.05))
+        min_ls = min_log_std.to(dtype = self.log_std.dtype, device = self.log_std.device)
+        return exp(torch.maximum(self.log_std, min_ls).clamp(max = -1.05))
+
     def dist_and_value(self, obs: Tensor, min_log_std: float | Tensor = -2.5) -> tuple[Normal, Tensor]:
+        dev = self.device
+        if obs.device != dev:
+            obs = obs.to(dev)
         mean = tanh(self.actor(obs))
-        min_ls = torch.as_tensor(min_log_std, dtype = self.log_std.dtype, device = self.log_std.device)
-        std = exp(torch.maximum(self.log_std, min_ls).clamp(max = -1.05)).expand_as(mean)
-        return Normal(mean, std), self.critic(obs).squeeze(-1)
+        std = self._clamped_std(min_log_std).expand_as(mean)
+        val = self.critic(obs)
+        if val.ndim > obs.ndim - 1:
+            val = val.squeeze(-1)
+        return Normal(mean, std, validate_args = False), val
 
     @torch.no_grad()
     def act(
@@ -92,7 +229,21 @@ class KnotActorCritic(Module):
         deterministic: bool = False,
         min_log_std: float | Tensor = -2.5,
     ) -> tuple[Tensor, Tensor, Tensor]:
-        dist, val = self.dist_and_value(obs, min_log_std = min_log_std)
+        out_dev = obs.device
+        dev = self.device
+        obs_d = obs.to(dev) if out_dev != dev else obs
+        mean = tanh(self.actor(obs_d))
+        val = self.critic(obs_d)
+        if val.ndim > obs_d.ndim - 1:
+            val = val.squeeze(-1)
+        if out_dev != dev:
+            # single fused device->host transfer avoids multiple MPS sync stalls & slow MPS Normal.sample
+            packed = cat((mean, val.unsqueeze(-1)), dim = -1).to(out_dev)
+            mean, val = packed[..., :-1], packed[..., -1]
+            std = self._clamped_std(min_log_std).to(out_dev).expand_as(mean)
+        else:
+            std = self._clamped_std(min_log_std).expand_as(mean)
+        dist = Normal(mean, std, validate_args = False)
         action = dist.mean if deterministic else dist.sample()
         return action, dist.log_prob(action).sum(-1), val
 
@@ -106,22 +257,78 @@ class HierarchicalComposerPolicy(Module):
         n_skills: int = len(ATOMIC_SKILLS),
         goal_dim: int = HI_GOAL_DIM,
         hidden: int = 256,
+        arch: str = 'hyperbolic',
+        hyp_kwargs: dict | None = None,
     ):
         super().__init__()
         self.obs_dim = int(obs_dim)
         self.n_skills = int(n_skills)
         self.goal_dim = int(goal_dim)
         self.hidden = int(hidden)
+        self.arch = str(arch)
+        self.hyp_kwargs = {**DEFAULT_HYP_KWARGS, **default(hyp_kwargs, {})}
 
-        self.actor_trunk = _res_mlp(obs_dim, hidden)
-        self.skill_head = Linear(hidden, n_skills)
-        self.mirror_head = Linear(hidden, 1)
-        self.goal_head = Linear(hidden, goal_dim)
-        for head in (self.skill_head, self.mirror_head, self.goal_head):
-            _orth_init(head, 0.05)
+        if self.arch == 'hyperbolic':
+            hk = {k: v for k, v in self.hyp_kwargs.items() if k not in ('actor_out_scale', 'critic_out_scale')}
+            self.actor = _hyperbolic_mlp(obs_dim, hidden, n_skills + 1 + goal_dim, out_gain = self.hyp_kwargs['actor_out_scale'], **hk)
+            self.critic = _hyperbolic_mlp(obs_dim, hidden, 1, out_gain = self.hyp_kwargs['critic_out_scale'], squeeze_out = True, **hk)
+        elif self.arch == 'resnorm':
+            self.actor_trunk = _res_mlp(obs_dim, hidden)
+            self.skill_head = Linear(hidden, n_skills)
+            self.mirror_head = Linear(hidden, 1)
+            self.goal_head = Linear(hidden, goal_dim)
+            for head in (self.skill_head, self.mirror_head, self.goal_head):
+                _orth_init(head, 0.05)
+            self.critic = _res_mlp(obs_dim, hidden, 1, out_gain = 0.25)
+        else:
+            raise ValueError(f'unknown arch {self.arch!r}')
 
         self.goal_log_std = Parameter(torch.zeros(goal_dim))
-        self.critic = _res_mlp(obs_dim, hidden, 1, out_gain = 0.25)
+
+    @property
+    def device(self) -> torch.device:
+        return self.goal_log_std.device
+
+    def curvature_parameters(self) -> list[Parameter]:
+        actor_mod = self.actor if self.arch == 'hyperbolic' else self.actor_trunk
+        return _collect_curvature_params(actor_mod, self.critic)
+
+    def curvature_summary(self) -> dict[str, float]:
+        actor_mod = self.actor if self.arch == 'hyperbolic' else self.actor_trunk
+        return _curvature_summary(actor_mod, self.critic)
+
+    def _raw_and_value(self, obs: Tensor) -> tuple[Tensor, Tensor]:
+        if self.arch == 'hyperbolic':
+            raw = self.actor(obs)
+        else:
+            h = self.actor_trunk(obs)
+            raw = cat((self.skill_head(h), self.mirror_head(h), self.goal_head(h)), dim = -1)
+        val = self.critic(obs)
+        if val.ndim > obs.ndim - 1:
+            val = val.squeeze(-1)
+        return raw, val
+
+    def _build_dists(
+        self,
+        raw: Tensor,
+        goal_std: Tensor,
+        eps_skill: float = 0.0,
+    ) -> tuple[Categorical, Bernoulli, Normal]:
+        s_logits = raw[..., :self.n_skills].clamp(-15., 15.)
+        m_logits = raw[..., self.n_skills].clamp(-15., 15.)
+        goal_raw = raw[..., self.n_skills + 1:]
+
+        if eps_skill > 0.:
+            s_probs = (1. - eps_skill) * softmax(s_logits, dim = -1) + eps_skill / self.n_skills
+            m_probs = (1. - eps_skill) * sigmoid(m_logits) + 0.5 * eps_skill
+            skill_dist = Categorical(probs = s_probs.clamp(min = 1e-6), validate_args = False)
+            mirror_dist = Bernoulli(probs = m_probs.clamp(min = 1e-6, max = 1. - 1e-6), validate_args = False)
+        else:
+            skill_dist = Categorical(logits = s_logits, validate_args = False)
+            mirror_dist = Bernoulli(logits = m_logits, validate_args = False)
+
+        goal_mean = tanh(goal_raw)
+        return skill_dist, mirror_dist, Normal(goal_mean, goal_std.expand_as(goal_mean), validate_args = False)
 
     def dists_and_value(
         self,
@@ -129,22 +336,13 @@ class HierarchicalComposerPolicy(Module):
         min_log_std: float = -2.2,
         eps_skill: float = 0.0,
     ) -> tuple[Categorical, Bernoulli, Normal, Tensor]:
-        h = self.actor_trunk(obs)
-        s_logits = self.skill_head(h).clamp(-15., 15.)
-        m_logits = self.mirror_head(h).squeeze(-1).clamp(-15., 15.)
-
-        if eps_skill > 0.:
-            s_probs = (1. - eps_skill) * softmax(s_logits, dim = -1) + eps_skill / self.n_skills
-            m_probs = (1. - eps_skill) * sigmoid(m_logits) + 0.5 * eps_skill
-            skill_dist = Categorical(probs = s_probs.clamp(min = 1e-6))
-            mirror_dist = Bernoulli(probs = m_probs.clamp(1e-6, 1. - 1e-6))
-        else:
-            skill_dist = Categorical(logits = s_logits)
-            mirror_dist = Bernoulli(logits = m_logits)
-
-        goal_mean = tanh(self.goal_head(h))
-        goal_std = exp(self.goal_log_std.clamp(min = min_log_std, max = 0.05)).expand_as(goal_mean)
-        return skill_dist, mirror_dist, Normal(goal_mean, goal_std), self.critic(obs).squeeze(-1)
+        dev = self.device
+        if obs.device != dev:
+            obs = obs.to(dev)
+        raw, val = self._raw_and_value(obs)
+        goal_std = exp(self.goal_log_std.clamp(min = min_log_std, max = 0.05))
+        s_dist, m_dist, g_dist = self._build_dists(raw, goal_std, eps_skill = eps_skill)
+        return s_dist, m_dist, g_dist, val
 
     def evaluate_actions(
         self,
@@ -153,6 +351,9 @@ class HierarchicalComposerPolicy(Module):
         min_log_std: float = -2.2,
         eps_skill: float = 0.0,
     ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+        dev = self.device
+        if act_packed.device != dev:
+            act_packed = act_packed.to(dev)
         s_dist, m_dist, g_dist, val = self.dists_and_value(obs, min_log_std = min_log_std, eps_skill = eps_skill)
         s_id, mir, gz = act_packed[..., 0].long(), act_packed[..., 1], act_packed[..., 2:]
         logp = s_dist.log_prob(s_id) + m_dist.log_prob(mir) + g_dist.log_prob(gz).sum(-1)
@@ -166,19 +367,26 @@ class HierarchicalComposerPolicy(Module):
         min_log_std: float = -2.2,
         eps_skill: float = 0.0,
     ) -> tuple[Tensor, Tensor, Tensor]:
-        s_dist, m_dist, g_dist, val = self.dists_and_value(
-            obs, min_log_std = min_log_std, eps_skill = 0. if deterministic else eps_skill,
-        )
+        out_dev = obs.device
+        dev = self.device
+        obs_d = obs.to(dev) if out_dev != dev else obs
+        raw, val = self._raw_and_value(obs_d)
+        goal_std = exp(self.goal_log_std.clamp(min = min_log_std, max = 0.05))
+        if out_dev != dev:
+            packed = cat((raw, val.unsqueeze(-1)), dim = -1).to(out_dev)
+            raw, val = packed[..., :-1], packed[..., -1]
+            goal_std = goal_std.to(out_dev)
+        s_dist, m_dist, g_dist = self._build_dists(raw, goal_std, eps_skill = 0. if deterministic else eps_skill)
         if deterministic:
             s_id = s_dist.probs.argmax(dim = -1)
-            mir = (m_dist.probs >= 0.5).to(obs.dtype)
+            mir = (m_dist.probs >= 0.5).to(g_dist.mean.dtype)
             gz = g_dist.mean
         else:
             s_id, mir, gz = s_dist.sample(), m_dist.sample(), g_dist.sample()
 
         logp = s_dist.log_prob(s_id) + m_dist.log_prob(mir) + g_dist.log_prob(gz).sum(-1)
-        packed = cat((s_id.to(obs.dtype).unsqueeze(-1), mir.unsqueeze(-1), gz), dim = -1)
-        return packed, logp, val
+        out = cat((s_id.to(g_dist.mean.dtype).unsqueeze(-1), mir.unsqueeze(-1), gz), dim = -1)
+        return out, logp, val
 
 
 # checkpointing
@@ -187,31 +395,47 @@ def save_knot_ckpt(policy: Module, path: Path, *, kind: str, name: str, meta: di
     path.parent.mkdir(parents = True, exist_ok = True)
     payload = dict(state_dict = policy.state_dict(), kind = kind, name = name, meta = default(meta, {}))
     if isinstance(policy, KnotActorCritic):
-        payload.update(obs_dim = policy.obs_dim, act_dim = policy.act_dim, hidden = policy.hidden)
+        payload.update(
+            obs_dim = policy.obs_dim,
+            act_dim = policy.act_dim,
+            hidden = policy.hidden,
+            arch = policy.arch,
+            hyp_kwargs = policy.hyp_kwargs,
+        )
     elif isinstance(policy, HierarchicalComposerPolicy):
         payload.update(
             obs_dim = policy.obs_dim,
             n_skills = policy.n_skills,
             goal_dim = policy.goal_dim,
             hidden = policy.hidden,
+            arch = policy.arch,
+            hyp_kwargs = policy.hyp_kwargs,
         )
     torch.save(payload, path)
 
 
 def load_atomic_ckpt(path: Path) -> tuple[KnotActorCritic, dict]:
-    raw = torch.load(path, map_location = 'cpu')
-    pol = KnotActorCritic(int(raw['obs_dim']), int(raw['act_dim']), hidden = int(raw.get('hidden', 256)))
+    raw = torch.load(path, map_location = 'cpu', weights_only = False)
+    pol = KnotActorCritic(
+        int(raw['obs_dim']),
+        int(raw['act_dim']),
+        hidden = int(raw.get('hidden', 256)),
+        arch = str(raw.get('arch', 'resnorm')),
+        hyp_kwargs = raw.get('hyp_kwargs'),
+    )
     pol.load_state_dict(raw['state_dict'])
     return pol.eval(), raw
 
 
 def load_composer_ckpt(path: Path) -> tuple[HierarchicalComposerPolicy, dict]:
-    raw = torch.load(path, map_location = 'cpu')
+    raw = torch.load(path, map_location = 'cpu', weights_only = False)
     pol = HierarchicalComposerPolicy(
         obs_dim = int(raw.get('obs_dim', HI_OBS_DIM)),
         n_skills = int(raw.get('n_skills', len(ATOMIC_SKILLS))),
         goal_dim = int(raw.get('goal_dim', HI_GOAL_DIM)),
         hidden = int(raw.get('hidden', 256)),
+        arch = str(raw.get('arch', 'resnorm')),
+        hyp_kwargs = raw.get('hyp_kwargs'),
     )
     pol.load_state_dict(raw['state_dict'])
     return pol.eval(), raw

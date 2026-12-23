@@ -23,6 +23,7 @@ from suture_warp.knot_composer import (
     KnotSkillBank,
     load_atomic_ckpt,
     load_composer_ckpt,
+    resolve_device,
     save_knot_ckpt,
 )
 from suture_warp.knot_env import (
@@ -103,17 +104,18 @@ def _stage_updates(total_updates: int) -> set[int]:
     return {1, max(2, total_updates // 4), max(3, total_updates // 2), max(4, (3 * total_updates) // 4), total_updates}
 
 
-def _flatten_gae(obs_b, act_b, logp_b, rew_b, done_b, val_b, next_val, gamma: float, lam: float):
+def _flatten_gae(obs_b, act_b, logp_b, rew_b, done_b, val_b, next_val, gamma: float, lam: float, device: torch.device | None = None):
     mask_t = torch.from_numpy(1. - done_b.T)
+    next_val_cpu = next_val.detach().cpu()
     gae = calc_gae(
         rewards = torch.from_numpy(rew_b.T),
-        values = torch.cat([torch.from_numpy(val_b.T), next_val[:, None]], dim = 1),
+        values = torch.cat([torch.from_numpy(val_b.T), next_val_cpu[:, None]], dim = 1),
         masks = mask_t, done_masks = mask_t, gamma = gamma, lam = lam,
         use_accelerated = False, return_advantages = True,
     )
     b_adv = rearrange(gae.advantages, 'n t -> (n t)')
     b_adv = (b_adv - b_adv.mean()) / (b_adv.std() + 1e-8)
-    return (
+    tensors = (
         torch.from_numpy(rearrange(obs_b, 't n d -> (n t) d')),
         torch.from_numpy(rearrange(act_b, 't n d -> (n t) d')),
         torch.from_numpy(rearrange(logp_b, 't n -> (n t)')),
@@ -121,13 +123,54 @@ def _flatten_gae(obs_b, act_b, logp_b, rew_b, done_b, val_b, next_val, gamma: fl
         rearrange(gae.returns, 'n t -> (n t)'),
         b_adv,
     )
+    if exists(device) and device.type != 'cpu':
+        return tuple(t.to(device) for t in tensors)
+    return tensors
 
 
 def _ppo_step(optimizer: torch.optim.Optimizer, policy: nn.Module, loss: torch.Tensor):
-    optimizer.zero_grad()
+    optimizer.zero_grad(set_to_none = True)
     loss.backward()
     nn.utils.clip_grad_norm_(policy.parameters(), 0.5)
     optimizer.step()
+
+
+def _hyp_kwargs_from_args(args: argparse.Namespace) -> dict:
+    # Tier-1 continuous control thrives with full Lorentz+lorentz_lerp (c0=1.0);
+    # Tier-2 discrete+continuous manager avoids logit curvature collapse with hybrid trunk (c0=0.25).
+    default_hybrid = args.tier == 2
+    default_curv = 0.25 if default_hybrid else 1.0
+    return dict(
+        depth = args.depth,
+        hyp_mode = args.hyp_mode,
+        hyp_hybrid = default(args.hyp_hybrid, default_hybrid),
+        curvature = default(args.curvature, default_curv),
+        learnable_curvature = not args.fixed_curvature,
+        per_layer_curvature = args.per_layer_curvature,
+        feature_scaling = not args.no_feature_scaling,
+        scaling_alpha = args.scaling_alpha,
+        residual = args.hyp_residual,
+        use_rmsnorm = args.hyp_rmsnorm,
+        activation = args.hyp_activation,
+        actor_out_scale = args.actor_out_scale,
+        critic_out_scale = args.critic_out_scale,
+        use_fused_kernel = not args.no_fused_kernel,
+    )
+
+
+def _build_optimizer(policy: nn.Module, lr: float, weight_decay: float = 1e-4, curv_lr_mult: float = 5.0) -> torch.optim.AdamW:
+    curv_params = policy.curvature_parameters() if hasattr(policy, 'curvature_parameters') else []
+    curv_ids = {id(p) for p in curv_params}
+    base_params = [p for p in policy.parameters() if id(p) not in curv_ids]
+    groups = [dict(params = base_params, lr = lr, weight_decay = weight_decay, lr_mult = 1.0)]
+    if curv_params:
+        groups.append(dict(params = curv_params, lr = lr * curv_lr_mult, weight_decay = 0.0, lr_mult = curv_lr_mult))
+    return torch.optim.AdamW(groups, eps = 1e-5)
+
+
+def _curv_tag(policy: nn.Module) -> str:
+    curv = policy.curvature_summary() if hasattr(policy, 'curvature_summary') else {}
+    return f' c=({curv["actor"]:.3f},{curv["critic"]:.3f})' if curv else ''
 
 
 def _make_eval_drawer(reset_fn, w_levels: list[float], per_lv: int, seed: int):
@@ -261,17 +304,19 @@ def evaluate_composer_post_release(
 
 def train_tier1(args: argparse.Namespace):
     rng, dr = np.random.default_rng(args.seed), not args.no_dr
+    device = resolve_device(args.device)
     max_ep = default(args.max_ep_steps, DEFAULT_T1_STEPS[args.skill])
+    hyp_kwargs = _hyp_kwargs_from_args(args)
     policy = (
         load_atomic_ckpt(args.load_ckpt)[0]
         if exists(args.load_ckpt)
-        else KnotActorCritic(OBS_DIM, ACT_DIM, hidden = args.hidden)
-    )
+        else KnotActorCritic(OBS_DIM, ACT_DIM, hidden = args.hidden, arch = args.arch, hyp_kwargs = hyp_kwargs)
+    ).to(device)
 
     eval_n = max(1, args.eval_envs // len(EVAL_LEVELS)) * len(EVAL_LEVELS)
     if args.eval_only:
         ev = evaluate_tier1(policy, skill = args.skill, w_levels = EVAL_LEVELS, n_envs = eval_n, max_steps = max_ep, dr = dr)
-        print(f'[eval|T1|{args.skill}] ' + ' '.join(f'w{k:.2f}={v * 100:5.1f}%' for k, v in ev.items()))
+        print(f'[eval|T1|{args.skill}] ' + ' '.join(f'w{k:.2f}={v * 100:5.1f}%' for k, v in ev.items()) + _curv_tag(policy))
         return
 
     env = BimanualKnotEnv(n_envs = args.n_envs, max_steps = max_ep, task = args.skill)
@@ -279,14 +324,16 @@ def train_tier1(args: argparse.Namespace):
     reset_fn = partial(sample_atomic_reset_state, skill = args.skill, dr = dr)
     diffs, native_idx, sampler, draw_state = _make_curriculum(args.method, reset_fn, rng, args.retain_budget, args.seed)
 
-    optimizer = torch.optim.AdamW(policy.parameters(), lr = args.lr, weight_decay = 1e-4, eps = 1e-5)
+    optimizer = _build_optimizer(policy, lr = args.lr, curv_lr_mult = args.curv_lr_mult)
     obs = env.reset_all(draw_state)
     total_updates = args.updates + (args.native_polish if args.method == 'sgs' else 0)
     stage_upds = _stage_updates(total_updates)
     total_steps, best_native, polish_start, t0 = 0, -1., None, time.perf_counter()
+    arch_desc = f'{policy.arch}:{policy.hyp_kwargs["hyp_mode"]}{"+hyb" if policy.hyp_kwargs["hyp_hybrid"] else ""}' if policy.arch == 'hyperbolic' else policy.arch
+    fused_tag = '+fused' if (policy.arch == 'hyperbolic' and not args.no_fused_kernel and device.type in ('mps', 'cuda')) else ''
     print(
-        f'[train|T1|{args.skill}] method={args.method} act={ACT_DIM} obs={OBS_DIM} '
-        f'n_envs={args.n_envs} max_ep={max_ep} updates={total_updates}',
+        f'[train|T1|{args.skill}] method={args.method} arch={arch_desc} dev={device.type}{fused_tag} h={args.hidden} act={ACT_DIM} obs={OBS_DIM} '
+        f'n_envs={args.n_envs} max_ep={max_ep} updates={total_updates}{_curv_tag(policy)}',
         flush = True,
     )
 
@@ -299,7 +346,7 @@ def train_tier1(args: argparse.Namespace):
             min_ls, cur_ent = -2.35, args.ent_coef * 0.35
             lr_now = args.lr * max(0.15, 1. - (upd - polish_start) / max(args.native_polish, 1))
             for pg in optimizer.param_groups:
-                pg['lr'] = lr_now
+                pg['lr'] = lr_now * pg.get('lr_mult', 1.0)
             step_draw = lambda: (native_idx, reset_fn(rng, w = 1.)) if rng.random() < 0.80 else draw_state()
         else:
             min_ls = -1.85 if f_now >= 0.82 else -1.55
@@ -326,11 +373,11 @@ def train_tier1(args: argparse.Namespace):
         with torch.no_grad():
             _, next_val = policy.dist_and_value(torch.from_numpy(obs), min_log_std = min_ls)
         b_obs, b_act, b_old_lp, b_old_v, b_ret, b_adv = _flatten_gae(
-            obs_b, act_b, logp_b, rew_b, done_b, val_b, next_val, args.gamma, args.lam,
+            obs_b, act_b, logp_b, rew_b, done_b, val_b, next_val, args.gamma, args.lam, device = device,
         )
 
         for _ in range(args.epochs):
-            perm = torch.randperm(b_obs.shape[0])
+            perm = torch.randperm(b_obs.shape[0], device = device)
             for s0 in range(0, b_obs.shape[0], args.minibatch):
                 mb = perm[s0 : s0 + args.minibatch]
                 dist, new_v = policy.dist_and_value(b_obs[mb], min_log_std = min_ls)
@@ -347,7 +394,8 @@ def train_tier1(args: argparse.Namespace):
             mode = 'POLISH' if in_polish else args.method.upper()
             print(
                 f'[T1|{args.skill:14s}|{mode:6s}] upd={upd:3d}/{total_updates} steps={total_steps:7d} '
-                f'({time.perf_counter() - t0:5.1f}s) f*={f_raw:.2f} tr={ep_ok / max(ep_tot, 1) * 100:5.1f}% | {ev_s}',
+                f'({time.perf_counter() - t0:5.1f}s) f*={f_raw:.2f} tr={ep_ok / max(ep_tot, 1) * 100:5.1f}% | '
+                f'{ev_s}{_curv_tag(policy)}',
                 flush = True,
             )
             if exists(args.save_ckpt) and ev[1.0] >= best_native:
@@ -362,13 +410,17 @@ def train_tier1(args: argparse.Namespace):
 
 def train_tier2_composer(args: argparse.Namespace):
     rng, dr = np.random.default_rng(args.seed), not args.no_dr
+    device = resolve_device(args.device)
     bank = KnotSkillBank.from_dir(args.skill_dir)
     assert bank.has_all_atomic(), f'missing Tier-1 checkpoints in {args.skill_dir} (found {sorted(bank.policies)})'
+    hyp_kwargs = _hyp_kwargs_from_args(args)
     manager = (
         load_composer_ckpt(args.load_ckpt)[0]
         if exists(args.load_ckpt)
-        else HierarchicalComposerPolicy(HI_OBS_DIM, len(ATOMIC_SKILLS), hidden = args.hidden)
-    )
+        else HierarchicalComposerPolicy(
+            HI_OBS_DIM, len(ATOMIC_SKILLS), hidden = args.hidden, arch = args.arch, hyp_kwargs = hyp_kwargs,
+        )
+    ).to(device)
 
     eval_n = max(1, args.eval_envs // len(EVAL_LEVELS)) * len(EVAL_LEVELS)
     if args.eval_only:
@@ -408,14 +460,16 @@ def train_tier2_composer(args: argparse.Namespace):
     reset_fn = partial(sample_compose_reset_state, target_topo = args.target, dr = dr)
     diffs, native_idx, sampler, draw_state = _make_curriculum(args.method, reset_fn, rng, args.retain_budget, args.seed)
 
-    optimizer = torch.optim.AdamW(manager.parameters(), lr = args.lr, weight_decay = 1e-4, eps = 1e-5)
+    optimizer = _build_optimizer(manager, lr = args.lr, curv_lr_mult = args.curv_lr_mult)
     hi_obs = cenv.reset_all(draw_state)
     total_updates = args.updates + (args.native_polish if args.method == 'sgs' else 0)
     stage_upds = _stage_updates(total_updates)
     total_macro, best_native, polish_start, t0 = 0, -1., None, time.perf_counter()
+    arch_desc = f'{manager.arch}:{manager.hyp_kwargs["hyp_mode"]}{"+hyb" if manager.hyp_kwargs["hyp_hybrid"] else ""}' if manager.arch == 'hyperbolic' else manager.arch
+    fused_tag = '+fused' if (manager.arch == 'hyperbolic' and not args.no_fused_kernel and device.type in ('mps', 'cuda')) else ''
     print(
-        f'[train|T2|compose:{args.target}] method={args.method} macro_k={args.macro_k} '
-        f'max_macro={args.max_macro_steps} n_envs={args.n_envs} updates={total_updates}',
+        f'[train|T2|compose:{args.target}] method={args.method} arch={arch_desc} dev={device.type}{fused_tag} h={args.hidden} macro_k={args.macro_k} '
+        f'max_macro={args.max_macro_steps} n_envs={args.n_envs} updates={total_updates}{_curv_tag(manager)}',
         flush = True,
     )
 
@@ -428,7 +482,7 @@ def train_tier2_composer(args: argparse.Namespace):
             min_ls, cur_eps = -2.0, 0.02
             lr_now = args.lr * max(0.20, 1. - (upd - polish_start) / max(args.native_polish, 1))
             for pg in optimizer.param_groups:
-                pg['lr'] = lr_now
+                pg['lr'] = lr_now * pg.get('lr_mult', 1.0)
             s_ec, m_ec, g_ec = args.hi_ent_coef * 0.8, args.hi_ent_coef * 0.25, args.hi_ent_coef * 0.1
             step_draw = lambda: (native_idx, reset_fn(rng, w = 1.)) if rng.random() < 0.80 else draw_state()
         else:
@@ -457,12 +511,12 @@ def train_tier2_composer(args: argparse.Namespace):
         with torch.no_grad():
             _, _, _, next_val = manager.dists_and_value(torch.from_numpy(hi_obs), min_log_std = min_ls)
         b_obs, b_act, b_old_lp, b_old_v, b_ret, b_adv = _flatten_gae(
-            obs_b, act_b, logp_b, rew_b, done_b, val_b, next_val, args.gamma, args.lam,
+            obs_b, act_b, logp_b, rew_b, done_b, val_b, next_val, args.gamma, args.lam, device = device,
         )
 
         hi_mb, hi_epochs = min(args.minibatch, 64), max(args.epochs, 6)
         for _ in range(hi_epochs):
-            perm = torch.randperm(b_obs.shape[0])
+            perm = torch.randperm(b_obs.shape[0], device = device)
             for s0 in range(0, b_obs.shape[0], hi_mb):
                 mb = perm[s0 : s0 + hi_mb]
                 new_lp, s_ent, m_ent, g_ent, new_v = manager.evaluate_actions(
@@ -485,7 +539,7 @@ def train_tier2_composer(args: argparse.Namespace):
             print(
                 f'[T2|{args.target:15s}|{mode:6s}] upd={upd:3d}/{total_updates} macro={total_macro:6d} '
                 f'({time.perf_counter() - t0:5.1f}s) f*={f_raw:.2f} tr={ep_ok / max(ep_tot, 1) * 100:5.1f}% | '
-                f'{ev_s} | [{h_s}] mir={mir * 100:2.0f}%',
+                f'{ev_s} | [{h_s}] mir={mir * 100:2.0f}%{_curv_tag(manager)}',
                 flush = True,
             )
             if exists(args.save_ckpt) and ev[1.0] >= best_native:
@@ -509,6 +563,23 @@ def parse_args() -> argparse.Namespace:
     p.add_argument('--target', choices = list(TOPO_TARGETS.keys()), default = 'overhand')
     p.add_argument('--skill-dir', type = Path, default = Path('ckpts/knot'))
     p.add_argument('--method', choices = ['sgs', 'native'], default = 'sgs')
+    p.add_argument('--device', type = str, default = 'auto')
+    p.add_argument('--no-fused-kernel', action = 'store_true')
+    p.add_argument('--arch', choices = ['hyperbolic', 'resnorm'], default = 'hyperbolic')
+    p.add_argument('--depth', type = int, default = 2)
+    p.add_argument('--hyp-mode', choices = ['hyperplane', 'antipodal'], default = 'hyperplane')
+    p.add_argument('--hyp-hybrid', action = argparse.BooleanOptionalAction, default = None)
+    p.add_argument('--curvature', type = float, default = None)
+    p.add_argument('--fixed-curvature', action = 'store_true')
+    p.add_argument('--per-layer-curvature', action = 'store_true')
+    p.add_argument('--no-feature-scaling', action = 'store_true')
+    p.add_argument('--scaling-alpha', type = float, default = 0.95)
+    p.add_argument('--hyp-residual', action = argparse.BooleanOptionalAction, default = True)
+    p.add_argument('--hyp-rmsnorm', action = argparse.BooleanOptionalAction, default = True)
+    p.add_argument('--hyp-activation', choices = ['auto', 'silu', 'tanh', 'relu'], default = 'auto')
+    p.add_argument('--actor-out-scale', type = float, default = 0.5)
+    p.add_argument('--critic-out-scale', type = float, default = 1.5)
+    p.add_argument('--curv-lr-mult', type = float, default = 2.0)
     p.add_argument('--no-dr', action = 'store_true')
     p.add_argument('--n-envs', type = int, default = 128)
     p.add_argument('--eval-envs', type = int, default = 120)

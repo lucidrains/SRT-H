@@ -41,6 +41,7 @@ from torch.distributions import Normal
 from torch.nn import LayerNorm, Linear, Module, Parameter, Sequential, SiLU, Tanh
 
 from env_ssl_wrapper import SGSSampler, difficulty_frontier, difficulty_score_fn
+from x_mlps_pytorch import HyperbolicMLP
 from x_ppo import calc_gae, clipped_value_loss_fn, ppo_actor_loss, spo_actor_loss
 
 from suture_warp import (
@@ -67,14 +68,91 @@ class ResNormBlock(Module):
     def forward(self, x: Tensor) -> Tensor:
         return x + self.act(self.fc(self.norm(x)))
 
+DEFAULT_HYP_KWARGS: dict = dict(
+    depth = 2,
+    hyp_mode = 'hyperplane',
+    hyp_hybrid = False,
+    curvature = 1.0,
+    learnable_curvature = True,
+    per_layer_curvature = False,
+    feature_scaling = True,
+    scaling_alpha = 0.95,
+    residual = True,
+    use_rmsnorm = True,
+    activation = 'auto',
+    actor_out_scale = 0.5,
+    critic_out_scale = 1.5,
+    use_fused_kernel = True,
+)
+
+def resolve_device(device: str = 'auto') -> torch.device:
+    if device == 'auto':
+        if torch.cuda.is_available():
+            return torch.device('cuda')
+        if torch.backends.mps.is_available():
+            return torch.device('mps')
+        return torch.device('cpu')
+    return torch.device(device)
+
+def _make_activation(name: str, hyp_mode: str) -> Module:
+    if name == 'auto':
+        return Tanh() if hyp_mode == 'antipodal' else SiLU()
+    if name == 'silu':
+        return SiLU()
+    if name == 'tanh':
+        return Tanh()
+    if name == 'relu':
+        return nn.ReLU()
+    raise ValueError(f'unknown activation {name!r}')
+
+def _make_hyperbolic_mlp(
+    obs_dim: int,
+    hidden: int,
+    out_dim: int,
+    *,
+    out_gain: float,
+    squeeze_out: bool = False,
+    depth: int = 2,
+    hyp_mode: str = 'hyperplane',
+    hyp_hybrid: bool = False,
+    curvature: float = 0.1,
+    learnable_curvature: bool = True,
+    per_layer_curvature: bool = False,
+    feature_scaling: bool = True,
+    scaling_alpha: float = 0.95,
+    residual: bool = False,
+    use_rmsnorm: bool = False,
+    activation: str = 'auto',
+    use_fused_kernel: bool = True,
+) -> HyperbolicMLP:
+    dims = (obs_dim, *([hidden] * max(int(depth), 1)), out_dim)
+    is_hyperplane = hyp_mode == 'hyperplane'
+    return HyperbolicMLP(
+        *dims,
+        activation = _make_activation(activation, hyp_mode),
+        mode = hyp_mode,
+        hybrid = bool(hyp_hybrid) and is_hyperplane,
+        curvature = float(curvature),
+        learnable_curvature = bool(learnable_curvature),
+        per_layer_curvature = bool(per_layer_curvature),
+        feature_scaling = bool(feature_scaling) and is_hyperplane,
+        scaling_alpha = float(scaling_alpha),
+        residual = bool(residual),
+        use_rmsnorm = bool(use_rmsnorm),
+        output_init_scale = float(out_gain),
+        squeeze_out = squeeze_out,
+        use_fused_kernel = bool(use_fused_kernel),
+    )
+
 class ActorCritic(Module):
     def __init__(
         self,
         obs_dim: int,
         act_dim: int,
         hidden: int = 256,
-        arch: str = 'resnorm',
+        arch: str = 'hyperbolic',
         active_slice: tuple[int, int] | None = None,
+        hyp_kwargs: dict | None = None,
     ):
         super().__init__()
         self.obs_dim = int(obs_dim)
@@ -82,8 +160,13 @@ class ActorCritic(Module):
         self.hidden = int(hidden)
         self.arch = arch
         self.active_slice = default(active_slice, (0, int(act_dim)))
+        self.hyp_kwargs = {**DEFAULT_HYP_KWARGS, **default(hyp_kwargs, {})}
 
-        if arch == 'resnorm':
+        if arch == 'hyperbolic':
+            hk = {k: v for k, v in self.hyp_kwargs.items() if k not in ('actor_out_scale', 'critic_out_scale')}
+            self.actor = _make_hyperbolic_mlp(obs_dim, hidden, act_dim, out_gain = self.hyp_kwargs['actor_out_scale'], **hk)
+            self.critic = _make_hyperbolic_mlp(obs_dim, hidden, 1, out_gain = self.hyp_kwargs['critic_out_scale'], squeeze_out = True, **hk)
+        elif arch == 'resnorm':
             self.actor = Sequential(
                 Linear(obs_dim, hidden),
                 LayerNorm(hidden),
@@ -129,15 +212,59 @@ class ActorCritic(Module):
 
         self.log_std = Parameter(torch.full((act_dim,), -1.35))
 
+    @property
+    def device(self) -> torch.device:
+        return self.log_std.device
+
+    def curvature_parameters(self) -> list[Parameter]:
+        return [
+            p
+            for net in (self.actor, self.critic)
+            if hasattr(net, 'curvature_parameters')
+            for p in net.curvature_parameters()
+        ]
+
+    def curvature_summary(self) -> dict[str, float]:
+        out: dict[str, float] = {}
+        if hasattr(self.actor, 'curvature'):
+            out['actor'] = float(self.actor.curvature.detach().mean().item())
+        if hasattr(self.critic, 'curvature'):
+            out['critic'] = float(self.critic.curvature.detach().mean().item())
+        return out
+
+    def _clamped_std(self, min_log_std: float | Tensor) -> Tensor:
+        if isinstance(min_log_std, (int, float)):
+            return torch.exp(self.log_std.clamp(min = float(min_log_std), max = -1.05))
+        min_ls = min_log_std.to(dtype = self.log_std.dtype, device = self.log_std.device)
+        return torch.exp(torch.maximum(self.log_std, min_ls).clamp(max = -1.05))
+
     def dist_and_value(self, obs: Tensor, min_log_std: float | Tensor = -2.5) -> tuple[Normal, Tensor]:
+        dev = self.device
+        if obs.device != dev:
+            obs = obs.to(dev)
         mean = torch.tanh(self.actor(obs))
-        min_ls = torch.as_tensor(min_log_std, dtype = self.log_std.dtype, device = self.log_std.device)
-        std = torch.exp(torch.maximum(self.log_std, min_ls).clamp(max = -1.05)).expand_as(mean)
-        return Normal(mean, std), self.critic(obs).squeeze(-1)
+        std = self._clamped_std(min_log_std).expand_as(mean)
+        val = self.critic(obs)
+        if val.ndim > obs.ndim - 1:
+            val = val.squeeze(-1)
+        return Normal(mean, std, validate_args = False), val
 
     @torch.no_grad()
     def act(self, obs: Tensor, deterministic: bool = False, min_log_std: float | Tensor = -2.5) -> tuple[Tensor, Tensor, Tensor]:
-        dist, val = self.dist_and_value(obs, min_log_std = min_log_std)
+        out_dev = obs.device
+        dev = self.device
+        obs_d = obs.to(dev) if out_dev != dev else obs
+        mean = torch.tanh(self.actor(obs_d))
+        val = self.critic(obs_d)
+        if val.ndim > obs_d.ndim - 1:
+            val = val.squeeze(-1)
+        if out_dev != dev:
+            packed = torch.cat((mean, val.unsqueeze(-1)), dim = -1).to(out_dev)
+            mean, val = packed[..., :-1], packed[..., -1]
+            std = self._clamped_std(min_log_std).to(out_dev).expand_as(mean)
+        else:
+            std = self._clamped_std(min_log_std).expand_as(mean)
+        dist = Normal(mean, std, validate_args = False)
         action = dist.mean if deterministic else dist.sample()
         return action, dist.log_prob(action).sum(-1), val
 
@@ -193,12 +320,13 @@ def save_policy_ckpt(policy: ActorCritic, path: Path, *, task: str):
         act_dim = policy.act_dim,
         hidden = policy.hidden,
         arch = policy.arch,
+        hyp_kwargs = policy.hyp_kwargs,
         active_slice = policy.active_slice,
         task = task,
     ), path)
 
 def load_policy_ckpt(path: Path, *, default_arch: str = 'resnorm', default_act_dim: int = BimanualSutureEnv.ACT_DIM, default_slice: tuple[int, int] | None = None) -> ActorCritic:
-    raw = torch.load(path, map_location = 'cpu')
+    raw = torch.load(path, map_location = 'cpu', weights_only = False)
     if isinstance(raw, dict) and 'state_dict' in raw:
         policy = ActorCritic(
             obs_dim = int(raw['obs_dim']),
@@ -206,6 +334,7 @@ def load_policy_ckpt(path: Path, *, default_arch: str = 'resnorm', default_act_d
             hidden = int(raw.get('hidden', 256)),
             arch = str(raw.get('arch', default_arch)),
             active_slice = tuple(raw.get('active_slice', (0, int(raw['act_dim'])))),
+            hyp_kwargs = raw.get('hyp_kwargs'),
         )
         policy.load_state_dict(raw['state_dict'])
         return policy
@@ -341,7 +470,24 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description = 'True bimanual dVRK deformable-skin suturing via SGS + mujoco_warp Metal GPU.')
     p.add_argument('--task', choices = ['bimanual', 'thread', 'handoff'], default = 'bimanual')
     p.add_argument('--method', choices = ['sgs', 'native'], default = 'sgs')
-    p.add_argument('--arch', choices = ['resnorm', 'tanh'], default = 'resnorm')
+    p.add_argument('--device', type = str, default = 'auto')
+    p.add_argument('--no-fused-kernel', action = 'store_true')
+    p.add_argument('--arch', choices = ['hyperbolic', 'resnorm', 'tanh'], default = 'hyperbolic')
+    p.add_argument('--hidden', type = int, default = 256)
+    p.add_argument('--depth', type = int, default = 2)
+    p.add_argument('--hyp-mode', choices = ['hyperplane', 'antipodal'], default = 'hyperplane')
+    p.add_argument('--hyp-hybrid', action = argparse.BooleanOptionalAction, default = False)
+    p.add_argument('--curvature', type = float, default = 1.0)
+    p.add_argument('--fixed-curvature', action = 'store_true')
+    p.add_argument('--per-layer-curvature', action = 'store_true')
+    p.add_argument('--no-feature-scaling', action = 'store_true')
+    p.add_argument('--scaling-alpha', type = float, default = 0.95)
+    p.add_argument('--hyp-residual', action = argparse.BooleanOptionalAction, default = True)
+    p.add_argument('--hyp-rmsnorm', action = argparse.BooleanOptionalAction, default = True)
+    p.add_argument('--hyp-activation', choices = ['auto', 'silu', 'tanh', 'relu'], default = 'auto')
+    p.add_argument('--actor-out-scale', type = float, default = 0.5)
+    p.add_argument('--critic-out-scale', type = float, default = 1.5)
+    p.add_argument('--curv-lr-mult', type = float, default = 2.0)
     p.add_argument('--actor-loss', choices = ['ppo', 'spo'], default = 'ppo')
     p.add_argument('--no-wound-dr', action = 'store_true', help = 'Disable per-world wound translation DR')
     p.add_argument('--no-wide-dr', action = 'store_true', help = 'Disable wide unbiased needle/arm DR')
@@ -464,15 +610,36 @@ def main():
             print(f'Rendered {args.video_out} (video success={vr * 100:.1f}%)')
         return
 
+    device = resolve_device(args.device)
     # Skill 1 (`thread`) trains only the 7 active Right Large Needle Driver DoFs (keeps Left Forceps rock-still in standby!)
     active_slice = (7, 14) if args.task == 'thread' else (0, BimanualSutureEnv.ACT_DIM)
     act_dim = active_slice[1] - active_slice[0]
+    hyp_kwargs = dict(
+        depth = args.depth,
+        hyp_mode = args.hyp_mode,
+        hyp_hybrid = args.hyp_hybrid,
+        curvature = args.curvature,
+        learnable_curvature = not args.fixed_curvature,
+        per_layer_curvature = args.per_layer_curvature,
+        feature_scaling = not args.no_feature_scaling,
+        scaling_alpha = args.scaling_alpha,
+        residual = args.hyp_residual,
+        use_rmsnorm = args.hyp_rmsnorm,
+        activation = args.hyp_activation,
+        actor_out_scale = args.actor_out_scale,
+        critic_out_scale = args.critic_out_scale,
+        use_fused_kernel = not args.no_fused_kernel,
+    )
     if exists(args.load_ckpt):
-        policy = load_policy_ckpt(args.load_ckpt, default_arch = args.arch, default_act_dim = act_dim, default_slice = active_slice)
+        policy = load_policy_ckpt(args.load_ckpt, default_arch = 'resnorm', default_act_dim = act_dim, default_slice = active_slice)
         active_slice = policy.active_slice
         act_dim = policy.act_dim
     else:
-        policy = ActorCritic(BimanualSutureEnv.OBS_DIM, act_dim, arch = args.arch, active_slice = active_slice)
+        policy = ActorCritic(
+            BimanualSutureEnv.OBS_DIM, act_dim, hidden = args.hidden, arch = args.arch,
+            active_slice = active_slice, hyp_kwargs = hyp_kwargs,
+        )
+    policy = policy.to(device)
     env_policy = EnvActionAdapter(policy)
 
     if args.eval_only:
@@ -568,10 +735,16 @@ def main():
             return int(idx), state
         return native_idx, sample_reset_state(rng, w = 1., task = args.task, wound_dr = wound_dr, wide_dr = wide_dr)
 
-    optimizer = (
-        torch.optim.AdamW(policy.parameters(), lr = args.lr, weight_decay = 1e-4, eps = 1e-5)
-        if args.arch == 'resnorm' else torch.optim.Adam(policy.parameters(), lr = args.lr, eps = 1e-5)
-    )
+    if policy.arch in ('resnorm', 'hyperbolic'):
+        curv_params = policy.curvature_parameters()
+        curv_ids = {id(p) for p in curv_params}
+        base_params = [p for p in policy.parameters() if id(p) not in curv_ids]
+        groups = [dict(params = base_params, lr = args.lr, weight_decay = 1e-4, lr_mult = 1.0)]
+        if curv_params:
+            groups.append(dict(params = curv_params, lr = args.lr * args.curv_lr_mult, weight_decay = 0.0, lr_mult = args.curv_lr_mult))
+        optimizer = torch.optim.AdamW(groups, eps = 1e-5)
+    else:
+        optimizer = torch.optim.Adam(policy.parameters(), lr = args.lr, eps = 1e-5)
     obs = env.reset_all(draw_state)
 
     total_updates = args.updates + (args.native_polish if (args.method == 'sgs' and not exists(chain_drive)) else 0)
@@ -625,7 +798,7 @@ def main():
             step_draw = draw_state
             cur_lr = args.lr * max(0.20, 1. - 0.80 * (upd - 1) / max(total_updates, 1))
             for pg in optimizer.param_groups:
-                pg['lr'] = cur_lr
+                pg['lr'] = cur_lr * pg.get('lr_mult', 1.0)
             cur_ent = args.ent_coef * 0.5
         elif in_polish:
             def step_draw():
@@ -635,7 +808,7 @@ def main():
 
             cur_lr = args.lr * max(0.15, 1. - (upd - polish_start) / max(args.native_polish, 1))
             for pg in optimizer.param_groups:
-                pg['lr'] = cur_lr
+                pg['lr'] = cur_lr * pg.get('lr_mult', 1.0)
             cur_ent = args.ent_coef * 0.35
         else:
             step_draw = draw_state
@@ -672,7 +845,7 @@ def main():
 
         # Exact finite-horizon GAE: pass BOTH `masks` and `done_masks` so terminal steps
         # never bootstrap V(next_random_reset_episode) and timeout failures cleanly target 0.0!
-        vals_t = torch.cat([torch.from_numpy(val_b.T), next_val[:, None]], dim = 1)
+        vals_t = torch.cat([torch.from_numpy(val_b.T), next_val.detach().cpu()[:, None]], dim = 1)
         mask_t = torch.from_numpy(1. - done_b.T)
         gae = calc_gae(
             rewards = torch.from_numpy(rew_b.T),
@@ -693,11 +866,16 @@ def main():
         b_ret = rearrange(returns_t, 'n t -> (n t)')
         b_adv = rearrange(adv_t, 'n t -> (n t)')
         b_adv = (b_adv - b_adv.mean()) / (b_adv.std() + 1e-8)
+        if device.type != 'cpu':
+            b_obs, b_act, b_old_lp, b_old_v, b_ret, b_adv = (
+                b_obs.to(device), b_act.to(device), b_old_lp.to(device),
+                b_old_v.to(device), b_ret.to(device), b_adv.to(device),
+            )
 
         actor_loss_fn = spo_actor_loss if args.actor_loss == 'spo' else ppo_actor_loss
 
         for _ in range(args.epochs):
-            perm = torch.randperm(b_obs.shape[0])
+            perm = torch.randperm(b_obs.shape[0], device = device)
             for s0 in range(0, b_obs.shape[0], args.minibatch):
                 mb = perm[s0 : s0 + args.minibatch]
                 dist, new_v = policy.dist_and_value(b_obs[mb], min_log_std = min_ls)
@@ -706,7 +884,7 @@ def main():
                 v_loss = clipped_value_loss_fn(new_v, b_old_v[mb], b_ret[mb], clip = args.clip_eps).mean()
                 loss = p_loss + 0.5 * v_loss - cur_ent * dist.entropy().sum(-1).mean()
 
-                optimizer.zero_grad()
+                optimizer.zero_grad(set_to_none = True)
                 loss.backward()
                 nn.utils.clip_grad_norm_(policy.parameters(), 0.5)
                 optimizer.step()
@@ -733,9 +911,11 @@ def main():
             ev_s = ' '.join(f'w{k:.2f}={v * 100:5.1f}%' for k, v in ev.items())
             fn_s = f'pick={funnel["pick"]*100:4.0f} h1={funnel["h1"]*100:4.0f} ex2={funnel["ex2"]*100:4.0f} hand={funnel["hand"]*100:4.0f}'
             mode = 'CHAIN' if exists(chain_drive) else ('POLISH' if in_polish else args.method.upper())
+            curv = policy.curvature_summary()
+            curv_s = f' c=({curv["actor"]:.3f},{curv["critic"]:.3f})' if curv else ''
             print(
                 f'[{mode:6s}] upd={upd:3d}/{total_updates} hole={cur_hole * 1000:.1f}mm steps={total_env_steps:7d} '
-                f'({elapsed:5.1f}s) f*={frontier:.2f} tr={ep_ok / max(ep_tot, 1) * 100:5.1f}% | {ev_s} | {fn_s}',
+                f'({elapsed:5.1f}s) f*={frontier:.2f} tr={ep_ok / max(ep_tot, 1) * 100:5.1f}% | {ev_s} | {fn_s}{curv_s}',
                 flush = True,
             )
 
