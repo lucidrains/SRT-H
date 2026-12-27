@@ -11,7 +11,7 @@ import ./[math3d, fem, contact, dvrk, optics, cavity, fascia, render, appearance
 
 type
   ToolMode = enum
-    tmDissector = 0, tmClipApplier = 1, tmScissors = 2
+    tmDissector = 0, tmClipApplier = 1, tmScissors = 2, tmHookCautery = 3
 
   VesselId = enum
     vCbd = 0, vCysticDuct = 1, vCysticArtery = 2
@@ -26,7 +26,7 @@ type
     epTissue = 0, epVessel = 1
 
   DropletKind = enum
-    dkBlood = 0, dkBile = 1
+    dkBlood = 0, dkBile = 1, dkSmoke = 2
 
   Vessel = object
     radius, stretchCompliance, bendCompliance: float64
@@ -93,9 +93,9 @@ type
     droplets: seq[FluidDroplet]
     inst: array[2, Instrument]
     armConfigured: array[2, bool]
-    cbdInjured: bool
-    tissueTears, toolCollisions, dissectSpreadBreaks: int
-    bloodLossMl, bileLeakMl, maxGbStress, liverPeakStress: float64
+    cbdInjured, cauteryActive: bool
+    tissueTears, toolCollisions, dissectSpreadBreaks, thermalInjuries: int
+    bloodLossMl, bileLeakMl, maxGbStress, liverPeakStress, smokeLevel, peakTissueTemp: float64
     rngState: uint32
     anatomyVariant: int32 # 0=classic, 1=low_parallel_duct, 2=caterpillar_artery
     optics: OpticsParams
@@ -120,6 +120,7 @@ func toolProfile(arm: int, mode: ToolMode, jawLen, shaftLen: float64): JawProfil
   of tmDissector: profileDissector(jawLen, shaftLen)
   of tmClipApplier: profileClipApplier(jawLen, shaftLen)
   of tmScissors: profileScissors(jawLen, shaftLen)
+  of tmHookCautery: profileHookCautery(jawLen, shaftLen)
 
 func defaultCholeArm(arm: int): DvrkArm =
   if arm == 0:
@@ -181,9 +182,9 @@ proc resetState(s: CholeSim) =
       s.inst[a].arm.params = savedParams
       s.inst[a].arm.rngState = savedSeed
       s.inst[a].arm.updatePortBasis()
-  s.cbdInjured = false
-  s.tissueTears = 0; s.toolCollisions = 0; s.dissectSpreadBreaks = 0
-  s.bloodLossMl = 0.0; s.bileLeakMl = 0.0
+  s.cbdInjured = false; s.cauteryActive = false
+  s.tissueTears = 0; s.toolCollisions = 0; s.dissectSpreadBreaks = 0; s.thermalInjuries = 0
+  s.bloodLossMl = 0.0; s.bileLeakMl = 0.0; s.smokeLevel = 0.0; s.peakTissueTemp = float64(FemBodyTempC)
   s.maxGbStress = 0.0; s.liverPeakStress = 0.0
   s.rngState = 1337'u32
   s.anatomyVariant = 0'i32
@@ -213,6 +214,7 @@ proc initAnatomyImpl(s: CholeSim, offX, offY, offZ, ductZJit, arteryZJit, gbScal
       ) + off,
     proc(ix, iy, iz, nx, ny, nz: int): bool =
       iy == ny or ix == 0 or ix == nx or iz == 0 or iz == nz,
+    fractureStretch = 5.5,
   )
 
   # 2. Pear-shaped deformable gallbladder (entirely free, suspended by fibers & vessels)
@@ -233,6 +235,7 @@ proc initAnatomyImpl(s: CholeSim, offX, offY, offZ, ductZJit, arteryZJit, gbScal
         0.026 + gbZShift + 0.003 * fx + uz * (0.0095 * prof * gbScale) * (1.0 - 0.14 * uy * uy),
       ) + off,
     proc(ix, iy, iz, nx, ny, nz: int): bool = false,
+    fractureStretch = 5.5,
   )
 
   var comSum, neckSum = Vec3Zero
@@ -435,11 +438,18 @@ proc findEnclosedVessel(
         bestScore = score
         result = (true, vid, i, (if enc.uSeg < 0.5: i else: i + 1), enc.worldPt)
 
+proc emitSmoke(s: CholeSim, p: Vec3, boost = 0.14) =
+  s.smokeLevel = min(1.0, s.smokeLevel + boost)
+  if s.droplets.len >= 260: return
+  let v = vec3((s.rand01() - 0.5) * 0.025, -0.018 - 0.012 * s.rand01(), 0.032 + 0.024 * s.rand01())
+  s.droplets.add(FluidDroplet(kind: dkSmoke, pos: p, vel: v))
+
 proc executeRightToolAction(s: CholeSim, g1: JawGeometry, rep1: var ContactReport) =
   template d: Instrument = s.inst[1]
   let closingNow = d.effJawAngle < 0.35
   let spreadingNow = g1.halfAng > g1.prevHalfAng + 0.0008 or (d.effJawAngle > d.prevEffJawAngle + 0.08)
   let movingNow = norm(d.pos - d.prevPos) > 1e-4
+  s.cauteryActive = false
 
   case d.toolMode
   of tmDissector:
@@ -528,6 +538,31 @@ proc executeRightToolAction(s: CholeSim, g1: JawGeometry, rep1: var ContactRepor
       if vs.invMass[hit.segIdx] > 0.0: vs.vel[hit.segIdx] -= u * 0.025
       if vs.invMass[hit.segIdx + 1] > 0.0: vs.vel[hit.segIdx + 1] += u * 0.025
     s.recomputeVesselLeaks(hit.vid)
+
+  of tmHookCautery:
+    if not closingNow: return
+    s.cauteryActive = true
+    let (tip, hookPt) = (d.tipWorld(), d.tipWorld() + normalized(g1.eOpen + g1.eHinge * 0.85) * 0.0038)
+    for fi in 0 ..< s.fibers.len:
+      template f: AdhesionFiber = s.fibers[fi]
+      if not f.intact: continue
+      let (pa, pb) = (s.fiberPos(f.aKind, f.aVessel, f.aIdx), s.fiberPos(f.bKind, f.bVessel, f.bIdx))
+      let (touched, hitPt) = jawTouchesSegment(g1, pa, pb, 0.0006, pad = 0.0024)
+      let (webHit, webPt) = if fi < s.fascia.strands.len: jawHitsStrand(g1, s.fascia.strands[fi], 0.45, pad = 0.0024) else: (false, Vec3Zero)
+      if touched or webHit or pointSegDist2(hookPt, pa, pb) < 0.0036 * 0.0036:
+        f.intact = false; s.fascia.ruptureStrand(fi)
+        let actPt = if touched: hitPt elif webHit: webPt else: hookPt
+        applyActionWrench(rep1, g1, actPt, g1.eFwd * (-0.50), 0.55); s.emitSmoke(actPt, 0.09)
+    let (heated, pkT) = s.fem.applyFemHeat(tip, hookPt, radius = 0.0085, powerCPerS = 720.0, dt = s.params.dt)
+    if heated:
+      s.peakTissueTemp = max(s.peakTissueTemp, float64(pkT))
+      s.emitSmoke(tip, 0.14); applyActionWrench(rep1, g1, tip, g1.eFwd * (-0.35), 0.40)
+    template cbd: Vessel = s.vessels[vCbd]
+    let cbdR2 = (cbd.radius + 0.0034) * (cbd.radius + 0.0034)
+    for i in 1 ..< cbd.pos.len - 2:
+      if pointSegDist2(tip, cbd.pos[i], cbd.pos[i + 1]) < cbdR2 or pointSegDist2(hookPt, cbd.pos[i], cbd.pos[i + 1]) < cbdR2:
+        if not s.cbdInjured: inc s.thermalInjuries
+        s.cbdInjured = true; s.emitSmoke(tip, 0.18); break
 
 # XPBD constraint solvers
 
@@ -627,12 +662,17 @@ proc updateFluidLeaks(s: CholeSim, h: float64) =
     if vs.distLeaking: emit(vs.cutSegIdx + 1, -1, if kind == dkBlood: 1.2 else: 1.4)
 
   for dr in s.droplets.mitems:
-    dr.vel += s.params.gravity * h
-    dr.pos += dr.vel * h
-    dr.age += h
-    if dr.age < 0.45 and s.rand01() < 0.04:
-      depositFemStain(s.fem, dr.pos, 0.010, 0.07'f32, isBile = (dr.kind == dkBile))
-    if dr.pos.z < 0.002: (dr.pos.z = 0.002; dr.vel *= 0.3)
+    if dr.kind == dkSmoke:
+      dr.vel = (dr.vel + vec3(0.0, -0.015, 0.065) * h) * 0.992
+      dr.pos += dr.vel * h
+      dr.age += h * 1.4
+    else:
+      dr.vel += s.params.gravity * h
+      dr.pos += dr.vel * h
+      dr.age += h
+      if dr.age < 0.45 and s.rand01() < 0.04:
+        depositFemStain(s.fem, dr.pos, 0.010, 0.07'f32, isBile = (dr.kind == dkBile))
+      if dr.pos.z < 0.002: (dr.pos.z = 0.002; dr.vel *= 0.3)
   s.droplets.keepItIf(it.age <= 2.0)
 
 proc stepImpl(s: CholeSim, nFrames: int) =
@@ -642,6 +682,7 @@ proc stepImpl(s: CholeSim, nFrames: int) =
   let emptyExcl: array[0, int32] = []
 
   for _ in 0 ..< nFrames:
+    let prevBroken = s.fem.brokenTets
     for a in 0..1:
       template d: Instrument = s.inst[a]
       d.force = Vec3Zero; d.torque = Vec3Zero; d.pinchForce = 0.0
@@ -712,7 +753,7 @@ proc stepImpl(s: CholeSim, nFrames: int) =
 
       var subGraspF = Vec3Zero
       for iter in 0 ..< s.params.solverIters:
-        s.fem.solveNeoHookean(invH2)
+        s.fem.solveNeoHookean(invH2, allowFracture = (s.simTime > 0.08 and iter == s.params.solverIters - 1))
         s.solveVessels(invH2)
         s.solveAdhesionFibers(invH2, h)
 
@@ -797,9 +838,26 @@ proc stepImpl(s: CholeSim, nFrames: int) =
     # geometric right-hand tool actions run once per frame after velocity update (preserves cut recoil & full impulsive wrench)
     var actRep: ContactReport
     s.executeRightToolAction(s.inst[1].lastGeom, actRep)
-    s.inst[1].force += actRep.force
-    s.inst[1].torque += actRep.torque
+    s.inst[1].force += actRep.force; s.inst[1].torque += actRep.torque
     s.inst[1].pinchForce = max(s.inst[1].pinchForce, actRep.pinchForce)
+
+    # volumetric bioheat diffusion, Arrhenius damage, tet ablation/fracture & lazy topology refresh
+    let (pkT, abMask) = s.fem.stepFemThermal(
+      s.params.dt, ablateGroupMask = (1'u32 shl uint32(orgLiver)) or (1'u32 shl uint32(orgGallbladder)),
+    )
+    s.peakTissueTemp = max(s.peakTissueTemp, float64(pkT))
+    let tipNow = s.inst[1].tipWorld()
+    for (gid, isBile, dVol, dk) in [(orgGallbladder, true, 0.35, dkBile), (orgLiver, false, 0.25, dkBlood)]:
+      if (abMask and (1'u32 shl uint32(gid))) != 0'u32:
+        if isBile: s.bileLeakMl += dVol else: s.bloodLossMl += dVol
+        inc s.thermalInjuries
+        depositFemStain(s.fem, tipNow, 0.012, 0.28'f32, isBile = isBile)
+        for _ in 0..3:
+          if s.droplets.len < 260:
+            s.droplets.add(FluidDroplet(kind: dk, pos: tipNow, vel: vec3((s.rand01() - 0.5) * 0.05, -0.03, 0.03)))
+    if s.fem.brokenTets > prevBroken and abMask == 0'u32: s.tissueTears += int(s.fem.brokenTets - prevBroken)
+    s.fem.refreshTopologyIfDirty()
+    s.smokeLevel = max(0.0, s.smokeLevel - 0.55 * s.params.dt)
 
     if frameClash: inc s.toolCollisions
     for a in 0..1:
@@ -871,7 +929,7 @@ proc set_instrument_instant(h, arm: int, px, py, pz, qx, qy, qz, qw, jaw: float6
   d.cmdJawAngle = d.arm.trueJaw; d.prevCmdJawAngle = d.arm.trueJaw
   d.jawAngle = d.arm.trueJaw; d.prevJawAngle = d.arm.trueJaw
   d.effJawAngle = d.arm.trueJaw; d.prevEffJawAngle = d.arm.trueJaw
-  d.toolMode = ToolMode(clamp(toolMode, 0, 2))
+  d.toolMode = ToolMode(clamp(toolMode, 0, 3))
   d.toolFired = false; d.squeezeFrames = 0
   d.wasOpenBeforeClose = d.arm.trueJaw > 0.45
   d.grasp.resetPinchGrasp(d.arm.trueJaw)
@@ -886,7 +944,7 @@ proc set_instrument_target(h, arm: int, px, py, pz, qx, qy, qz, qw, jaw: float64
   d.targetQuat = qNorm(Quat(x: qx, y: qy, z: qz, w: qw))
   d.cmdJawAngle = clamp(jaw, 0.0, 1.0)
   if arm == 1:
-    let tm = ToolMode(clamp(toolMode, 0, 2))
+    let tm = ToolMode(clamp(toolMode, 0, 3))
     if d.toolMode != tm:
       d.toolMode = tm; d.toolFired = false; d.squeezeFrames = 0
       d.wasOpenBeforeClose = d.cmdJawAngle > 0.45
@@ -970,7 +1028,7 @@ proc get_gb_com(h: int): array[6, float64] {.exportpy.} =
     nk = nk / float64(s.gbNeckVerts.len)
   [c.x, c.y, c.z, nk.x, nk.y, nk.z]
 
-proc get_telemetry(h: int): (array[9, float64], array[20, int32]) {.exportpy.} =
+proc get_telemetry(h: int): (array[11, float64], array[23, int32]) {.exportpy.} =
   let s = sims[h]
   var calotIntact, calotTotal, bedIntact, bedTotal, ductClips, arteryClips: int32
   for f in s.fibers:
@@ -988,13 +1046,14 @@ proc get_telemetry(h: int): (array[9, float64], array[20, int32]) {.exportpy.} =
   let cbdInj = ord(s.cbdInjured).int32
   let leftGbGrasp = ord(s.inst[0].grasp.active and s.inst[0].grasp.organId == int32(orgGallbladder)).int32
   let complete = ord(
-    ductClean == 1 and artClean == 1 and bedIntact == 0 and cbdInj == 0 and
+    ductClean == 1 and artClean == 1 and bedIntact == 0 and cbdInj == 0 and s.thermalInjuries == 0 and
     s.bloodLossMl < 1e-6 and s.bileLeakMl < 1e-6 and extr >= 14.0
   ).int32
   (
     [
       s.simTime, s.bloodLossMl, s.bileLeakMl, s.maxGbStress, retr, extr,
       s.liverPeakStress, s.inst[0].grasp.slipDistMm, norm(s.inst[1].force),
+      s.peakTissueTemp, s.smokeLevel,
     ],
     [
       calotIntact, calotTotal, bedIntact, bedTotal,
@@ -1005,7 +1064,7 @@ proc get_telemetry(h: int): (array[9, float64], array[20, int32]) {.exportpy.} =
       leftGbGrasp, ord(s.inst[1].toolMode).int32,
       ord(calotIntact <= 1 and retr >= 3.0).int32, complete,
       s.inst[0].grasp.slipEvents.int32, s.toolCollisions.int32, s.dissectSpreadBreaks.int32,
-      s.anatomyVariant,
+      s.anatomyVariant, s.fem.brokenTets, s.fem.thermalAblatedTets, s.thermalInjuries.int32,
     ],
   )
 
@@ -1133,10 +1192,10 @@ proc renderCholeFrame(s: CholeSim, cam: CamParams, warpDepthSeg = false) =
   for dr in s.droplets:
     if dr.kind == dkBlood:
       s.fb.drawSphere(cam, dr.pos, 0.0011, bloodMat, SegBlood, minPixelRadius = 1.0)
-    else:
+    elif dr.kind == dkBile:
       s.fb.drawSphere(cam, dr.pos, 0.0011, bileMat, SegBileEnteric, minPixelRadius = 1.0)
 
-  # 6. Articulated 3-capsule bimanual instruments (brushed steel + serrated jaws + warm tissue bounce)
+  # 6. Articulated 3-capsule bimanual instruments (brushed steel + serrated jaws + monopolar L-hook)
   for a in 0..1:
     template d: Instrument = s.inst[a]
     let (tbCollar, tbJaw, tVar) =
@@ -1146,9 +1205,13 @@ proc renderCholeFrame(s: CholeSim, cam: CamParams, warpDepthSeg = false) =
         of tmDissector: (rgb(242, 178, 48), rgb(224, 208, 178), 1)
         of tmClipApplier: (rgb(44, 212, 236), rgb(210, 236, 248), 2)
         of tmScissors: (rgb(238, 68, 138), rgb(236, 238, 246), 3)
+        of tmHookCautery: (rgb(255, 148, 32), rgb(228, 214, 186), 2)
     let (collarCol, jawCol) = ap.styleToolColors(tbCollar, tbJaw, tVar)
     let segId = if a == 0: SegToolLeft else: SegToolRight
-    s.fb.drawInstrument(cam, d.lastGeom, collarCol, jawCol, segId, warmEnv = true)
+    if a == 1 and d.toolMode == tmHookCautery:
+      s.fb.drawDiathermyHook(cam, d.lastGeom, collarCol, jawCol, segId, energized = s.cauteryActive, warmEnv = true)
+    else:
+      s.fb.drawInstrument(cam, d.lastGeom, collarCol, jawCol, segId, warmEnv = true)
     if a == 1 and d.toolMode == tmClipApplier and d.jawAngle > 0.35:
       s.fb.drawCapsule(cam, d.lastGeom.uTip, d.lastGeom.lTip, 0.00055, clipOkMat, SegFastener, minPixelRadius = 0.8)
 
@@ -1161,7 +1224,11 @@ proc renderCholeFrame(s: CholeSim, cam: CamParams, warpDepthSeg = false) =
     isFattyWindow = ap.isClinical(),
     segId = SegFiber,
   )
-  s.fb.applyOptics(cam, s.optics, warmCavity = true, warpDepthSeg = warpDepthSeg)
+  for dr in s.droplets:
+    if dr.kind == dkSmoke:
+      let a = float32(clamp(0.42 * (1.0 - dr.age * 0.5), 0.04, 0.42))
+      s.fb.drawAlphaSphere(cam, dr.pos, 0.0028 + 0.0035 * dr.age, rgb(212, 218, 226), a, SegSmoke)
+  s.fb.applyOptics(cam, s.optics, smokeHazeBoost = float32(clamp(s.smokeLevel * 0.38, 0.0, 0.36)), warmCavity = true, warpDepthSeg = warpDepthSeg)
 
 proc render_camera(
   h: int, ex, ey, ez, tx, ty, tz, ux, uy, uz, fovDeg: float64,

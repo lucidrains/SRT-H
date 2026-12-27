@@ -22,6 +22,7 @@ from SRT_H.envs import (
     CholecystectomyEnv,
     TOOL_CLIP_APPLIER,
     TOOL_DISSECTOR,
+    TOOL_HOOK_CAUTERY,
     TOOL_SCISSORS,
     collect_chole_demo,
     make_env,
@@ -141,7 +142,7 @@ def test_4_determinism_speed_and_hierarchical_srt_integration():
 
     srt = build_srt_policy(
         hierarchical = True,
-        dim_joint = 68,
+        dim_joint = env.joint_dim,
         dim_tactile = 18,
         action_norm_stats = ds.action_norm_stats,
         task_commands = CHOLE_PHASES,
@@ -260,3 +261,65 @@ def test_5_articulated_jaw_mechanics_and_contact_physics():
         if np.linalg.norm(f0) > 0.1 and np.linalg.norm(f1) > 0.1 and float(np.dot(f0, f1)) < 0.0:
             had_opposing = True
     assert info_c['telemetry']['tool_collisions'] >= 1 and had_opposing
+
+
+def test_6_volumetric_thermal_ablation_fracture_and_hook_cautery():
+    """Verify monopolar L-hook volumetric FEM heating, ablation (GB bile / liver blood),
+    lateral thermal CBD spread, electrocautery smoke, and mechanical tet stretch fracture."""
+    env = CholecystectomyEnv(randomize_scale = 0.0, max_steps = 200)
+    env.reset(seed = 0)
+    sim = env.sim
+    q_l, q_r = env._inst_quat[0].copy(), env._inst_quat[1].copy()
+    tip_off = quat_rotate(q_r, np.array([0.0, 0.0, 0.013]))
+
+    # 1. Gallbladder dwell -> volumetric tet vaporization + bile leak + smoke + visual eschar
+    verts, vorg, _, _ = sim.tissue_mesh()
+    gb_front = verts[vorg == 1][np.argmin(verts[vorg == 1, 1])].copy()
+    img_before = env.render()
+    sim.set_instrument_instant(1, gb_front - tip_off, q_r, 0.0, TOOL_HOOK_CAUTERY)
+    for _ in range(45):
+        sim.set_instrument_target(1, gb_front - tip_off, q_r, 0.0, TOOL_HOOK_CAUTERY)
+        sim.step(1)
+    tel_gb = sim.telemetry()
+    assert tel_gb['peak_tissue_temp'] > 120.0 and tel_gb['smoke_level'] > 0.2
+    assert tel_gb['thermal_ablated_tets'] >= 1 and tel_gb['broken_tets'] >= 1
+    assert tel_gb['bile_leak_ml'] > 0.1 and tel_gb['thermal_injuries'] >= 1
+    assert not np.array_equal(img_before, env.render())
+
+    # 2. Liver dwell -> parenchymal ablation + bleeding
+    env.reset(seed = 0)
+    verts, vorg, _, _ = sim.tissue_mesh()
+    lv_cand = verts[(vorg == 0) & (verts[:, 0] < -0.005)]
+    lv_front = lv_cand[np.argmin(lv_cand[:, 1])].copy()
+    sim.set_instrument_instant(1, lv_front - tip_off, q_r, 0.0, TOOL_HOOK_CAUTERY)
+    for _ in range(45):
+        sim.set_instrument_target(1, lv_front - tip_off, q_r, 0.0, TOOL_HOOK_CAUTERY)
+        sim.step(1)
+    tel_lv = sim.telemetry()
+    assert tel_lv['thermal_ablated_tets'] >= 1 and tel_lv['blood_loss_ml'] > 0.1 and tel_lv['thermal_injuries'] >= 1
+
+    # 3. Lateral thermal CBD spread without direct mechanical contact
+    env.reset(seed = 0)
+    near_cbd = sim.vessel_state(0)['pos'][7] + np.array([0.0, -0.0042, 0.0])
+    sim.set_instrument_instant(1, near_cbd - tip_off, q_r, 0.0, TOOL_HOOK_CAUTERY)
+    for _ in range(5):
+        sim.set_instrument_target(1, near_cbd - tip_off, q_r, 0.0, TOOL_HOOK_CAUTERY)
+        sim.step(1)
+    tel_cbd = sim.telemetry()
+    assert tel_cbd['cbd_injured'] and tel_cbd['thermal_injuries'] >= 1
+
+    # 4. Mechanical volumetric tet fracture under excessive traction
+    env.reset(seed = 0)
+    gb_com, gb_neck = sim.gb_com_and_neck()
+    gp = 0.55 * gb_neck + 0.45 * gb_com
+    l_bite = quat_rotate(q_l, np.array([0.0, 0.0, 0.0085]))
+    sim.set_instrument_instant(0, gp - l_bite, q_l, 1.0, 0)
+    sim.step(3)
+    sim.set_instrument_target(0, gp - l_bite, q_l, 0.0, 0)
+    sim.step(6)
+    sim._core.set_params(sim._handle, 1.0 / 60.0, 12, 2, 0.0, 0.0, -2.5, 40.0)
+    for k in range(40):
+        sim.set_instrument_target(0, gp - l_bite + np.array([0.04, -0.05, 0.05]) * (k / 40.0), q_l, 0.0, 0)
+        sim.step(1)
+    tel_frac = sim.telemetry()
+    assert tel_frac['broken_tets'] >= 1 and tel_frac['thermal_ablated_tets'] == 0 and tel_frac['tissue_tears'] >= 1

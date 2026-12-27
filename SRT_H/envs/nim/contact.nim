@@ -98,6 +98,9 @@ func profileScissors*(jawLen = 0.013, shaftLen = 0.085): JawProfile =
 func profileCautery*(jawLen = 0.013, shaftLen = 0.085): JawProfile =
   makeProfile(jawLen, shaftLen, 0.0024, 0.00090, 0.0021, 0.00095, 0.02, 0.43, 0.55, 0.40, 6.5, 0.40, 0.0015, jawLen + 0.0008)
 
+func profileHookCautery*(jawLen = 0.013, shaftLen = 0.085): JawProfile =
+  makeProfile(jawLen, shaftLen, 0.0024, 0.00070, 0.0014, 0.00035, 0.01, 0.03, 0.35, 0.25, 5.0, 0.20, 0.0012, jawLen + 0.0012)
+
 func profileEndoloop*(jawLen = 0.013, shaftLen = 0.085): JawProfile =
   makeProfile(jawLen, shaftLen, 0.0024, 0.00090, 0.0038, 0.00105, 0.02, 0.44, 0.45, 0.35, 10.0, 0.45, 0.0015, jawLen + 0.0025)
 

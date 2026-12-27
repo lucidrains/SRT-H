@@ -13,6 +13,7 @@ from SRT_H.envs.cholecystectomy.engine import (
     CholeSim,
     TOOL_CLIP_APPLIER,
     TOOL_DISSECTOR,
+    TOOL_HOOK_CAUTERY,
     TOOL_SCISSORS,
     VALID_CHOLE_VARIANTS,
 )
@@ -78,7 +79,7 @@ PHASE_TO_RIGHT_TOOL: dict[int, int] = {
     2: TOOL_CLIP_APPLIER, 3: TOOL_CLIP_APPLIER, 4: TOOL_CLIP_APPLIER,
     5: TOOL_SCISSORS,
     6: TOOL_CLIP_APPLIER, 7: TOOL_CLIP_APPLIER, 8: TOOL_CLIP_APPLIER,
-    9: TOOL_SCISSORS, 10: TOOL_SCISSORS, 11: TOOL_SCISSORS,
+    9: TOOL_SCISSORS, 10: TOOL_HOOK_CAUTERY, 11: TOOL_HOOK_CAUTERY,
 }
 
 # Anatomical abdominal trocar RCM port locations (m) and nominal insertion axes
@@ -142,9 +143,9 @@ class CholecystectomyEnv(gym.Env):
         self.rng = np.random.default_rng(0)
 
         self.proprio_base_dim = 20
-        self.num_right_tools = 3
-        self.privileged_state_slice = slice(24, None)
-        self.joint_dim = self.proprio_base_dim + self.num_right_tools if obs_mode == 'pixels' else 68
+        self.num_right_tools = 4
+        self.privileged_state_slice = slice(25, None)
+        self.joint_dim = self.proprio_base_dim + self.num_right_tools if obs_mode == 'pixels' else 69
         self.tactile_dim = 18
         self.action_space = spaces.Box(-1.0, 1.0, shape = (20,), dtype = np.float32)
         self.observation_space = build_obs_space(
@@ -236,8 +237,8 @@ class CholecystectomyEnv(gym.Env):
     def _get_obs(self, d0: dict | None = None, d1: dict | None = None, tel: dict | None = None) -> dict[str, np.ndarray]:
         d0 = self.sim.instrument_state(0) if d0 is None else d0
         d1 = self.sim.instrument_state(1) if d1 is None else d1
-        tool_oh = np.zeros(3, dtype = np.float64)
-        tool_oh[min(2, max(0, self._right_tool))] = 1.0
+        tool_oh = np.zeros(self.num_right_tools, dtype = np.float64)
+        tool_oh[min(self.num_right_tools - 1, max(0, self._right_tool))] = 1.0
 
         if self.obs_mode == 'pixels':
             joint = build_proprio_joint(
@@ -340,7 +341,7 @@ class CholecystectomyEnv(gym.Env):
         obs = self._get_obs(d0, d1, tel)
 
         is_success = bool(tel['procedure_complete'])
-        reward = 10.0 * float(is_success) - 2.0 * float(tel['cbd_injured']) - 0.5 * tel['blood_loss_ml'] - 0.3 * tel['bile_leak_ml'] - 0.2 * tel['tissue_tears']
+        reward = 10.0 * float(is_success) - 2.0 * float(tel['cbd_injured']) - 0.5 * tel['blood_loss_ml'] - 0.3 * tel['bile_leak_ml'] - 0.2 * tel['tissue_tears'] - 0.5 * tel['thermal_injuries']
         info: dict[str, Any] = {
             'is_success': is_success,
             'telemetry': tel,

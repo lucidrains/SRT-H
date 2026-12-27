@@ -4,6 +4,13 @@
 
 Implementation of the model architecture for [SRT-H](https://h-surgical-robot-transformer.github.io/) out of Stanford / Johns Hopkins
 
+With `has_value_expert = True`, continuous advantage quantile conditioning and test-time [QGF](https://arxiv.org/abs/2606.11087) take two lines:
+
+```python
+loss = act(state_tokens = states, joint_state = joint, actions = actions, returns = returns)
+sampled = act(state_tokens = states, joint_state = joint, advantage_quantiles = 0.9, cond_scale = 1.5, qgf_scale = 0.05)
+```
+
 ## FlowDAgger UI
 
 ```bash
@@ -66,6 +73,11 @@ $ python -m SRT_H.envs.ventral_hernia.eval_srt --obs_mode pixels --image_size 22
 
 <img src="./assets/sim2real_clinical_showcase.png" width="845px"></img>
 <a href="./assets/living_physiology_demo.mp4"><img src="./assets/living_physiology_demo.webp" width="845px"></img></a>
+
+### Volumetric FEM Thermal Ablation, Fracture & Monopolar L-Hook
+
+<img src="./assets/thermal_cautery_showcase.png" width="845px"></img>
+<a href="./assets/thermal_cautery_demo.mp4"><img src="./assets/thermal_cautery_demo.webp" width="420px"></img></a>
 
 ## Sparse-Reward Suturing (SGS + MuJoCo Warp)
 
@@ -191,5 +203,26 @@ Bimanual knot tying learned from pure binary topological reward (Alexander polyn
     archivePrefix = {arXiv},
     primaryClass = {cs.RO},
     url     = {https://arxiv.org/abs/2610.12465},
+}
+```
+
+```bibtex
+@misc{physicalintelligence2026pi1,
+    title   = {$\pi_1$: Action-native pre-training for long-horizon reasoning and dexterous control},
+    author  = {Physical Intelligence},
+    year    = {2026},
+    url     = {https://www.pi.website/blog/pi1},
+}
+```
+
+```bibtex
+@misc{zhou2026qgf,
+    title   = {Test-Time Gradient Guidance of Flow Policies in Reinforcement Learning},
+    author  = {Zhiyuan Zhou and Andy Peng and Charles Xu and Qiyang Li and Jost Tobias Springenberg and Kevin Frans and Sergey Levine},
+    year    = {2026},
+    eprint  = {2606.11087},
+    archivePrefix = {arXiv},
+    primaryClass = {cs.LG},
+    url     = {https://arxiv.org/abs/2606.11087},
 }
 ```

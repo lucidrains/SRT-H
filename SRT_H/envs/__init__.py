@@ -37,6 +37,7 @@ from SRT_H.envs.cholecystectomy import (
     PHASE_TO_RIGHT_TOOL,
     TOOL_CLIP_APPLIER,
     TOOL_DISSECTOR,
+    TOOL_HOOK_CAUTERY,
     TOOL_NAMES,
     TOOL_SCISSORS,
     VALID_CHOLE_VARIANTS,

@@ -12,10 +12,12 @@ from SRT_H.envs.common import CameraSpec, quat_normalize, render_nim_camera, ren
 TOOL_DISSECTOR = 0
 TOOL_CLIP_APPLIER = 1
 TOOL_SCISSORS = 2
+TOOL_HOOK_CAUTERY = 3
 TOOL_NAMES = {
     TOOL_DISSECTOR: 'Maryland Dissector',
     TOOL_CLIP_APPLIER: 'Clip Applier',
     TOOL_SCISSORS: 'Metzenbaum Scissors',
+    TOOL_HOOK_CAUTERY: 'Monopolar L-Hook',
 }
 
 CHOLE_VARIANT_CLASSIC = 0
@@ -210,6 +212,8 @@ class CholeSim:
             'liver_peak_stress': float(out_f[6]),
             'grasp_slip_mm': float(out_f[7]),
             'right_contact_force': float(out_f[8]),
+            'peak_tissue_temp': float(out_f[9]),
+            'smoke_level': float(out_f[10]),
             'calot_fibers_intact': int(out_i[0]),
             'calot_fibers_total': int(out_i[1]),
             'bed_fibers_intact': int(out_i[2]),
@@ -230,6 +234,9 @@ class CholeSim:
             'tool_collisions': int(out_i[17]),
             'dissect_spread_breaks': int(out_i[18]),
             'anatomy_variant': CHOLE_VARIANT_NAMES.get(int(out_i[19]), 'classic'),
+            'broken_tets': int(out_i[20]),
+            'thermal_ablated_tets': int(out_i[21]),
+            'thermal_injuries': int(out_i[22]),
         }
 
     def render_camera(self, cam: CameraSpec, *, include_depth: bool = False, include_seg: bool = False) -> np.ndarray | dict[str, np.ndarray]:

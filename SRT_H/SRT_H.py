@@ -1,5 +1,6 @@
 from __future__ import annotations
 from collections import namedtuple
+from contextlib import nullcontext
 
 import torch
 import torch.nn.functional as F
@@ -18,8 +19,15 @@ from bidirectional_cross_attention import BidirectionalCrossAttentionTransformer
 
 from rectified_flow_pytorch.nano_flow import NanoFlow
 
-from torch_einops_utils import masked_mean
+from torch_einops_utils import masked_mean, temp_eval
 from torch_einops_utils.shape import shape, size
+
+from SRT_H.value_expert import (
+    AdvantageConditioner,
+    ValueQExpert,
+    ValueReturn,
+    project_guidance,
+)
 
 import numpy as np
 from autofaiss import build_index
@@ -296,11 +304,15 @@ class DETRActionDecoder(Module):
     def sample(
         self,
         encoded,
-        mask
+        mask,
+        action_cond = None
     ):
         batch = size(encoded, '[b] ...')
 
         decoder_input = repeat(self.action_queries, 'na d -> b na d', b = batch)
+
+        if exists(action_cond):
+            decoder_input = decoder_input + action_cond
 
         decoded = self.decoder(decoder_input, context = encoded, context_mask = mask)
 
@@ -313,9 +325,10 @@ class DETRActionDecoder(Module):
         actions,
         *,
         mask,
+        action_cond = None,
         loss_reduction = 'mean'
     ):
-        pred_actions = self.sample(encoded, mask)
+        pred_actions = self.sample(encoded, mask, action_cond = action_cond)
 
         if isinstance(self.action_loss_fn, Module):
             self.action_loss_fn.reduction = loss_reduction
@@ -341,9 +354,13 @@ class WrappedDecoder(Module):
         self,
         x,
         *args,
+        action_cond = None,
         **kwargs
     ):
         x = self.proj_in(x)
+
+        if exists(action_cond):
+            x = x + action_cond
 
         x = self.model(x, *args, **kwargs)
 
@@ -398,6 +415,16 @@ class FlowActionDecoder(Module):
 
         self.steering_net = steering_net
 
+    def _predict_vel(self, state, t, encoded, mask, action_cond = None, eps = 1e-5):
+        time_kwarg_name = self.flow_wrapper.times_cond_kwarg
+        time_kwarg = {time_kwarg_name: t} if exists(time_kwarg_name) else dict()
+        return self.flow_wrapper.predict_flow(
+            state, t, eps = eps,
+            context = encoded, context_mask = mask, action_cond = action_cond,
+            **time_kwarg
+        )
+
+    @torch.no_grad()
     def sample(
         self,
         encoded,
@@ -405,13 +432,54 @@ class FlowActionDecoder(Module):
         noise = None,
         steps = 16,
         return_noise = False,
-        use_steering = True
+        use_steering = True,
+        action_cond = None,
+        uncond_encoded = None,
+        uncond_mask = None,
+        uncond_action_cond = None,
+        cond_scale = 0.,
+        remove_parallel_component = True,
+        keep_parallel_frac = 0.,
+        q_grad_fn = None,
+        qgf_scale = 0.,
+        eps = 1e-5
     ):
+        assert 1 <= steps <= self.flow_wrapper.max_timesteps
+
         if not exists(noise) and use_steering and exists(self.steering_net):
             noise = self.steering_net(encoded, mask = mask)
 
         batch_size = size(encoded, '[b] ...')
-        return self.flow_wrapper.sample(batch_size = batch_size, noise = noise, steps = steps, return_noise = return_noise, context = encoded, context_mask = mask)
+        device, dtype = encoded.device, encoded.dtype
+
+        init = default(noise, torch.randn((batch_size, *self.flow_wrapper.data_shape), device = device, dtype = dtype))
+        state = init
+        times = torch.linspace(0., 1., steps + 1, device = device, dtype = state.dtype)[:-1]
+        delta = 1. / steps
+
+        use_cfg = cond_scale > 0. and exists(uncond_encoded)
+        use_qgf = qgf_scale > 0. and exists(q_grad_fn)
+
+        for t in times:
+            t_exp = t.expand(batch_size)
+            vel = self._predict_vel(state, t_exp, encoded, mask, action_cond = action_cond, eps = eps)
+
+            if use_cfg:
+                uncond_vel = self._predict_vel(state, t_exp, uncond_encoded, uncond_mask, action_cond = uncond_action_cond, eps = eps)
+                update = vel - uncond_vel
+
+                if remove_parallel_component:
+                    update = project_guidance(update, vel, keep_parallel_frac = keep_parallel_frac)
+
+                vel = vel + cond_scale * update
+
+            if use_qgf:
+                vel = vel + qgf_scale * q_grad_fn(state + (1. - t) * vel)
+
+            state = state + delta * vel.detach()
+
+        out = self.flow_wrapper.unnormalize_data_fn(state)
+        return (out, init) if return_noise else out
 
     def _integrate_forward(
         self,
@@ -419,18 +487,16 @@ class FlowActionDecoder(Module):
         mask,
         noise,
         steps = 16,
+        action_cond = None,
         eps = 1e-5
     ):
         batch_size, device = size(encoded, '[b] ...'), encoded.device
-        times = torch.linspace(0., 1., steps + 1, device = device)[:-1]
+        times = torch.linspace(0., 1., steps + 1, device = device, dtype = noise.dtype)[:-1]
         delta = 1. / steps
         state = noise
-        time_kwarg_name = self.flow_wrapper.times_cond_kwarg
 
         for t in times:
-            t_exp = t.expand(batch_size)
-            time_kwarg = {time_kwarg_name: t_exp} if exists(time_kwarg_name) else dict()
-            vel = self.flow_wrapper.predict_flow(state, t_exp, eps = eps, context = encoded, context_mask = mask, **time_kwarg)
+            vel = self._predict_vel(state, t.expand(batch_size), encoded, mask, action_cond = action_cond, eps = eps)
             state = state + delta * vel
 
         return self.flow_wrapper.unnormalize_data_fn(state)
@@ -444,7 +510,8 @@ class FlowActionDecoder(Module):
         reverse_fixed_point_steps = 5,
         refine_steps = 0,
         refine_lr = 5e-2,
-        prior_weight = 1e-3
+        prior_weight = 1e-3,
+        action_cond = None
     ):
         # reverse flow ode - action at t=1 back to noise at t=0
 
@@ -458,7 +525,8 @@ class FlowActionDecoder(Module):
             steps = steps,
             reverse_fixed_point_steps = reverse_fixed_point_steps,
             context = encoded,
-            context_mask = mask
+            context_mask = mask,
+            action_cond = action_cond
         )
 
         if refine_steps <= 0:
@@ -468,12 +536,13 @@ class FlowActionDecoder(Module):
 
         enc_det = encoded.detach()
         act_det = actions.detach()
+        cond_det = action_cond.detach() if exists(action_cond) else None
         w = latents.detach().clone().requires_grad_(True)
 
         with torch.enable_grad():
             opt = torch.optim.Adam([w], lr = refine_lr)
             for _ in range(refine_steps):
-                pred = self._integrate_forward(enc_det, mask, w, steps = steps)
+                pred = self._integrate_forward(enc_det, mask, w, steps = steps, action_cond = cond_det)
                 loss = F.mse_loss(pred, act_det) + prior_weight * w.pow(2).mean()
                 grad, = torch.autograd.grad(loss, w)
                 w.grad = grad
@@ -490,12 +559,18 @@ class FlowActionDecoder(Module):
         noise_targets = None,
         steps = 16,
         reverse_fixed_point_steps = 5,
-        prior_weight = 0.
+        prior_weight = 0.,
+        action_cond = None
     ):
         assert exists(self.steering_net), '`steering_net` must be passed in to compute `steering_loss`'
         assert exists(actions) ^ exists(noise_targets), 'pass either `actions` or pre-inverted `noise_targets`'
 
-        targets = noise_targets if exists(noise_targets) else self.action_to_noise_latents(encoded, actions, mask, steps = steps, reverse_fixed_point_steps = reverse_fixed_point_steps)
+        targets = noise_targets if exists(noise_targets) else self.action_to_noise_latents(
+            encoded, actions, mask,
+            steps = steps,
+            reverse_fixed_point_steps = reverse_fixed_point_steps,
+            action_cond = action_cond
+        )
 
         pred = self.steering_net(encoded.detach(), mask = mask)
         loss = F.mse_loss(pred, targets.detach())
@@ -511,13 +586,28 @@ class FlowActionDecoder(Module):
         actions,
         *,
         mask,
+        action_cond = None,
+        noise = None,
+        times = None,
         loss_reduction = 'mean'
     ):
-        return self.flow_wrapper(actions, context = encoded, context_mask = mask, loss_reduction = loss_reduction)
+        if not exists(times) and actions.dtype != torch.float32:
+            times = torch.rand(size(actions, '[b] ...'), device = actions.device, dtype = actions.dtype)
+
+        return self.flow_wrapper(
+            actions,
+            noise = noise,
+            times = times,
+            context = encoded,
+            context_mask = mask,
+            action_cond = action_cond,
+            loss_reduction = loss_reduction
+        )
 
 # ACT - Action Chunking Transformer - Zhou et al.
 
 Losses = namedtuple('Losses', ('action_recon',))
+ValueLosses = namedtuple('ValueLosses', ('action_recon', 'value', 'q'))
 
 class ACT(Module):
     def __init__(
@@ -553,6 +643,14 @@ class ACT(Module):
         use_freq_aware_fm = False,
         freq_aware_fm_freq_coeff_cutoff = None, # M in the paper
         freq_aware_fm_weight_vel = 1.,
+        advantage_cond = False,
+        advantage_dropout_prob = 0.,
+        has_value_expert = False,
+        dim_value_expert = None,
+        value_expert: ValueQExpert | None = None,
+        value_expert_depth = None,
+        value_expert_kwargs: dict = dict(),
+        value_loss_weight = 1.,
         **kwargs
     ):
         super().__init__()
@@ -569,6 +667,12 @@ class ACT(Module):
 
         if use_freq_aware_fm:
             freq_aware_fm_loss = freq_aware_fm_loss_fn(action_chunk_len, weight_vel = freq_aware_fm_weight_vel)
+            omega = torch.arange(decoder_action_chunk_len, dtype = torch.float) * pi / action_chunk_len
+            freq_weight_mean = (1. + freq_aware_fm_weight_vel * (omega ** 2)).mean()
+        else:
+            freq_weight_mean = tensor(1.)
+
+        self.register_buffer('freq_loss_weight_mean', freq_weight_mean, persistent = False)
 
         # style vector dimension related
 
@@ -695,19 +799,67 @@ class ACT(Module):
         self.action_norm_eps = action_norm_eps
         self.register_buffer('action_norm_stats', action_norm_stats)
 
-    def _to_decoder_actions(self, actions):
+        # advantage conditioning and value / q expert
+
+        self.value_loss_weight = value_loss_weight
+
+        if exists(value_expert):
+            assert value_expert.dim_context == dim, f'expected `value_expert.dim_context` ({value_expert.dim_context}) to match `dim` ({dim})'
+            assert value_expert.dim_action == dim_action, f'expected `value_expert.dim_action` ({value_expert.dim_action}) to match `dim_action` ({dim_action})'
+            assert not exists(value_expert.dim_joint_state) or value_expert.dim_joint_state == dim_joint_state, f'expected `value_expert.dim_joint_state` ({value_expert.dim_joint_state}) to match `dim_joint_state` ({dim_joint_state})'
+            self.value_expert = value_expert
+        elif has_value_expert:
+            ve_defaults = dict(
+                dim = default(dim_value_expert, dim),
+                dim_action = dim_action,
+                dim_context = dim,
+                dim_joint_state = dim_joint_state,
+                depth = default(value_expert_depth, decoder_depth),
+                heads = heads,
+                dim_head = dim_head,
+            )
+            self.value_expert = ValueQExpert(**{**ve_defaults, **value_expert_kwargs})
+        else:
+            self.value_expert = None
+
+        self.advantage_conditioner = AdvantageConditioner(
+            dim = dim,
+            dropout_prob = advantage_dropout_prob
+        ) if (advantage_cond or exists(self.value_expert)) else None
+
+        self.register_buffer('zero', tensor(0.), persistent = False)
+
+    @property
+    def has_value_expert(self) -> bool:
+        return exists(self.value_expert)
+
+    @property
+    def can_advantage_cond(self) -> bool:
+        return exists(self.advantage_conditioner)
+
+    def _normalize_actions(self, actions):
         if exists(self.action_norm_stats):
             action_mean, action_std = self.action_norm_stats
             actions = (actions - action_mean) / action_std.clamp(min = self.action_norm_eps)
+
+        return actions
+
+    def _to_decoder_actions(self, actions):
+        actions = self._normalize_actions(actions)
 
         if self.use_freq_aware_fm:
             actions = freq_aware_fm_forward_transform(actions, self.freq_aware_fm_freq_coeff_cutoff)
 
         return actions
 
-    def _from_decoder_actions(self, actions):
+    def _from_decoder_to_value_actions(self, actions):
         if self.use_freq_aware_fm:
             actions = freq_aware_fm_inverse_transform(actions, self.action_chunk_len)
+
+        return actions
+
+    def _from_decoder_actions(self, actions):
+        actions = self._from_decoder_to_value_actions(actions)
 
         if exists(self.action_norm_stats):
             action_mean, action_std = self.action_norm_stats
@@ -727,7 +879,7 @@ class ACT(Module):
         ).to(device)
         return self.decoder_wrapper.steering_net
 
-    def encode(
+    def _encode_inputs(
         self,
         *,
         joint_state,                 # (b d)
@@ -735,11 +887,8 @@ class ACT(Module):
         state_tokens = None,         # (b n d)
         tactile_input = None,        # (b nt dt)
         tactile_tokens = None,       # (b nt d)
-        style_vector = None,         # (d) | (b d)
         lang_condition = None,       # (b d)
-        feedback: list[str] | None = None,
-        num_candidates = 1,
-        randn_style = False
+        feedback: list[str] | None = None
     ):
         # take care of video -> image tokens
 
@@ -797,18 +946,29 @@ class ACT(Module):
 
             state_tokens = state_tokens * (scale + 1.) + offset
 
-        batch, device = size(state_tokens, '[b] ...'), state_tokens.device
-
         # joint token
 
-        joint_tokens = self.joint_to_token(joint_state)
-        joint_tokens = rearrange(joint_tokens, 'b d -> b 1 d')
+        joint_tokens = rearrange(self.joint_to_token(joint_state), 'b d -> b 1 d')
+
+        return state_tokens, joint_tokens, state_mask
+
+    def _encode_from_tokens(
+        self,
+        state_tokens,
+        joint_tokens,
+        state_mask,
+        *,
+        style_vector = None,
+        num_candidates = 1,
+        randn_style = False
+    ):
+        batch, device = size(state_tokens, '[b] ...'), state_tokens.device
 
         # handle style vector and explorative modeling (XM)
 
         if not exists(style_vector):
             randn_or_zeros = torch.randn if randn_style else torch.zeros
-            style_vector = randn_or_zeros((batch * num_candidates, self.dim_style_vector), device = device)
+            style_vector = randn_or_zeros((batch * num_candidates, self.dim_style_vector), device = device, dtype = state_tokens.dtype)
         elif style_vector.ndim == 1:
             style_vector = repeat(style_vector, 'd -> b d', b = batch)
 
@@ -831,6 +991,65 @@ class ACT(Module):
 
         return self.encoder(encoder_input, mask = mask), mask
 
+    def encode(
+        self,
+        *,
+        joint_state,                 # (b d)
+        video = None,                # (b c t h w)
+        state_tokens = None,         # (b n d)
+        tactile_input = None,        # (b nt dt)
+        tactile_tokens = None,       # (b nt d)
+        style_vector = None,         # (d) | (b d)
+        lang_condition = None,       # (b d)
+        feedback: list[str] | None = None,
+        num_candidates = 1,
+        randn_style = False
+    ):
+        state_tokens, joint_tokens, state_mask = self._encode_inputs(
+            joint_state = joint_state,
+            video = video,
+            state_tokens = state_tokens,
+            tactile_input = tactile_input,
+            tactile_tokens = tactile_tokens,
+            lang_condition = lang_condition,
+            feedback = feedback
+        )
+        return self._encode_from_tokens(
+            state_tokens, joint_tokens, state_mask,
+            style_vector = style_vector,
+            num_candidates = num_candidates,
+            randn_style = randn_style
+        )
+
+    def forward_value_expert(
+        self,
+        *,
+        joint_state,
+        actions = None,
+        encoded = None,
+        mask = None,
+        compute_v = True,
+        compute_q = True,
+        detach_context = False,
+        **obs_kwargs
+    ) -> ValueReturn:
+        assert self.has_value_expert, '`has_value_expert` must be set to True on `ACT`'
+
+        if not exists(encoded):
+            encoded, mask = self.encode(joint_state = joint_state, **obs_kwargs)
+
+        norm_actions = self._normalize_actions(actions) if exists(actions) else None
+
+        return self.value_expert(
+            encoded,
+            context_mask = mask,
+            joint_state = joint_state,
+            actions = norm_actions,
+            compute_v = compute_v,
+            compute_q = compute_q,
+            detach_context = detach_context
+        )
+
     @torch.no_grad()
     def action_to_noise_latents(
         self,
@@ -844,12 +1063,17 @@ class ACT(Module):
         return_recon = False,
         encoded = None,
         mask = None,
+        advantage_quantiles = None,
         **obs_kwargs
     ):
         assert isinstance(self.decoder_wrapper, FlowActionDecoder), '`action_to_noise_latents` requires `flow_policy = True`'
 
         if not exists(encoded):
             encoded, mask = self.encode(**obs_kwargs)
+
+        action_cond = None
+        if exists(self.advantage_conditioner):
+            encoded, mask, action_cond, _ = self.advantage_conditioner.condition(encoded, mask, advantage_quantiles)
 
         decoder_actions = self._to_decoder_actions(actions)
         latents = self.decoder_wrapper.action_to_noise_latents(
@@ -860,13 +1084,14 @@ class ACT(Module):
             reverse_fixed_point_steps = reverse_fixed_point_steps,
             refine_steps = refine_steps,
             refine_lr = refine_lr,
-            prior_weight = prior_weight
+            prior_weight = prior_weight,
+            action_cond = action_cond
         )
 
         if not return_recon:
             return latents
 
-        recon = self._from_decoder_actions(self.decoder_wrapper.sample(encoded, mask, noise = latents, steps = steps))
+        recon = self._from_decoder_actions(self.decoder_wrapper.sample(encoded, mask, noise = latents, steps = steps, action_cond = action_cond))
         return latents, recon
 
     def steering_loss(
@@ -879,6 +1104,7 @@ class ACT(Module):
         prior_weight = 0.,
         encoded = None,
         mask = None,
+        advantage_quantiles = None,
         **obs_kwargs
     ):
         assert isinstance(self.decoder_wrapper, FlowActionDecoder), '`steering_loss` requires `flow_policy = True`'
@@ -886,6 +1112,11 @@ class ACT(Module):
         if not exists(encoded):
             with torch.no_grad():
                 encoded, mask = self.encode(**obs_kwargs)
+
+        action_cond = None
+        if exists(self.advantage_conditioner):
+            with torch.no_grad():
+                encoded, mask, action_cond, _ = self.advantage_conditioner.condition(encoded, mask, advantage_quantiles)
 
         if exists(actions):
             actions = self._to_decoder_actions(actions)
@@ -897,13 +1128,98 @@ class ACT(Module):
             noise_targets = noise_targets,
             steps = steps,
             reverse_fixed_point_steps = reverse_fixed_point_steps,
-            prior_weight = prior_weight
+            prior_weight = prior_weight,
+            action_cond = action_cond
         )
+
+    def _sample(
+        self,
+        state_tokens,
+        joint_tokens,
+        state_mask,
+        *,
+        joint_state,
+        style_vector = None,
+        advantage_quantiles = None,
+        noise = None,
+        return_noise = False,
+        flow_steps = 16,
+        use_steering = True,
+        cond_scale = 0.,
+        remove_parallel_component = True,
+        keep_parallel_frac = 0.,
+        qgf_scale = 0.
+    ):
+        use_qgf = qgf_scale > 0.
+
+        assert cond_scale >= 0. and qgf_scale >= 0., '`cond_scale` and `qgf_scale` must be non-negative'
+        assert not use_qgf or self.has_value_expert, 'qgf requires `has_value_expert = True`'
+        assert not use_qgf or isinstance(self.decoder_wrapper, FlowActionDecoder), 'qgf requires `flow_policy = True`'
+        assert not (cond_scale > 0. and not self.can_advantage_cond), 'classifier-free guidance requires `advantage_cond = True` or `has_value_expert = True`'
+
+        base_encoded, base_mask = self._encode_from_tokens(
+            state_tokens, joint_tokens, state_mask,
+            style_vector = style_vector,
+            num_candidates = 1,
+            randn_style = False
+        )
+
+        dec_encoded, dec_mask, action_cond = base_encoded, base_mask, None
+        uncond_encoded = uncond_mask = uncond_action_cond = None
+
+        if exists(self.advantage_conditioner):
+            dec_encoded, dec_mask, action_cond, _ = self.advantage_conditioner.condition(base_encoded, base_mask, advantage_quantiles)
+
+            if cond_scale > 0. and self.advantage_conditioner.has_cond(advantage_quantiles):
+                assert isinstance(self.decoder_wrapper, FlowActionDecoder), 'classifier-free guidance requires `flow_policy = True`'
+                uncond_encoded, uncond_mask, uncond_action_cond = self.advantage_conditioner.uncond(base_encoded, base_mask)
+
+        q_grad_fn = None
+        if use_qgf:
+            value_encoded, value_mask = (base_encoded, base_mask) if not exists(style_vector) else self._encode_from_tokens(
+                state_tokens, joint_tokens, state_mask,
+                num_candidates = 1,
+                randn_style = False
+            )
+            unnorm_flow = self.decoder_wrapper.flow_wrapper.unnormalize_data_fn
+            to_value_actions = lambda a: self._from_decoder_to_value_actions(unnorm_flow(a))
+            q_grad_fn = lambda clean: self.value_expert.q_grad(
+                value_encoded, clean,
+                context_mask = value_mask,
+                joint_state = joint_state,
+                action_transform = to_value_actions
+            )
+
+        if isinstance(self.decoder_wrapper, FlowActionDecoder):
+            out = self.decoder_wrapper.sample(
+                dec_encoded,
+                dec_mask,
+                noise = noise,
+                steps = flow_steps,
+                return_noise = return_noise,
+                use_steering = use_steering,
+                action_cond = action_cond,
+                uncond_encoded = uncond_encoded,
+                uncond_mask = uncond_mask,
+                uncond_action_cond = uncond_action_cond,
+                cond_scale = cond_scale,
+                remove_parallel_component = remove_parallel_component,
+                keep_parallel_frac = keep_parallel_frac,
+                q_grad_fn = q_grad_fn,
+                qgf_scale = qgf_scale
+            )
+            sampled_actions, sampled_noise = out if return_noise else (out, None)
+        else:
+            sampled_actions, sampled_noise = self.decoder_wrapper.sample(dec_encoded, dec_mask, action_cond = action_cond), None
+
+        sampled_actions = self._from_decoder_actions(sampled_actions)
+
+        return (sampled_actions, sampled_noise) if return_noise else sampled_actions
 
     def forward(
         self,
         *,
-        joint_state,                 # (d)
+        joint_state,                 # (b d)
         video = None,                # (b c t h w)
         state_tokens = None,         # (b n d)
         tactile_input = None,        # (b nt dt)
@@ -912,67 +1228,209 @@ class ACT(Module):
         style_vector = None,         # (d) | (b d)
         lang_condition = None,       # (b d)
         feedback: list[str] | None = None,
+        advantage_quantiles = None,  # float[b] | float in [0, 1]
+        rewards = None,              # float[b]
+        next_value_probs = None,     # float[b bins]
+        dones = None,                # bool[b]
+        gamma = 0.99,
+        returns = None,              # float[b]
+        return_action_loss = None,
+        return_value_loss = None,
+        return_q_loss = None,
+        knowledge_insulate = False,
         loss_reduction = 'mean',
         return_loss_breakdown = False,
         noise = None,
+        times = None,
         return_noise = False,
         flow_steps = 16,
         use_steering = True,
+        cond_scale = 0.,
+        remove_parallel_component = True,
+        keep_parallel_frac = 0.,
+        qgf_scale = 0.,
         **kwargs
     ):
-        is_training = exists(actions)
-        num_candidates = self.xm_candidates if (is_training and not exists(style_vector)) else 1
-        has_multiple_candidates = num_candidates > 1
+        has_value_targets = exists(rewards) or exists(returns)
+        assert not (has_value_targets and not self.has_value_expert), '`has_value_expert` must be set to True when passing `rewards` or `returns`'
+        assert not (exists(advantage_quantiles) and not self.can_advantage_cond), '`advantage_cond` or `has_value_expert` must be set to True when passing `advantage_quantiles`'
 
-        encoded, mask = self.encode(
+        default_value_loss = self.has_value_expert and has_value_targets
+
+        return_action_loss = default(return_action_loss, exists(actions))
+        return_value_loss = default(return_value_loss, default_value_loss)
+        return_q_loss = default(return_q_loss, default_value_loss and exists(actions))
+        train_value = return_value_loss or return_q_loss
+
+        if train_value:
+            assert self.has_value_expert, '`has_value_expert` must be set to True to compute value or q loss'
+            assert exists(rewards) ^ exists(returns), 'pass either `rewards` (TD) or `returns` (MC) to compute value or q loss'
+
+        is_training = exists(actions) or train_value
+
+        state_tokens, joint_tokens, state_mask = self._encode_inputs(
             joint_state = joint_state,
             video = video,
             state_tokens = state_tokens,
             tactile_input = tactile_input,
             tactile_tokens = tactile_tokens,
-            style_vector = style_vector,
             lang_condition = lang_condition,
-            feedback = feedback,
-            num_candidates = num_candidates,
-            randn_style = is_training
+            feedback = feedback
         )
+        batch = size(state_tokens, '[b] ...')
 
-        # if actions not passed in, assume inference and sample actions, whether from DETR or flow matching
+        # if neither actions nor value targets are passed in, sample actions (with optional advantage CFG and QGF)
 
         if not is_training:
-            if isinstance(self.decoder_wrapper, FlowActionDecoder):
-                out = self.decoder_wrapper.sample(encoded, mask, noise = noise, steps = flow_steps, return_noise = return_noise, use_steering = use_steering)
-                sampled_actions, sampled_noise = out if return_noise else (out, None)
-            else:
-                sampled_actions, sampled_noise = self.decoder_wrapper.sample(encoded, mask), None
+            return self._sample(
+                state_tokens, joint_tokens, state_mask,
+                joint_state = joint_state,
+                style_vector = style_vector,
+                advantage_quantiles = advantage_quantiles,
+                noise = noise,
+                return_noise = return_noise,
+                flow_steps = flow_steps,
+                use_steering = use_steering,
+                cond_scale = cond_scale,
+                remove_parallel_component = remove_parallel_component,
+                keep_parallel_frac = keep_parallel_frac,
+                qgf_scale = qgf_scale
+            )
 
-            sampled_actions = self._from_decoder_actions(sampled_actions)
+        assert return_action_loss or train_value, 'must compute at least one of action, value, or q loss'
+        assert not (return_action_loss and not exists(actions)), '`actions` is required when `return_action_loss = True`'
+        assert not (return_q_loss and not exists(actions)), '`actions` is required when `return_q_loss = True`'
 
-            return (sampled_actions, sampled_noise) if return_noise else sampled_actions
+        # maybe run value / q expert
 
-        batch = size(joint_state, '[b] ...')
+        need_on_the_fly_quantile = self.has_value_expert and return_action_loss and not exists(advantage_quantiles)
+        run_value_expert = self.has_value_expert and (train_value or need_on_the_fly_quantile)
 
-        if has_multiple_candidates:
-            actions = repeat(actions, 'b ... -> (b k) ...', k = num_candidates)
+        value_out = v_loss = q_loss = value_encoded = value_mask = None
 
-        actions = self._to_decoder_actions(actions)
+        if run_value_expert:
+            need_v = return_value_loss or need_on_the_fly_quantile
+            need_q = return_q_loss or need_on_the_fly_quantile
+
+            grad_ctx = nullcontext() if train_value else torch.no_grad()
+            eval_ctx = nullcontext() if train_value else temp_eval(self.value_expert)
+
+            with grad_ctx, eval_ctx:
+                value_encoded, value_mask = self._encode_from_tokens(
+                    state_tokens, joint_tokens, state_mask,
+                    num_candidates = 1,
+                    randn_style = False
+                )
+                value_out = self.value_expert(
+                    value_encoded,
+                    context_mask = value_mask,
+                    joint_state = joint_state,
+                    actions = self._normalize_actions(actions) if need_q else None,
+                    compute_v = need_v,
+                    compute_q = need_q,
+                    detach_context = knowledge_insulate and train_value
+                )
+
+            if train_value:
+                v_loss, q_loss = self.value_expert.loss_fn(
+                    value_out,
+                    rewards = rewards,
+                    next_value_probs = next_value_probs,
+                    dones = dones,
+                    gamma = gamma,
+                    returns = returns,
+                    return_value_loss = return_value_loss,
+                    return_q_loss = return_q_loss,
+                    reduction = loss_reduction
+                )
+
+        zero = repeat(self.zero, '-> b', b = batch) if loss_reduction == 'none' else self.zero
+
+        if not return_action_loss:
+            v_loss, q_loss = default(v_loss, zero), default(q_loss, zero)
+            total_loss = (v_loss + q_loss) * self.value_loss_weight
+            return (total_loss, ValueLosses(zero, v_loss, q_loss)) if return_loss_breakdown else total_loss
+
+        # encode for action decoder
+
+        num_candidates = self.xm_candidates if (self.training and not exists(style_vector)) else 1
+        has_multiple_candidates = num_candidates > 1
+        randn_style = self.training and not exists(style_vector)
+
+        can_reuse_encoded = (
+            exists(value_encoded) and
+            not randn_style and
+            not exists(style_vector) and
+            (train_value or knowledge_insulate or not torch.is_grad_enabled())
+        )
+
+        encoded, mask = (value_encoded, value_mask) if can_reuse_encoded else self._encode_from_tokens(
+            state_tokens, joint_tokens, state_mask,
+            style_vector = style_vector,
+            num_candidates = num_candidates,
+            randn_style = randn_style
+        )
+
+        if knowledge_insulate:
+            encoded = encoded.detach()
+
+        # maybe continuous quantile advantage conditioning
+
+        action_cond = adv_weights = None
+
+        if exists(self.advantage_conditioner):
+            on_the_fly = exists(value_out) and exists(value_out.quantile) and not exists(advantage_quantiles)
+            raw_quantiles = value_out.quantile.detach() if on_the_fly else advantage_quantiles
+            should_sample = self.training and (on_the_fly or exists(advantage_quantiles))
+
+            encoded, mask, action_cond, adv_weights = self.advantage_conditioner.condition(
+                encoded, mask, raw_quantiles,
+                sample = should_sample,
+                num_candidates = num_candidates
+            )
 
         # take care of training loss
         # if XM candidates > 1, evaluate candidate losses and pick winner (min loss)
 
-        loss = self.decoder_wrapper(encoded, actions, mask = mask, loss_reduction = 'none' if has_multiple_candidates else loss_reduction)
+        dec_actions = repeat(actions, 'b ... -> (b k) ...', k = num_candidates) if has_multiple_candidates else actions
+        dec_actions = self._to_decoder_actions(dec_actions)
+
+        need_per_sample = has_multiple_candidates or exists(adv_weights) or loss_reduction == 'none'
+        dec_kwargs = dict(mask = mask, action_cond = action_cond, loss_reduction = 'none' if need_per_sample else loss_reduction)
+
+        if isinstance(self.decoder_wrapper, FlowActionDecoder):
+            if exists(noise) and has_multiple_candidates:
+                if noise.ndim == dec_actions.ndim + 1:
+                    assert noise.shape[1] == num_candidates, f'expected {num_candidates} noise candidates, got {noise.shape[1]}'
+                    dec_noise = rearrange(noise, 'b k ... -> (b k) ...')
+                else:
+                    dec_noise = repeat(noise, 'b ... -> (b k) ...', k = num_candidates)
+            else:
+                dec_noise = noise
+            dec_times = repeat(times, 'b ... -> (b k) ...', k = num_candidates) if (exists(times) and has_multiple_candidates) else times
+            dec_kwargs.update(noise = dec_noise, times = dec_times)
+
+        action_loss = self.decoder_wrapper(encoded, dec_actions, **dec_kwargs)
 
         if has_multiple_candidates:
-            candidate_losses = reduce(loss, '(b k) ... -> b k', 'mean', b = batch, k = num_candidates)
-            loss = candidate_losses.amin(dim = -1)
+            candidate_losses = reduce(action_loss, '(b k) ... -> b k', 'mean', b = batch, k = num_candidates)
+            action_loss = candidate_losses.amin(dim = -1) / self.freq_loss_weight_mean
+        elif need_per_sample:
+            action_loss = reduce(action_loss, 'b ... -> b', 'mean') / self.freq_loss_weight_mean
 
-            if loss_reduction == 'mean':
-                loss = loss.mean()
+        if exists(adv_weights):
+            action_loss = action_loss * adv_weights
 
-        if not return_loss_breakdown:
-            return loss
+        if need_per_sample and loss_reduction == 'mean':
+            action_loss = action_loss.mean()
 
-        return loss, Losses(loss)
+        if not train_value:
+            return (action_loss, Losses(action_loss)) if return_loss_breakdown else action_loss
+
+        v_loss, q_loss = default(v_loss, zero), default(q_loss, zero)
+        total_loss = action_loss + (v_loss + q_loss) * self.value_loss_weight
+
+        return (total_loss, ValueLosses(action_loss, v_loss, q_loss)) if return_loss_breakdown else total_loss
 
 # high level transformer
 # their high-level policy is a SWiN that takes in images, passes through attention layers to yield a language embedding
@@ -1302,6 +1760,43 @@ class SRT(Module):
 
         return SRTCommand(selected_embed, selected_strings, is_corr_prob, use_corr, task_indices, corr_indices)
 
+    def _resolve_command(self, hl_obs, lang_condition, feedback, device, snap_to_index = True):
+        cmd_info = None
+        ll_lang, ll_feedback = self._resolve_override(lang_condition, feedback, device)
+
+        if not exists(ll_lang) and not exists(ll_feedback) and exists(self.high_level_policy) and self.has_language_conditioning:
+            cmd_info = self.predict_command(**hl_obs, snap_to_index = snap_to_index)
+            ll_lang = cmd_info.embed
+
+        return ll_lang, ll_feedback, cmd_info
+
+    def forward_value_expert(
+        self,
+        *,
+        actions = None,
+        lang_condition = None,
+        feedback: list[str] | None = None,
+        snap_to_index: bool = True,
+        compute_v: bool = True,
+        compute_q: bool = True,
+        detach_context: bool = False,
+        **obs
+    ) -> ValueReturn:
+        hl_obs, ll_obs = self._split_obs(obs)
+        assert exists(ll_obs.get('joint_state')), '`joint_state` is required for `forward_value_expert`'
+
+        ll_lang, ll_feedback, _ = self._resolve_command(hl_obs, lang_condition, feedback, ll_obs['joint_state'].device, snap_to_index = snap_to_index)
+
+        return self.low_level_policy.forward_value_expert(
+            **ll_obs,
+            actions = actions,
+            lang_condition = ll_lang,
+            feedback = ll_feedback,
+            compute_v = compute_v,
+            compute_q = compute_q,
+            detach_context = detach_context
+        )
+
     def forward(
         self,
         *,
@@ -1320,8 +1815,10 @@ class SRT(Module):
         **obs
     ):
         hl_obs, ll_obs = self._split_obs(obs)
+        has_ll_value_targets = exists(ll_obs.get('rewards')) or exists(ll_obs.get('returns'))
+        train_ll = exists(actions) or has_ll_value_targets or bool(ll_obs.get('return_value_loss')) or bool(ll_obs.get('return_q_loss'))
 
-        if exists(actions) or exists(task_labels):
+        if train_ll or exists(task_labels):
             hl_loss, hl_breakdown, ll_loss = self.zero, None, self.zero
 
             if exists(self.high_level_policy) and exists(task_labels):
@@ -1339,15 +1836,16 @@ class SRT(Module):
                     temperature = temperature
                 )
 
-            if exists(actions):
+            if train_ll:
                 assert exists(ll_obs.get('joint_state')), '`joint_state` is required to train `low_level_policy`'
+                device = ll_obs['joint_state'].device
 
                 ll_lang = lang_condition
                 if not exists(ll_lang) and not exists(feedback) and self.has_language_conditioning and exists(task_labels):
-                    t_bank = self._bank(task_embeds, self.task_indexer, actions.device)
+                    t_bank = self._bank(task_embeds, self.task_indexer, device)
                     if exists(t_bank):
                         ll_lang = gather_command_embeds(t_bank, task_labels)
-                        c_bank = self._bank(correct_motion_embeds, self.corrective_indexer, actions.device)
+                        c_bank = self._bank(correct_motion_embeds, self.corrective_indexer, device)
                         if exists(is_corrective_labels) and exists(correct_motion_labels) and exists(c_bank):
                             ll_lang = torch.where(
                                 rearrange(is_corrective_labels.bool(), 'b -> b 1'),
@@ -1362,12 +1860,7 @@ class SRT(Module):
 
         assert exists(ll_obs.get('joint_state')), '`joint_state` is required for inference'
 
-        cmd_info = None
-        ll_lang, ll_feedback = self._resolve_override(lang_condition, feedback, ll_obs['joint_state'].device)
-
-        if not exists(ll_lang) and not exists(ll_feedback) and exists(self.high_level_policy) and self.has_language_conditioning:
-            cmd_info = self.predict_command(**hl_obs, snap_to_index = snap_to_index)
-            ll_lang = cmd_info.embed
+        ll_lang, ll_feedback, cmd_info = self._resolve_command(hl_obs, lang_condition, feedback, ll_obs['joint_state'].device, snap_to_index = snap_to_index)
 
         sampled_actions = self.low_level_policy(**ll_obs, lang_condition = ll_lang, feedback = ll_feedback)
         return (sampled_actions, cmd_info) if return_command_info else sampled_actions

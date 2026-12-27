@@ -9,7 +9,9 @@ type
     dmInv*: Mat3
     dmInvT*: Mat3 # precomputed transpose -> zero transpose work in hot loop
     restVol*, mu*, lam*, gamma*: float64
+    fractureStretch*: float64
     groupId*: int32
+    alive*: bool
 
   SurfTri* = object
     idx*: array[3, int32]
@@ -30,26 +32,33 @@ type
     weights*: seq[SkinWeight]
     tris*: seq[VisTri]
     pos*, restPos*: seq[Vec3]
-    bloodStain*, bileStain*: seq[float32]
+    bloodStain*, bileStain*, thermalDamage*, temp*: seq[float32]
 
   FemMesh* = object
     pos*, prevPos*, restPos*, vel*: seq[Vec3]
     invMass*: seq[float64]
     groupId*: seq[int32]
-    bloodStain*, bileStain*: seq[float32]
+    bloodStain*, bileStain*, temp*, tempScratch*, thermalDamage*: seq[float32]
     tets*: seq[Tet]
     surfTris*: seq[SurfTri]
     vis*: FemVisualSkin
+    topologyDirty*, thermalActive*, hasThermalDamage*: bool
+    brokenTets*, thermalAblatedTets*: int32
+
+const FemBodyTempC* = 37.0'f32
 
 proc clear*(m: var FemMesh) =
   m.pos.setLen(0); m.prevPos.setLen(0); m.restPos.setLen(0); m.vel.setLen(0)
   m.invMass.setLen(0); m.groupId.setLen(0)
   m.bloodStain.setLen(0); m.bileStain.setLen(0)
+  m.temp.setLen(0); m.tempScratch.setLen(0); m.thermalDamage.setLen(0)
   m.tets.setLen(0); m.surfTris.setLen(0)
+  m.topologyDirty = false; m.thermalActive = false; m.hasThermalDamage = false
+  m.brokenTets = 0'i32; m.thermalAblatedTets = 0'i32
   m.vis.built = false; m.vis.nVerts = 0
   m.vis.wOff.setLen(0); m.vis.weights.setLen(0); m.vis.tris.setLen(0)
   m.vis.pos.setLen(0); m.vis.restPos.setLen(0)
-  m.vis.bloodStain.setLen(0); m.vis.bileStain.setLen(0)
+  m.vis.bloodStain.setLen(0); m.vis.bileStain.setLen(0); m.vis.thermalDamage.setLen(0); m.vis.temp.setLen(0)
 
 proc addKuhnGrid*(
   m: var FemMesh,
@@ -58,6 +67,7 @@ proc addKuhnGrid*(
   minVertMass: float64,
   posFn: proc(fx, fy, fz: float64): Vec3,
   fixedFn: proc(ix, iy, iz, nx, ny, nz: int): bool,
+  fractureStretch: float64 = 0.0,
 ): int =
   ## Appends a conforming Kuhn 5-tet grid to `m` and returns the base vertex index.
   let baseV = m.pos.len
@@ -77,6 +87,7 @@ proc addKuhnGrid*(
         m.pos.add(p); m.prevPos.add(p); m.restPos.add(p); m.vel.add(Vec3Zero)
         m.invMass.add(0.0); m.groupId.add(groupId)
         m.bloodStain.add(0.0'f32); m.bileStain.add(0.0'f32)
+        m.temp.add(FemBodyTempC); m.thermalDamage.add(0.0'f32)
 
   var vmass = newSeq[float64](m.pos.len)
 
@@ -95,7 +106,8 @@ proc addKuhnGrid*(
       let dmInv = dm.inverse()
       m.tets.add(Tet(
         idx: [a, b, c, d], dmInv: dmInv, dmInvT: dmInv.transpose(),
-        restVol: rv, mu: muL, lam: lamL, gamma: gamL, groupId: groupId,
+        restVol: rv, mu: muL, lam: lamL, gamma: gamL,
+        fractureStretch: fractureStretch, groupId: groupId, alive: true,
       ))
 
   for ix in 0..<nx:
@@ -132,6 +144,7 @@ proc extractSurface*(m: var FemMesh) =
   var fcount = initOrderedTable[(int32, int32, int32), FaceInfo]()
   const lf = [[1, 2, 3, 0], [0, 3, 2, 1], [0, 1, 3, 2], [0, 2, 1, 3]]
   for ti, t in m.tets:
+    if not t.alive: continue
     for f in 0..3:
       let v0 = t.idx[lf[f][0]]; let v1 = t.idx[lf[f][1]]
       let v2 = t.idx[lf[f][2]]; let opp = t.idx[lf[f][3]]
@@ -329,8 +342,8 @@ proc buildVisualSkin*(m: var FemMesh, maxGroupLevels: openArray[int] = []) =
   m.vis.wOff[allW.len] = cursor
   m.vis.pos.setLen(allW.len)
   m.vis.restPos.setLen(allW.len)
-  m.vis.bloodStain.setLen(allW.len)
-  m.vis.bileStain.setLen(allW.len)
+  m.vis.bloodStain.setLen(allW.len); m.vis.bileStain.setLen(allW.len)
+  m.vis.thermalDamage.setLen(allW.len); m.vis.temp.setLen(allW.len)
   m.vis.built = true
 
 proc updateVisualSkin*(m: var FemMesh) =
@@ -340,23 +353,20 @@ proc updateVisualSkin*(m: var FemMesh) =
     if not m.vis.built: return
   let hasBlood = m.bloodStain.len == m.pos.len
   let hasBile = m.bileStain.len == m.pos.len
+  let hasTherm = m.hasThermalDamage and m.thermalDamage.len == m.pos.len and m.temp.len == m.pos.len
   for k in 0 ..< m.vis.nVerts:
-    var p = Vec3Zero
-    var rp = Vec3Zero
-    var bs = 0.0'f32
-    var bi = 0.0'f32
+    var p, rp = Vec3Zero
+    var bs, bi, td = 0.0'f32
+    var tp = if hasTherm: 0.0'f32 else: FemBodyTempC
     for j in m.vis.wOff[k] ..< m.vis.wOff[k + 1]:
-      let sw = m.vis.weights[j]
-      let fi = sw.femIdx
-      let w = float64(sw.w)
-      p += m.pos[fi] * w
-      rp += m.restPos[fi] * w
+      let sw = m.vis.weights[j]; let fi = sw.femIdx; let w = float64(sw.w)
+      p += m.pos[fi] * w; rp += m.restPos[fi] * w
       if hasBlood: bs += m.bloodStain[fi] * sw.w
       if hasBile: bi += m.bileStain[fi] * sw.w
-    m.vis.pos[k] = p
-    m.vis.restPos[k] = rp
-    m.vis.bloodStain[k] = bs
-    m.vis.bileStain[k] = bi
+      if hasTherm: (td += m.thermalDamage[fi] * sw.w; tp += m.temp[fi] * sw.w)
+    m.vis.pos[k] = p; m.vis.restPos[k] = rp
+    m.vis.bloodStain[k] = bs; m.vis.bileStain[k] = bi
+    m.vis.thermalDamage[k] = td; m.vis.temp[k] = tp
 
 template applyTetGradient(m: var FemMesh, i0, i1, i2, i3: int32, w0, w1, w2, w3: float64,
                           G: Mat3, C, alpha: float64) =
@@ -369,18 +379,25 @@ template applyTetGradient(m: var FemMesh, i0, i1, i2, i3: int32, w0, w1, w2, w3:
     m.pos[i2] += (w2 * dl) * g2
     m.pos[i3] += (w3 * dl) * g3
 
-proc solveNeoHookean*(m: var FemMesh, invH2: float64) =
-  ## Stable Neo-Hookean XPBD projection (deviatoric + hydrostatic).
-  for t in m.tets:
+proc solveNeoHookean*(m: var FemMesh, invH2: float64, allowFracture = false) =
+  ## Stable Neo-Hookean XPBD projection (deviatoric + hydrostatic) with stretch fracture.
+  let hasDmg = m.hasThermalDamage and m.thermalDamage.len == m.pos.len
+  for ti in 0 ..< m.tets.len:
+    if not m.tets[ti].alive: continue
+    template t: Tet = m.tets[ti]
     let i0 = t.idx[0]; let i1 = t.idx[1]; let i2 = t.idx[2]; let i3 = t.idx[3]
     let w0 = m.invMass[i0]; let w1 = m.invMass[i1]; let w2 = m.invMass[i2]; let w3 = m.invMass[i3]
     if w0 + w1 + w2 + w3 <= 0.0: continue
 
-    # Deviatoric constraint C_D = ||F||_F
+    # Deviatoric constraint C_D = ||F||_F (drives mechanical & heat-weakened tet fracture)
     block:
       let p0 = m.pos[i0]
       let F = mat3(m.pos[i1] - p0, m.pos[i2] - p0, m.pos[i3] - p0) * t.dmInv
       let rS = sqrt(norm2(F.c0) + norm2(F.c1) + norm2(F.c2))
+      if allowFracture and t.fractureStretch > 0.0:
+        let dmg = if hasDmg: 0.25 * float64(m.thermalDamage[i0] + m.thermalDamage[i1] + m.thermalDamage[i2] + m.thermalDamage[i3]) else: 0.0
+        if rS > t.fractureStretch * (1.0 - 0.55 * dmg):
+          t.alive = false; inc m.brokenTets; m.topologyDirty = true; continue
       if rS > 1e-12:
         let invR = 1.0 / rS
         let G = mat3(F.c0 * invR, F.c1 * invR, F.c2 * invR) * t.dmInvT
@@ -392,6 +409,76 @@ proc solveNeoHookean*(m: var FemMesh, invH2: float64) =
       let F = mat3(m.pos[i1] - p0, m.pos[i2] - p0, m.pos[i3] - p0) * t.dmInv
       let G = mat3(cross(F.c1, F.c2), cross(F.c2, F.c0), cross(F.c0, F.c1)) * t.dmInvT
       applyTetGradient(m, i0, i1, i2, i3, w0, w1, w2, w3, G, F.det() - t.gamma, invH2 / (t.lam * t.restVol))
+
+proc refreshTopologyIfDirty*(m: var FemMesh) =
+  ## Re-extracts exposed boundary faces & visual skin only when tets fracture or ablate.
+  if not m.topologyDirty: return
+  m.topologyDirty = false
+  var deg = newSeq[int32](m.pos.len)
+  for t in m.tets:
+    if t.alive:
+      for k in 0..3: inc deg[t.idx[k]]
+  for i in 0 ..< m.pos.len:
+    if deg[i] == 0'i32 and m.invMass[i] > 0.0: (m.invMass[i] = 0.0; m.vel[i] = Vec3Zero)
+  m.extractSurface(); m.buildVisualSkin(); m.updateVisualSkin()
+
+proc applyFemHeat*(
+  m: var FemMesh, p0, p1: Vec3, radius, powerCPerS, dt: float64,
+): tuple[heated: bool, peakTemp: float32] =
+  ## Deposits monopolar RF Joule heat from active electrode segment (p0..p1) into FEM vertices.
+  result.peakTemp = FemBodyTempC
+  if m.pos.len == 0 or m.temp.len != m.pos.len or radius <= 1e-6: return
+  let (r2, invR) = (radius * radius, 1.0 / radius)
+  for i in 0 ..< m.pos.len:
+    let d2 = pointSegDist2(m.pos[i], p0, p1)
+    if d2 < r2:
+      let f = float32(1.0 - sqrt(d2) * invR)
+      m.temp[i] = min(220.0'f32, m.temp[i] + float32(powerCPerS * dt) * (0.25'f32 + 0.75'f32 * f * f))
+      result.heated = true; result.peakTemp = max(result.peakTemp, m.temp[i])
+  if result.heated: (m.thermalActive = true; m.hasThermalDamage = true)
+
+proc stepFemThermal*(
+  m: var FemMesh, dt: float64, diffRate = 0.28'f32, coolRate = 0.45'f32, ablateGroupMask: uint32 = 0'u32,
+): tuple[peakTemp: float32, ablatedMask: uint32] =
+  ## Volumetric Pennes bioheat diffusion, Arrhenius denaturation (0..1), and tet vaporization.
+  result.peakTemp = FemBodyTempC
+  if not m.thermalActive or m.temp.len != m.pos.len: return
+  let nv = m.pos.len
+  if m.tempScratch.len != nv: m.tempScratch.setLen(nv)
+  for i in 0 ..< nv: m.tempScratch[i] = 0.0'f32
+
+  const edges = [[0, 1], [0, 2], [0, 3], [1, 2], [1, 3], [2, 3]]
+  let kDiff = min(0.006'f32, diffRate * float32(dt))
+  for t in m.tets:
+    if not t.alive: continue
+    for e in edges:
+      let (a, b) = (t.idx[e[0]], t.idx[e[1]])
+      let flux = (m.temp[b] - m.temp[a]) * kDiff
+      m.tempScratch[a] += flux; m.tempScratch[b] -= flux
+
+  let coolDecay = exp(-coolRate * float32(dt))
+  var maxT = FemBodyTempC
+  for i in 0 ..< nv:
+    let tNew = clamp(FemBodyTempC + max(0.0'f32, (m.temp[i] + m.tempScratch[i]) - FemBodyTempC) * coolDecay, FemBodyTempC, 220.0'f32)
+    m.temp[i] = tNew; maxT = max(maxT, tNew)
+    if tNew > 50.0'f32 and m.thermalDamage[i] < 1.0'f32:
+      m.thermalDamage[i] = min(1.0'f32, m.thermalDamage[i] + 0.22'f32 * exp(0.052'f32 * (tNew - 55.0'f32)) * float32(dt))
+
+  if ablateGroupMask != 0'u32:
+    for ti in 0 ..< m.tets.len:
+      if not m.tets[ti].alive: continue
+      let g = m.tets[ti].groupId
+      if g < 0'i32 or g >= 31'i32 or ((ablateGroupMask and (1'u32 shl uint32(g))) == 0'u32): continue
+      let idx = m.tets[ti].idx
+      let maxDmg = max(max(m.thermalDamage[idx[0]], m.thermalDamage[idx[1]]), max(m.thermalDamage[idx[2]], m.thermalDamage[idx[3]]))
+      let peakTetT = max(max(m.temp[idx[0]], m.temp[idx[1]]), max(m.temp[idx[2]], m.temp[idx[3]]))
+      if maxDmg >= 0.94'f32 and peakTetT >= 120.0'f32:
+        m.tets[ti].alive = false; inc m.brokenTets; inc m.thermalAblatedTets
+        for k in 0..3: m.thermalDamage[idx[k]] = max(m.thermalDamage[idx[k]], 0.85'f32)
+        m.topologyDirty = true; result.ablatedMask = result.ablatedMask or (1'u32 shl uint32(g))
+
+  result.peakTemp = maxT
+  if maxT < FemBodyTempC + 0.05'f32: m.thermalActive = false
 
 proc depositFemStain*(
   fem: var FemMesh, p: Vec3, radius: float64, amount: float32, isBile = false,

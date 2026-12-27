@@ -11,7 +11,7 @@ import numpy as np
 import torch
 
 from SRT_H.SRT_H import SRT, exists
-from SRT_H.envs.cholecystectomy.engine import TOOL_CLIP_APPLIER, TOOL_DISSECTOR, TOOL_NAMES, TOOL_SCISSORS
+from SRT_H.envs.cholecystectomy.engine import TOOL_CLIP_APPLIER, TOOL_DISSECTOR, TOOL_HOOK_CAUTERY, TOOL_NAMES, TOOL_SCISSORS
 from SRT_H.envs.cholecystectomy.env import CHOLE_CORRECTIVE_COMMANDS, CHOLE_PHASES, CholecystectomyEnv, PHASE_TO_RIGHT_TOOL
 from SRT_H.envs.cholecystectomy.render import render_chole_quad
 from SRT_H.envs.cholecystectomy.teachers import CholeDemo, chole_expert_action, collect_chole_demo, run_unsafe_cut_demo
@@ -46,7 +46,7 @@ def _oracle_right_tool(tel: dict) -> int:
         return TOOL_CLIP_APPLIER if tel['duct_clips'] < 3 else TOOL_SCISSORS
     if not tel['artery_cut']:
         return TOOL_CLIP_APPLIER if tel['artery_clips'] < 3 else TOOL_SCISSORS
-    return TOOL_SCISSORS
+    return TOOL_HOOK_CAUTERY
 
 
 def _resolve_right_tool(tool_policy: str, p_id: int, info: dict) -> int:

@@ -1,6 +1,8 @@
 from SRT_H.SRT_H import (
     ACT,
     SRT,
+    Losses,
+    ValueLosses,
     SRTCommand,
     SRTLosses,
     HighLevelPolicy,
@@ -10,6 +12,16 @@ from SRT_H.SRT_H import (
     FlowActionDecoder,
     SteeringNetwork,
     compute_action_norm_stats,
+)
+from SRT_H.value_expert import (
+    BinnedValueLayer,
+    SinusoidalEmbed,
+    AdvantageConditioner,
+    ValueQExpert,
+    ValueReturn,
+    VALUE_ATTN_RULES,
+    to_quantiles,
+    sample_advantage_quantile,
 )
 from SRT_H.dagger import (
     EnvAdapter,
@@ -32,6 +44,8 @@ def __getattr__(name: str):
 __all__ = [
     'ACT',
     'SRT',
+    'Losses',
+    'ValueLosses',
     'SRTCommand',
     'SRTLosses',
     'HighLevelPolicy',
@@ -41,6 +55,14 @@ __all__ = [
     'FlowActionDecoder',
     'SteeringNetwork',
     'compute_action_norm_stats',
+    'BinnedValueLayer',
+    'SinusoidalEmbed',
+    'AdvantageConditioner',
+    'ValueQExpert',
+    'ValueReturn',
+    'VALUE_ATTN_RULES',
+    'to_quantiles',
+    'sample_advantage_quantile',
     'EnvAdapter',
     'FlowDAgger',
     'FlowDAggerTrainer',

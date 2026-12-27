@@ -1058,6 +1058,7 @@ proc drawFemMesh*(
   if nv == 0 or fem.vis.tris.len == 0: return
   let hasBlood = fem.vis.bloodStain.len == nv
   let hasBile = fem.vis.bileStain.len == nv
+  let hasTherm = fem.hasThermalDamage and fem.vis.thermalDamage.len == nv and fem.vis.temp.len == nv
 
   # 1. Area-weighted smooth per-vertex normals on the curved visual manifold
   fb.vNorms.setLen(nv)
@@ -1160,6 +1161,22 @@ proc drawFemMesh*(
             mat.base = lerpRgb(mat.base, rgb(138, 152, 22), 0.72'f32 * bi)
             mat.specGain = min(0.90'f32, mat.specGain + 0.30'f32 * bi)
             mat.specPow = min(64.0'f32, mat.specPow + 18.0'f32 * bi)
+        if hasTherm:
+          let td = clamp(fem.vis.thermalDamage[i0] * float32(w0) + fem.vis.thermalDamage[i1] * float32(w1) + fem.vis.thermalDamage[i2] * float32(w2), 0.0'f32, 1.0'f32)
+          if td > 0.02'f32:
+            # Blanching coagulum (0..0.45) -> brown desiccation (0.45..0.80) -> black carbon eschar (0.80..1.0)
+            let burnCol =
+              if td < 0.45'f32: lerpRgb(mat.base, rgb(224, 208, 188), td / 0.45'f32)
+              elif td < 0.80'f32: lerpRgb(rgb(224, 208, 188), rgb(106, 62, 34), (td - 0.45'f32) / 0.35'f32)
+              else: lerpRgb(rgb(106, 62, 34), rgb(24, 20, 18), (td - 0.80'f32) / 0.20'f32)
+            mat.base = lerpRgb(mat.base, burnCol, clamp(td * 1.4'f32, 0.0'f32, 0.96'f32))
+            mat.specGain *= (1.0'f32 - 0.65'f32 * td)
+            mat.bumpAmp = min(0.55'f32, mat.bumpAmp + 0.22'f32 * td)
+          let tp = fem.vis.temp[i0] * float32(w0) + fem.vis.temp[i1] * float32(w1) + fem.vis.temp[i2] * float32(w2)
+          if tp > 105.0'f32:
+            let glow = clamp((tp - 105.0'f32) / 95.0'f32, 0.0'f32, 1.0'f32)
+            mat.base = lerpRgb(mat.base, rgb(255, 168, 52), 0.55'f32 * glow)
+            mat.emissive = max(mat.emissive, 0.65'f32 * glow)
         fb.writePixel(idx, float32(z), shadeEndoscopic(cam, wp, rp, n, mat), segId)
 
 # Exact analytic 3D ray-capsule rasterizer with cylindrical material coords (near-plane clipped for wrist cams!)
@@ -1466,6 +1483,29 @@ proc drawInstrument*(
   fb.drawCapsule(cam, g.clevis, g.clevis + g.eFwd * 0.0020, g.profile.shaftRadius * 0.82, clevisMat, segId, minPixelRadius = 0.85, refDir = g.eOpen)
   fb.drawCapsule(cam, g.uBase, g.uTip, max(g.profile.jawRadius * 1.15, 0.00105), jawMat, segId, minPixelRadius = 0.8, refDir = g.eOpen)
   fb.drawCapsule(cam, g.lBase, g.lTip, max(g.profile.jawRadius * 1.15, 0.00105), jawMat, segId, minPixelRadius = 0.8, refDir = g.eOpen)
+
+proc drawDiathermyHook*(
+  fb: var FrameBuffer, cam: CamParams, g: JawGeometry,
+  collarCol, electrodeCol: Rgb, segId: byte, energized = false, warmEnv = true,
+) =
+  ## Monopolar ceramic-insulated L-hook electrosurgical electrode with active plasma arc glow.
+  let sDir = if norm2(g.eShaft) > 0.25: g.eShaft else: g.eFwd
+  let (collarPos, sleeveEnd) = (g.clevis - sDir * 0.014, g.clevis + g.eFwd * (g.profile.jawLength * 0.56))
+  let elbow = g.clevis + g.eFwd * g.profile.jawLength
+  let hookTip = elbow + normalized(g.eOpen + g.eHinge * 0.85) * 0.0040
+  let shaftMat = makeMetalMat(rgb(132, 142, 158), specPow = 58.0'f32, specGain = 0.78'f32, texKind = tkBrushedMetal, bumpAmp = 0.09'f32, warmEnv = warmEnv)
+  var collarMat = makeMetalMat(collarCol, specPow = 28.0'f32, specGain = 0.34'f32, texKind = tkMatteCollar, bumpAmp = 0.11'f32, warmEnv = warmEnv)
+  var ceramMat = makeMetalMat(rgb(232, 228, 220), specPow = 42.0'f32, specGain = 0.45'f32, texKind = tkNone, bumpAmp = 0.03'f32, warmEnv = warmEnv)
+  collarMat.metallic = 0.25'f32; ceramMat.metallic = 0.15'f32
+  let elCol = if energized: lerpRgb(electrodeCol, rgb(255, 192, 82), 0.72'f32) else: electrodeCol
+  let elMat = makeMetalMat(elCol, specPow = 78.0'f32, specGain = 0.90'f32, emissive = (if energized: 0.75'f32 else: 0.0'f32), texKind = tkBrushedMetal, bumpAmp = 0.04'f32, warmEnv = warmEnv)
+  fb.drawCapsule(cam, g.sBack, collarPos, g.profile.shaftRadius, shaftMat, segId, minPixelRadius = 0.9, refDir = g.eOpen)
+  fb.drawCapsule(cam, collarPos, g.clevis, g.profile.shaftRadius * 1.10, collarMat, segId, minPixelRadius = 0.9, refDir = g.eOpen)
+  fb.drawCapsule(cam, g.clevis, sleeveEnd, g.profile.shaftRadius * 0.72, ceramMat, segId, minPixelRadius = 0.85, refDir = g.eOpen)
+  fb.drawCapsule(cam, sleeveEnd, elbow, 0.00072, elMat, segId, minPixelRadius = 0.8, refDir = g.eOpen)
+  fb.drawCapsule(cam, elbow, hookTip, 0.00068, elMat, segId, minPixelRadius = 0.8, refDir = g.eFwd)
+  if energized:
+    fb.drawAlphaSphere(cam, elbow * 0.5 + hookTip * 0.5, 0.0030, rgb(255, 204, 84), 0.52'f32, SegSmoke, wispy = false)
 
 # Laparoscopic helical tacker (5 mm cylindrical barrel + recessed coil tip) & deployed spiral tacks
 

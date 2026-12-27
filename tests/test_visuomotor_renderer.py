@@ -103,7 +103,7 @@ def test_1_zbuffer_depth_occlusion_stereo_and_determinism():
     for k in ('joint_state', 'tactile', 'images', 'depth', 'segmentation'):
         assert np.array_equal(obs1[k], obs2[k]), f'non-deterministic {k}'
 
-    assert obs1['joint_state'].shape == (23,)
+    assert obs1['joint_state'].shape == (24,)
     assert obs1['tactile'].shape == (18,)
     assert obs1['images'].shape == (4, 96, 96, 3) and obs1['images'].dtype == np.uint8
     assert obs1['depth'].shape == (4, 96, 96) and obs1['depth'].dtype == np.float32
@@ -272,7 +272,7 @@ def test_4_end_to_end_visuomotor_srt_h_training_and_rollout():
     )
     demo = collect_chole_demo(env, seed = 0, randomize_scale = 0.002)
     assert demo.is_success and demo.images is not None
-    assert demo.states.shape[1] == 23
+    assert demo.states.shape[1] == 24
     assert demo.images.shape[1:] == (4, 64, 64, 3)
 
     ds = build_demo_dataset([demo], action_chunk_len = 6, pad_left_jaw = -1.0, pad_right_jaw = 1.0)
