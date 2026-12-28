@@ -44,6 +44,8 @@ env = make_env(
     ecm_config = 'dvrk',             # fixed | dvrk | dvrk_hard (4-DoF stereo ECM pose/roll/zoom + drift)
     action_frame = 'camera',         # world | camera | ee (ECM-invariant camera-frame actions & proprioception)
     anatomy_variant = 'random',      # chole: classic | low_parallel_duct | caterpillar_artery; append: classic | retrocecal | pelvic
+    complication_config = 'none',    # none | splatter_bleed | *_bleed | bile/enteric_spill (suction-irrigation + hemostasis)
+    cloth_backend = 'auto',          # auto (NeDO via mujoco_warp_lucidrains_fork) | nedo | xpbd (hernia envs)
 )
 obs, info = env.reset(seed = 0)
 ```
@@ -78,6 +80,11 @@ $ python -m SRT_H.envs.ventral_hernia.eval_srt --obs_mode pixels --image_size 22
 
 <img src="./assets/thermal_cautery_showcase.png" width="845px"></img>
 <a href="./assets/thermal_cautery_demo.mp4"><img src="./assets/thermal_cautery_demo.webp" width="420px"></img></a>
+
+### Shallow-Water Fluid Pooling, Suction-Irrigation & Active Hemostasis
+
+<img src="./assets/fluid_hemostasis_showcase.png" width="845px"></img>
+<a href="./assets/fluid_hemostasis_demo.mp4"><img src="./assets/fluid_hemostasis_demo.webp" width="845px"></img></a>
 
 ## Sparse-Reward Suturing (SGS + MuJoCo Warp)
 

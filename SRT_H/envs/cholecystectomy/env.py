@@ -15,6 +15,7 @@ from SRT_H.envs.cholecystectomy.engine import (
     TOOL_DISSECTOR,
     TOOL_HOOK_CAUTERY,
     TOOL_SCISSORS,
+    TOOL_SUCTION_IRRIGATOR,
     VALID_CHOLE_VARIANTS,
 )
 from SRT_H.envs.cholecystectomy.render import default_chole_cameras, render_chole_camera, render_chole_quad, srt_chole_cameras
@@ -69,10 +70,31 @@ CHOLE_PHASES: list[str] = [
 ]
 
 CHOLE_CORRECTIVE_COMMANDS: list[str] = [
+    'aspirate pooled blood and irrigate surgical field',
+    'coagulate active liver bed bleeder with hook cautery',
+    'apply rescue clip to bleeding cystic vessel',
+    'wash blood splatter from laparoscope lens',
     'reposition clip applier cleanly onto cystic duct',
     'reposition scissors midway between proximal and distal clips',
     'retract gallbladder gently away from common bile duct',
 ]
+
+CORRECTIVE_TO_RIGHT_TOOL: dict[int, int] = {
+    0: TOOL_SUCTION_IRRIGATOR,
+    1: TOOL_HOOK_CAUTERY,
+    2: TOOL_CLIP_APPLIER,
+    3: TOOL_SUCTION_IRRIGATOR,
+    4: TOOL_CLIP_APPLIER,
+    5: TOOL_SCISSORS,
+    6: TOOL_DISSECTOR,
+}
+
+COMPLICATION_PRESETS: dict[str, dict[str, Any] | None] = {
+    'none': None,
+    'liver_bed_bleed': dict(kind = 'liver_bed_bleed', trigger_step = 70, rate_ml_s = 2.6, initial_pool_ml = 4.2, splatter = 0.0),
+    'splatter_bleed': dict(kind = 'liver_bed_bleed', trigger_step = 70, rate_ml_s = 2.6, initial_pool_ml = 4.8, splatter = 0.65),
+    'bile_spill': dict(kind = 'bile_spill', trigger_step = 70, rate_ml_s = 0.0, initial_pool_ml = 4.0, splatter = 0.0),
+}
 
 PHASE_TO_RIGHT_TOOL: dict[int, int] = {
     0: TOOL_DISSECTOR, 1: TOOL_DISSECTOR,
@@ -111,6 +133,7 @@ class CholecystectomyEnv(gym.Env):
         physiology_config: str | PhysiologyConfig | None = None,
         ecm_config: str | EcmConfig | None = None,
         action_frame: str = 'world',
+        complication_config: str | dict[str, Any] | None = None,
     ):
         super().__init__()
         assert obs_mode in VALID_OBS_MODES, f'invalid obs_mode `{obs_mode}`, expected one of {VALID_OBS_MODES}'
@@ -143,9 +166,9 @@ class CholecystectomyEnv(gym.Env):
         self.rng = np.random.default_rng(0)
 
         self.proprio_base_dim = 20
-        self.num_right_tools = 4
-        self.privileged_state_slice = slice(25, None)
-        self.joint_dim = self.proprio_base_dim + self.num_right_tools if obs_mode == 'pixels' else 69
+        self.num_right_tools = 5
+        self.privileged_state_slice = slice(26, None)
+        self.joint_dim = self.proprio_base_dim + self.num_right_tools if obs_mode == 'pixels' else 79
         self.tactile_dim = 18
         self.action_space = spaces.Box(-1.0, 1.0, shape = (20,), dtype = np.float32)
         self.observation_space = build_obs_space(
@@ -153,6 +176,19 @@ class CholecystectomyEnv(gym.Env):
             obs_mode = obs_mode, obs_image_size = self.obs_image_size,
             num_views = len(self.camera_names), include_depth = self.include_depth, include_seg = self.include_seg,
         )
+
+        if isinstance(complication_config, str):
+            key = complication_config.strip().lower()
+            if key not in COMPLICATION_PRESETS:
+                raise ValueError(f'unknown complication_config `{complication_config}`, expected one of {tuple(COMPLICATION_PRESETS)}')
+            self.complication_config = dict(COMPLICATION_PRESETS[key]) if COMPLICATION_PRESETS[key] is not None else None
+        elif isinstance(complication_config, dict):
+            self.complication_config = dict(complication_config)
+        else:
+            self.complication_config = None
+        self._complication_triggered = False
+        self._prev_hemostasis = 0
+        self._prev_lens_wash = 0
 
         self._step_count = 0
         self._inst_pos = [np.zeros(3), np.zeros(3)]
@@ -222,15 +258,22 @@ class CholecystectomyEnv(gym.Env):
             camera_rotmat = self._ecm_rig.frame_rotmat() if self.action_frame == 'camera' else None,
         )
 
-    def _all_cameras(self, width: int, height: int):
+    def _all_cameras(self, width: int, height: int, *, d0: dict | None = None, d1: dict | None = None):
         cams = default_chole_cameras(self.sim, width = width, height = height, wrist_cam_jitters = self._wrist_cam_jitters, ecm_rig = self._ecm_rig)
-        cams.update(srt_chole_cameras(self.sim, width = width, height = height, wrist_cam_jitters = self._wrist_cam_jitters, ecm_rig = self._ecm_rig))
+        cams.update(srt_chole_cameras(self.sim, width = width, height = height, wrist_cam_jitters = self._wrist_cam_jitters, ecm_rig = self._ecm_rig, d0 = d0, d1 = d1))
         return cams
 
-    def _render_obs_views(self) -> dict[str, np.ndarray]:
+    def _render_obs_views(self, *, d0: dict | None = None, d1: dict | None = None) -> dict[str, np.ndarray]:
         w, h = self.obs_image_size
+        if all(c in ('endo_left', 'endo_right', 'wrist_left', 'wrist_right') for c in self.camera_names):
+            cams = srt_chole_cameras(
+                self.sim, width = w, height = h,
+                wrist_cam_jitters = self._wrist_cam_jitters, ecm_rig = self._ecm_rig, d0 = d0, d1 = d1,
+            )
+        else:
+            cams = self._all_cameras(w, h, d0 = d0, d1 = d1)
         return render_obs_views(
-            self.sim, self._all_cameras(w, h), self.camera_names,
+            self.sim, cams, self.camera_names,
             include_depth = self.include_depth, include_seg = self.include_seg,
         )
 
@@ -251,7 +294,7 @@ class CholecystectomyEnv(gym.Env):
                 sensor_model = self._tactile_sensor,
             )
             obs = {'joint_state': joint, 'tactile': tactile}
-            obs.update(self._render_obs_views())
+            obs.update(self._render_obs_views(d0 = d0, d1 = d1))
             return obs
 
         tel = self.sim.telemetry() if tel is None else tel
@@ -280,6 +323,15 @@ class CholecystectomyEnv(gym.Env):
             np.clip(tel['gb_extraction_mm'] / 20.0, 0.0, 2.0),
         ], dtype = np.float64)
 
+        fl = self.sim.fluid_state()
+        pool_rel = (fl['pool_pos'] - d1['tip']) if fl['has_pool'] else np.zeros(3, dtype = np.float64)
+        bleeder_rel = (fl['bleeder_pos'] - d1['tip']) if fl['has_bleeder'] else np.zeros(3, dtype = np.float64)
+        fluid_flags = np.array([
+            np.clip((tel['blood_pool_ml'] + tel['bile_pool_ml']) / 5.0, 0.0, 2.5),
+            float(tel['active_bleeders'] > 0),
+            tel['lens_splatter'],
+        ], dtype = np.float64)
+
         joint = np.concatenate([
             d0['pos'], quat_to_rot6d(d0['quat']), [self._inst_jaw[0], float(tel['left_grasping'])],
             d1['pos'], quat_to_rot6d(d1['quat']), [self._inst_jaw[1]], tool_oh,
@@ -288,6 +340,7 @@ class CholecystectomyEnv(gym.Env):
             (duct[kp] - d1['tip'][None, :]).reshape(-1),
             (art[kp] - d1['tip'][None, :]).reshape(-1),
             progress,
+            pool_rel, bleeder_rel, fluid_flags,
         ]).astype(np.float32)
 
         tactile = np.concatenate([
@@ -297,7 +350,7 @@ class CholecystectomyEnv(gym.Env):
 
         obs = {'joint_state': joint, 'tactile': tactile}
         if self.obs_mode == 'state_pixels':
-            obs.update(self._render_obs_views())
+            obs.update(self._render_obs_views(d0 = d0, d1 = d1))
         return obs
 
     def reset(self, *, seed: int | None = None, options: dict | None = None):
@@ -305,6 +358,9 @@ class CholecystectomyEnv(gym.Env):
         if seed is not None:
             self.rng = np.random.default_rng(seed)
         self._step_count = 0
+        self._complication_triggered = False
+        self._prev_hemostasis = 0
+        self._prev_lens_wash = 0
         self._reset_scene()
         d0, d1 = self.sim.instrument_state(0), self.sim.instrument_state(1)
         tel = self.sim.telemetry()
@@ -333,15 +389,41 @@ class CholecystectomyEnv(gym.Env):
             self.sim.set_instrument_target(arm, new_p, new_q, jaw, 0 if arm == 0 else self._right_tool)
 
         self.sim.step(1)
+        self._step_count += 1
+        if self.complication_config is not None and not self._complication_triggered:
+            trig = int(self.complication_config.get('trigger_step', 70))
+            if self._step_count >= trig:
+                self._complication_triggered = True
+                self.sim.inject_complication(
+                    self.complication_config.get('kind', 'liver_bed_bleed'),
+                    rate_ml_s = float(self.complication_config.get('rate_ml_s', 2.6)),
+                    initial_pool_ml = float(self.complication_config.get('initial_pool_ml', 4.2)),
+                    splatter = float(self.complication_config.get('splatter', 0.0)),
+                    pos = self.complication_config.get('pos', None),
+                )
         d0, d1 = self.sim.instrument_state(0), self.sim.instrument_state(1)
         self._inst_pos, self._inst_quat = sync_commanded_poses(self._inst_pos, self._inst_quat, (d0, d1), self.arm_config)
-        self._step_count += 1
         tel = self.sim.telemetry()
         self._ecm_rig.step(tel['time'], focus_point = 0.5 * (d0['tip'] + d1['tip']))
         obs = self._get_obs(d0, d1, tel)
 
+        d_hemo = max(0, tel['hemostasis_count'] - self._prev_hemostasis)
+        d_wash = max(0, tel['lens_wash_count'] - self._prev_lens_wash)
+        self._prev_hemostasis = tel['hemostasis_count']
+        self._prev_lens_wash = tel['lens_wash_count']
+
         is_success = bool(tel['procedure_complete'])
-        reward = 10.0 * float(is_success) - 2.0 * float(tel['cbd_injured']) - 0.5 * tel['blood_loss_ml'] - 0.3 * tel['bile_leak_ml'] - 0.2 * tel['tissue_tears'] - 0.5 * tel['thermal_injuries']
+        reward = (
+            10.0 * float(is_success)
+            + 0.8 * float(d_hemo)
+            + 0.3 * float(d_wash)
+            - 2.0 * float(tel['cbd_injured'])
+            - 0.5 * tel['blood_loss_ml']
+            - 0.3 * tel['bile_leak_ml']
+            - 0.2 * tel['tissue_tears']
+            - 0.5 * tel['thermal_injuries']
+            - 0.02 * float(tel['active_bleeders'])
+        )
         info: dict[str, Any] = {
             'is_success': is_success,
             'telemetry': tel,

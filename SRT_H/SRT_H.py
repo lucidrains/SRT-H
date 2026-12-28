@@ -1593,10 +1593,18 @@ class HighLevelPolicy(Module):
 
             correct_motion_logits = einsum(l2norm(pred_correct_motion_embeds), l2norm(correct_motion_embeds), 'b d, b n d -> b n') / temperature
 
-            correct_motion_loss = F.cross_entropy(
-                correct_motion_logits,
-                correct_motion_labels
-            )
+            if exists(is_corrective_labels):
+                corr_mask = is_corrective_labels.bool()
+                if corr_mask.any():
+                    correct_motion_loss = F.cross_entropy(
+                        correct_motion_logits[corr_mask],
+                        correct_motion_labels[corr_mask]
+                    )
+            else:
+                correct_motion_loss = F.cross_entropy(
+                    correct_motion_logits,
+                    correct_motion_labels
+                )
 
         # return total loss and loss breakdown
 

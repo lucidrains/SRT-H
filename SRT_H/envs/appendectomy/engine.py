@@ -13,12 +13,25 @@ TOOL_DISSECTOR = 0
 TOOL_CAUTERY = 1
 TOOL_ENDOLOOP = 2
 TOOL_SCISSORS = 3
+TOOL_SUCTION_IRRIGATOR = 4
 
 TOOL_NAMES = {
     TOOL_DISSECTOR: 'Maryland Dissector',
     TOOL_CAUTERY: 'Bipolar Cautery',
     TOOL_ENDOLOOP: 'Endoloop Applicator',
     TOOL_SCISSORS: 'Metzenbaum Scissors',
+    TOOL_SUCTION_IRRIGATOR: 'Suction-Irrigator',
+}
+
+FLUID_BLOOD = 0
+FLUID_ENTERIC = 1
+FLUID_SALINE = 2
+
+COMPLICATION_KINDS = {
+    'meso_bleed': 0,
+    'artery_bleed': 1,
+    'enteric_spill': 2,
+    'lens_splatter': 3,
 }
 
 APPEND_VARIANT_CLASSIC = 0
@@ -200,6 +213,39 @@ class AppendSim:
         arr = np.asarray(self._core.get_appendix_pose(self._handle), dtype = np.float64)
         return arr[0:3].copy(), arr[3:6].copy(), arr[6:9].copy()
 
+    def inject_complication(
+        self,
+        kind: str | int = 'meso_bleed',
+        *,
+        rate_ml_s: float = 2.6,
+        initial_pool_ml: float = 4.2,
+        splatter: float = 0.0,
+        pos: Sequence[float] | None = None,
+    ):
+        kid = COMPLICATION_KINDS.get(kind, 0) if isinstance(kind, str) else int(kind)
+        use_pos = pos is not None
+        px, py, pz = (float(pos[0]), float(pos[1]), float(pos[2])) if use_pos else (0.0, 0.0, 0.0)
+        self._core.inject_complication(
+            self._handle, int(kid), float(rate_ml_s), float(initial_pool_ml), float(splatter),
+            px, py, pz, bool(use_pos),
+        )
+
+    def add_fluid_pool(self, pos: Sequence[float], vol_ml: float, species: int = FLUID_BLOOD):
+        self._core.add_fluid_pool(self._handle, float(pos[0]), float(pos[1]), float(pos[2]), float(vol_ml), int(species))
+
+    def fluid_state(self) -> dict:
+        f = np.asarray(self._core.get_fluid_state(self._handle), dtype = np.float64)
+        return {
+            'has_pool': bool(f[0] > 0.5),
+            'pool_pos': f[1:4].copy(),
+            'pool_depth_mm': float(f[4]),
+            'has_bleeder': bool(f[5] > 0.5),
+            'bleeder_pos': f[6:9].copy(),
+            'bleeder_coag': float(f[9]),
+            'bleeder_vessel_id': int(round(f[10])),
+            'lens_splatter': float(f[11]),
+        }
+
     def telemetry(self) -> dict:
         out_f, out_i = self._core.get_telemetry(self._handle)
         return {
@@ -208,6 +254,11 @@ class AppendSim:
             'artery_prox_coag': float(out_f[6]), 'artery_dist_coag': float(out_f[7]), 'app_in_bag_frac': float(out_f[8]),
             'bag_closure': float(out_f[9]), 'peak_artery_temp_c': float(out_f[10]),
             'cecum_peak_stress': float(out_f[11]), 'grasp_slip_mm': float(out_f[12]), 'right_contact_force': float(out_f[13]),
+            'smoke_level': float(out_f[14]), 'pool_vol_ml': float(out_f[15]),
+            'blood_pool_ml': float(out_f[16]), 'enteric_pool_ml': float(out_f[17]), 'bile_pool_ml': float(out_f[17]),
+            'saline_pool_ml': float(out_f[18]), 'pool_max_depth_mm': float(out_f[19]),
+            'aspirated_blood_ml': float(out_f[20]), 'irrigated_saline_ml': float(out_f[21]),
+            'lens_splatter': float(out_f[22]), 'active_bleed_rate_ml_s': float(out_f[23]),
             'window_fibers_intact': int(out_i[0]), 'window_fibers_total': int(out_i[1]),
             'leaf_fibers_intact': int(out_i[2]), 'leaf_fibers_total': int(out_i[3]),
             'base_loops': int(out_i[4]),
@@ -222,6 +273,7 @@ class AppendSim:
             'grasp_slip_events': int(out_i[20]), 'tool_collisions': int(out_i[21]),
             'dissect_spread_breaks': int(out_i[22]),
             'anatomy_variant': APPEND_VARIANT_NAMES.get(int(out_i[23]), 'classic'),
+            'active_bleeders': int(out_i[24]), 'hemostasis_count': int(out_i[25]), 'lens_wash_count': int(out_i[26]),
         }
 
     def render_camera(self, cam: CameraSpec, *, include_depth: bool = False, include_seg: bool = False) -> np.ndarray | dict[str, np.ndarray]:

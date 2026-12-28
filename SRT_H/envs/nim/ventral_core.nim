@@ -14,11 +14,11 @@
 
 import std/[math, sequtils]
 import nimpy
-import ./[math3d, fem, contact, cloth, dvrk, optics, cavity, render, appearance, physiology]
+import ./[math3d, fem, contact, cloth, dvrk, optics, cavity, fluid, render, appearance, physiology]
 
 type
   ToolMode = enum
-    tmDissector = 0, tmScissors = 1, tmNeedleDriver = 2, tmTacker = 3
+    tmDissector = 0, tmScissors = 1, tmNeedleDriver = 2, tmTacker = 3, tmSuctionIrrigator = 4
 
   VesselId = enum
     vLeftEpigastric = 0, vRightEpigastric = 1
@@ -53,7 +53,7 @@ type
   FluidDroplet = object
     pos, vel: Vec3
     age: float64
-    isEnteric: bool
+    isEnteric, isSaline: bool
 
   Instrument = object
     pos, prevPos, targetPos: Vec3
@@ -91,6 +91,7 @@ type
     bowelVerts, omentumVerts: seq[int32]
     bowelRestCom: Vec3
     mesh: ClothMesh
+    externalCloth: bool
     meshTouched, meshBimanualUnfurled: bool
     vessels: array[VesselId, Vessel]
     adhesions: seq[AdhesionFiber]
@@ -111,6 +112,11 @@ type
     appearance: AppearanceParams
     phys: PhysiologyParams
     surround: StaticVisMesh
+    fluid: FluidBasin
+    bleeders: array[MaxBleeders, TissueBleeder]
+    nBleeders: int
+    suctionStrength, irrigateStrength, lensSplatter: float64
+    hemostasisCount, lensWashCount: int
     fb: FrameBuffer
 
 func defaultParams(): VentralParams =
@@ -131,6 +137,7 @@ func toolProfile(arm: int, mode: ToolMode, jawLen, shaftLen: float64): JawProfil
   of tmScissors: profileScissors(jawLen, shaftLen)
   of tmNeedleDriver: profileNeedleDriver(0.0115, shaftLen)
   of tmTacker: profileTacker(0.011, shaftLen)
+  of tmSuctionIrrigator: profileSuctionIrrigator(jawLen, shaftLen)
 
 func defaultVentralArm(arm: int): DvrkArm =
   if arm == 0:
@@ -226,6 +233,12 @@ proc resetState(s: VentralSim) =
   s.maxBowelStress = 0.0
   s.rngState = 8192'u32
   s.surround.clear()
+  s.fluid.clear()
+  s.nBleeders = 0
+  for i in 0 ..< MaxBleeders: s.bleeders[i] = TissueBleeder()
+  s.suctionStrength = 0.0; s.irrigateStrength = 0.0
+  s.lensSplatter = 0.0
+  s.hemostasisCount = 0; s.lensWashCount = 0
   s.fb.opticsScratch.resetOpticsRuntime()
   s.phys.resetPhysiologyRuntime()
 
@@ -362,6 +375,7 @@ proc initAnatomyImpl(s: VentralSim, offX, offY, offZ, defXJit, defZJit, defScale
   s.fem.extractSurface()
   s.fem.buildVisualSkin()
   s.surround.buildHerniaSurroundingAnatomy(off, isVentral = true)
+  s.fluid.initVentralBasin(off)
 
   # 4. Bilateral Rectus-Sheath Superior/Inferior Epigastric Vessels (vertical red bundles at x = +-0.021)
   proc buildVessel(vid: VesselId, xBase: float64) =
@@ -424,9 +438,9 @@ proc initAnatomyImpl(s: VentralSim, offX, offY, offZ, defXJit, defZJit, defScale
         restLen: d, compliance: 2.2e-4, maxStretch: 3.6, intact: true,
       ))
 
-  # 6. Composite Anti-Adhesive Barrier Mesh (8x6 XPBD ClothMesh, 68mm x 46mm covering midline defect + wide overlap,
+  # 6. Composite Anti-Adhesive Barrier Mesh (10x7 under NeDO / 8x6 XPBD, 68mm x 46mm covering midline defect + wide overlap,
   #    staged folded laterally on the right shelf in a cavity-side 3D V-fold until fascia is closed!)
-  const (mNx, mNy) = (8, 6)
+  let (mNx, mNy) = if s.externalCloth: (10, 7) else: (8, 6)
   s.mesh.initClothGrid(
     mNx, mNy,
     totalMass = 0.0036, stretchCompliance = 2.5e-5, shearCompliance = 4.5e-5, bendCompliance = 4.5e-3,
@@ -598,14 +612,58 @@ proc checkTackSafety(s: VentralSim, impactPt: Vec3): bool =
     unsafe = true
   unsafe
 
-proc executeRightToolAction(s: VentralSim, g1: JawGeometry, rep1: var ContactReport) =
+proc spawnTissueBleeder(s: VentralSim, femVert, organId: int32, rateMlS = 2.4, pulsatile = true, isBile = false) =
+  if femVert < 0'i32 or femVert >= int32(s.fem.pos.len): return
+  for i in 0 ..< s.nBleeders:
+    if s.bleeders[i].active and s.bleeders[i].femVert == femVert:
+      s.bleeders[i].rateMlS = max(s.bleeders[i].rateMlS, rateMlS)
+      s.bleeders[i].coagProgress = min(s.bleeders[i].coagProgress, 0.25)
+      return
+  for i in 0 ..< s.nBleeders:
+    if not s.bleeders[i].active:
+      s.bleeders[i] = TissueBleeder(active: true, femVert: femVert, organId: organId, rateMlS: rateMlS, coagProgress: 0.0, pulsatile: pulsatile, isBile: isBile)
+      return
+  if s.nBleeders < MaxBleeders:
+    s.bleeders[s.nBleeders] = TissueBleeder(active: true, femVert: femVert, organId: organId, rateMlS: rateMlS, coagProgress: 0.0, pulsatile: pulsatile, isBile: isBile)
+    inc s.nBleeders
+
+proc nearestVisceralFemVert(s: VentralSim, organId: int32, target: Vec3): int32 =
+  var bestV = -1'i32; var bestD2 = 1e9
+  for v in 0 ..< s.fem.pos.len:
+    if s.fem.groupId[v] == organId and s.fem.invMass[v] > 0.0:
+      let d2 = norm2(s.fem.pos[v] - target)
+      if d2 < bestD2: (bestD2 = d2; bestV = int32(v))
+  if bestV < 0'i32:
+    for v in 0 ..< s.fem.pos.len:
+      if s.fem.groupId[v] == organId:
+        let d2 = norm2(s.fem.pos[v] - target)
+        if d2 < bestD2: (bestD2 = d2; bestV = int32(v))
+  bestV
+
+proc applyTamponadeHemostasis(s: VentralSim, g1: JawGeometry, tip: Vec3, rep1: var ContactReport, frameDt: float64) =
+  ## Direct atraumatic compression/tamponade seals adhesiolysis-bed ooze without risking thermal bowel injury.
+  for bi in 0 ..< s.nBleeders:
+    template bl: TissueBleeder = s.bleeders[bi]
+    if not bl.active or bl.isBile: continue
+    let pBl = s.fem.pos[bl.femVert]
+    if norm(tip - pBl) < 0.0095:
+      bl.coagProgress = min(1.0, bl.coagProgress + 2.3 * frameDt)
+      applyActionWrench(rep1, g1, pBl, g1.eFwd * (-0.35), 0.35)
+      if bl.coagProgress >= 1.0:
+        bl.active = false
+        inc s.hemostasisCount
+
+proc executeRightToolAction(s: VentralSim, g1: JawGeometry, rep1: var ContactReport, frameDt: float64) =
   template d: Instrument = s.inst[1]
   let closingNow = d.effJawAngle < 0.38
   d.tackerFiring = false
+  s.suctionStrength = 0.0
+  s.irrigateStrength = 0.0
 
   case d.toolMode
   of tmDissector:
-    discard # Arm 1 in dissector mode is purely atraumatic (used for bimanual composite mesh unfurling!)
+    if closingNow and not d.clothGrasp.active:
+      s.applyTamponadeHemostasis(g1, d.tipWorld(), rep1, frameDt)
 
   of tmScissors:
     if not closingNow: return
@@ -747,6 +805,40 @@ proc executeRightToolAction(s: VentralSim, g1: JawGeometry, rep1: var ContactRep
     d.tackerFiring = true
     applyActionWrench(rep1, g1, impactPt, g1.eFwd * (-2.0), 2.4)
 
+  of tmSuctionIrrigator:
+    let tip = d.tipWorld()
+    if d.effJawAngle <= 0.72:
+      s.applyTamponadeHemostasis(g1, tip, rep1, frameDt)
+    if d.effJawAngle < 0.35:
+      let sStr = clamp((0.35 - d.effJawAngle) / 0.35, 0.0, 1.0)
+      s.suctionStrength = sStr
+      let asp = s.fluid.aspirateAt(tip, maxRateMlS = 18.0 * sStr, dt = frameDt, radiusM = 0.017, zClearanceM = 0.014)
+      if asp.totalMl > 1e-5:
+        applyActionWrench(rep1, g1, tip, g1.eFwd * (-0.28 * sStr), 0.25 * sStr)
+      washFemStain(s.fem, tip, radius = 0.012, amount = float32(0.45 * sStr * frameDt))
+      washClothStain(s.mesh, tip, radius = 0.014, amount = float32(0.45 * sStr * frameDt))
+    elif d.effJawAngle > 0.72:
+      let iStr = clamp((d.effJawAngle - 0.72) / 0.28, 0.0, 1.0)
+      s.irrigateStrength = iStr
+      let jetPt = tip + g1.eFwd * 0.011
+      let dSal = 11.0 * iStr * frameDt
+      s.fluid.addFluidVolume(jetPt, dSal, fsSaline, spreadRadiusM = 0.0085, radialKick = 1.4e-6 * iStr)
+      s.fluid.irrigatedSalineMl += dSal
+      washFemStain(s.fem, jetPt, radius = 0.018, amount = float32(1.55 * iStr * frameDt))
+      washClothStain(s.mesh, jetPt, radius = 0.020, amount = float32(1.55 * iStr * frameDt))
+      applyActionWrench(rep1, g1, tip, g1.eFwd * (-0.22 * iStr), 0.18 * iStr)
+      for _ in 0..1:
+        if s.droplets.len < 240:
+          let jit = vec3((s.rand01() - 0.5) * 0.035, (s.rand01() - 0.5) * 0.035, (s.rand01() - 0.5) * 0.030)
+          s.droplets.add(FluidDroplet(pos: tip + g1.eFwd * 0.002, vel: g1.eFwd * (0.14 * iStr) + jit, isEnteric: false, isSaline: true))
+      if s.lensSplatter > 0.0:
+        let prevSpl = s.lensSplatter
+        let towardScope = tip.y < (s.off.y - 0.010) or g1.eFwd.y < -0.15
+        let washRate = if towardScope: 2.6 else: 0.45
+        s.lensSplatter = max(0.0, s.lensSplatter - washRate * iStr * frameDt)
+        if prevSpl > 0.01 and s.lensSplatter <= 0.01:
+          inc s.lensWashCount
+
 # XPBD solvers
 
 proc solveVessels(s: VentralSim, invH2: float64) =
@@ -814,40 +906,74 @@ proc solveFascialStitches(s: VentralSim, h, invH2: float64) =
     s.fem.pos[st.rightVert] += (wb * dl) * dir
 
 proc updateFluidLeaks(s: VentralSim, h: float64) =
-  let pulse = 1.0 + 0.45 * sin(2.0 * PI * 1.3 * s.simTime)
+  let pulse =
+    if s.phys.enabled: 0.55 + 1.15 * s.phys.evalArteryPulse(s.simTime, 0.015)
+    else: 1.0 + 0.45 * sin(2.0 * PI * 1.3 * s.simTime)
   for vid in VesselId:
     template vs: Vessel = s.vessels[vid]
     if not vs.bleeding or vs.bleedNodeIdx < 0: continue
-    s.bloodLossMl += 4.2 * pulse * h
+    let dvol = 4.2 * pulse * h
+    s.bloodLossMl += dvol
+    let p = vs.pos[vs.bleedNodeIdx]
+    s.fluid.addFluidVolume(p + vec3(0.0, -0.008, 0.0), dvol, fsBlood, spreadRadiusM = 0.0060, radialKick = 0.35e-6 * pulse)
+    s.lensSplatter = min(1.0, s.lensSplatter + 0.12 * pulse * h)
     if s.droplets.len < 240 and s.rand01() < 0.38:
-      let p = vs.pos[vs.bleedNodeIdx]
       let dir = normalized(vec3((s.rand01() - 0.5) * 0.5, -1.0, 0.15 + (s.rand01() - 0.4) * 0.5))
-      s.droplets.add(FluidDroplet(pos: p, vel: dir * (0.11 * pulse), isEnteric: false))
+      s.droplets.add(FluidDroplet(pos: p, vel: dir * (0.11 * pulse), isEnteric: false, isSaline: false))
       depositFemStain(s.fem, p, 0.015, 0.14'f32)
       depositClothStain(s.mesh, p, 0.014, 0.12'f32)
 
   if s.bowelInjured and s.bowelLeakVert >= 0:
-    s.entericLeakMl += 3.6 * h
+    let dvol = 3.6 * h
+    s.entericLeakMl += dvol
+    let p = s.fem.pos[s.bowelLeakVert]
+    s.fluid.addFluidVolume(p + vec3(0.0, -0.006, 0.0), dvol, fsBile, spreadRadiusM = 0.0060, radialKick = 0.20e-6)
     if s.droplets.len < 240 and s.rand01() < 0.40:
-      let p = s.fem.pos[s.bowelLeakVert]
       let dir = normalized(vec3((s.rand01() - 0.5) * 0.7, -0.75, -0.3 + (s.rand01() - 0.5) * 0.5))
-      s.droplets.add(FluidDroplet(pos: p, vel: dir * 0.085, isEnteric: true))
+      s.droplets.add(FluidDroplet(pos: p, vel: dir * 0.085, isEnteric: true, isSaline: false))
       depositFemStain(s.fem, p, 0.014, 0.14'f32, isBile = true)
+
+  for bi in 0 ..< s.nBleeders:
+    template bl: TissueBleeder = s.bleeders[bi]
+    if not bl.active: continue
+    let effRate = bl.rateMlS * clamp(1.0 - bl.coagProgress, 0.0, 1.0)
+    if effRate <= 1e-5:
+      bl.active = false
+      continue
+    let bPulse = if bl.pulsatile: pulse else: 0.85
+    let dvol = effRate * bPulse * h
+    let p = s.fem.pos[bl.femVert]
+    if bl.isBile:
+      s.entericLeakMl += dvol
+      s.fluid.addFluidVolume(p + vec3(0.0, -0.008, 0.0), dvol, fsBile, spreadRadiusM = 0.0055, radialKick = 0.20e-6)
+    else:
+      s.bloodLossMl += dvol
+      s.fluid.addFluidVolume(p + vec3(0.0, -0.010, 0.0), dvol, fsBlood, spreadRadiusM = 0.0058, radialKick = 0.30e-6 * bPulse)
+    if s.droplets.len < 240 and s.rand01() < clamp(0.18 + 0.10 * effRate, 0.10, 0.42):
+      let jet = vec3((s.rand01() - 0.5) * 0.045, -0.055 - 0.035 * bPulse, 0.015 + 0.030 * bPulse)
+      s.droplets.add(FluidDroplet(pos: p + vec3(0.0, -0.0018, 0.0), vel: jet, isEnteric: bl.isBile, isSaline: false))
+      depositFemStain(s.fem, p, 0.011, 0.08'f32, isBile = bl.isBile)
+      if not bl.isBile:
+        depositClothStain(s.mesh, p, 0.011, 0.06'f32)
 
   for dr in s.droplets.mitems:
     dr.vel += s.params.gravity * h
     dr.pos += dr.vel * h
-    if dr.age < 0.45 and s.rand01() < 0.04:
-      depositFemStain(s.fem, dr.pos, 0.010, 0.07'f32, isBile = dr.isEnteric)
-      if not dr.isEnteric:
-        depositClothStain(s.mesh, dr.pos, 0.010, 0.06'f32)
-    if dr.pos.z < 0.002:
-      dr.pos.z = 0.002
-      dr.vel *= 0.25
-    if dr.pos.y < -0.036:
-      dr.pos.y = -0.036
-      dr.vel *= 0.25
-    dr.age += h
+    if dr.isSaline:
+      dr.age += h * 3.8
+      if dr.pos.z < 0.006: dr.age = 2.5
+    else:
+      if dr.age < 0.45 and s.rand01() < 0.04:
+        depositFemStain(s.fem, dr.pos, 0.010, 0.07'f32, isBile = dr.isEnteric)
+        if not dr.isEnteric:
+          depositClothStain(s.mesh, dr.pos, 0.010, 0.06'f32)
+      if dr.pos.z < 0.002:
+        dr.pos.z = 0.002
+        dr.vel *= 0.25
+      if dr.pos.y < -0.036:
+        dr.pos.y = -0.036
+        dr.vel *= 0.25
+      dr.age += h
   s.droplets.keepItIf(it.age <= 2.2)
 
 proc acquireArmGrasp(s: VentralSim, arm: int, gProbe: JawGeometry, cmdNow: float64) =
@@ -899,6 +1025,7 @@ proc stepImpl(s: VentralSim, nFrames: int) =
     invSub = 1.0 / float64(s.params.substeps)
 
   for _ in 0 ..< nFrames:
+    let prevTips = [s.inst[0].tipWorld(), s.inst[1].tipWorld()]
     for a in 0 .. 1:
       template d: Instrument = s.inst[a]
       d.force = Vec3Zero
@@ -961,19 +1088,20 @@ proc stepImpl(s: VentralSim, nFrames: int) =
       if s.inst[0].clothGrasp.active and s.inst[1].clothGrasp.active:
         s.meshBimanualUnfurled = true
 
-      if s.meshTouched:
-        s.mesh.predictCloth(s.params.gravity, h, floorZ = 0.005, gravityScale = 0.06)
-        let yWallNear = (if s.meshBimanualUnfurled: 0.0055 else: 0.0125) + s.off.y
-        for vi in 0 ..< s.mesh.pos.len:
-          if s.mesh.pos[vi].y >= yWallNear:
-            s.mesh.vel[vi] *= 0.68
-            if s.mesh.pos[vi].y < 0.0136 + s.off.y:
-              s.mesh.pos[vi].y += (0.0136 + s.off.y - s.mesh.pos[vi].y) * 0.14
-          if s.mesh.pos[vi].y > 0.0156 + s.off.y:
-            s.mesh.pos[vi].y = 0.0156 + s.off.y
-      else:
-        for i in 0 ..< s.mesh.pos.len:
-          s.mesh.prevPos[i] = s.mesh.pos[i]
+      if not s.externalCloth:
+        if s.meshTouched:
+          s.mesh.predictCloth(s.params.gravity, h, floorZ = 0.005, gravityScale = 0.06)
+          let yWallNear = (if s.meshBimanualUnfurled: 0.0055 else: 0.0125) + s.off.y
+          for vi in 0 ..< s.mesh.pos.len:
+            if s.mesh.pos[vi].y >= yWallNear:
+              s.mesh.vel[vi] *= 0.68
+              if s.mesh.pos[vi].y < 0.0136 + s.off.y:
+                s.mesh.pos[vi].y += (0.0136 + s.off.y - s.mesh.pos[vi].y) * 0.14
+            if s.mesh.pos[vi].y > 0.0156 + s.off.y:
+              s.mesh.pos[vi].y = 0.0156 + s.off.y
+        else:
+          for i in 0 ..< s.mesh.pos.len:
+            s.mesh.prevPos[i] = s.mesh.pos[i]
 
       for vid in VesselId:
         template vs: Vessel = s.vessels[vid]
@@ -998,24 +1126,24 @@ proc stepImpl(s: VentralSim, nFrames: int) =
         s.solveAdhesions(invH2)
         s.solveFascialStitches(h, invH2)
         s.solveVessels(invH2)
-        if s.meshTouched:
+        if not s.externalCloth and s.meshTouched:
           s.mesh.solveClothConstraints(s.fem, invH2, s.tissueTears)
 
         for a in 0..1:
           if s.inst[a].femGrasp.active:
             s.inst[a].femGrasp.solvePinchGrasp(s.fem, geoms[a], invH2, subRep[a], subFemF[a])
-          elif s.inst[a].clothGrasp.active:
+          elif s.inst[a].clothGrasp.active and not s.externalCloth:
             s.inst[a].clothGrasp.solveClothGrasp(s.mesh, geoms[a], invH2, subRep[a], subClothF[a])
 
         if iter == s.params.solverIters - 1:
           solveOrganOrganContact(s.fem, int32(orgBowel), int32(orgWall), pad = 0.0005)
           solveOrganOrganContact(s.fem, int32(orgOmentum), int32(orgWall), pad = 0.0005)
-          if s.meshTouched:
+          if not s.externalCloth and s.meshTouched:
             solveClothFemContact(s.mesh, s.fem, int32(orgWall), pad = 0.0010, muS = 0.42, muD = 0.30)
 
           for a in 0..1:
             solveJawFemContact(s.fem, geoms[a], invH2, s.inst[a].femExclVerts, subRep[a])
-            if s.meshTouched:
+            if not s.externalCloth and s.meshTouched:
               solveJawClothContact(s.mesh, geoms[a], invH2, s.inst[a].clothExclVerts, subRep[a])
 
           let preClash0 = s.inst[0].pos
@@ -1044,11 +1172,12 @@ proc stepImpl(s: VentralSim, nFrames: int) =
               s.bowelLeakVert = s.bowelVerts[s.bowelVerts.len div 2]
           s.inst[a].jawAngle = s.inst[a].femGrasp.actualJawAngle
         elif s.inst[a].clothGrasp.active:
-          var dummyStress = 0.0
-          s.inst[a].clothGrasp.finalizeSubstepClothGrasp(
-            s.mesh, geoms[a], cmdNowA, invH2, subClothF[a], 9.0,
-            subRep[a], dummyStress, s.tissueTears,
-          )
+          if not s.externalCloth:
+            var dummyStress = 0.0
+            s.inst[a].clothGrasp.finalizeSubstepClothGrasp(
+              s.mesh, geoms[a], cmdNowA, invH2, subClothF[a], 9.0,
+              subRep[a], dummyStress, s.tissueTears,
+            )
           s.inst[a].jawAngle = s.inst[a].clothGrasp.actualJawAngle
 
       if sub == s.params.substeps - 1:
@@ -1065,13 +1194,13 @@ proc stepImpl(s: VentralSim, nFrames: int) =
             inc dr.squeezeFrames
           else:
             dr.squeezeFrames = 0
-        s.executeRightToolAction(geoms[1], subRep[1])
+        s.executeRightToolAction(geoms[1], subRep[1], s.params.dt)
 
       # 4. Velocity updates & fluid leaks
       let velScale = invH * s.params.damping
       for v in 0 ..< s.fem.pos.len:
         s.fem.vel[v] = if s.fem.invMass[v] <= 0.0: Vec3Zero else: (s.fem.pos[v] - s.fem.prevPos[v]) * velScale
-      if s.meshTouched:
+      if not s.externalCloth and s.meshTouched:
         s.mesh.updateClothVelocities(invH, 0.94)
       for vid in VesselId:
         template vs: Vessel = s.vessels[vid]
@@ -1093,9 +1222,18 @@ proc stepImpl(s: VentralSim, nFrames: int) =
 
       s.simTime += h
 
+    # Advance 2.5D shallow-water inferior peritoneal gutter fluid pool (zero-cost skip when dry!)
+    s.fluid.baseOffset = s.off + s.phys.curRespDisp
+    if s.fluid.active:
+      for a in 0..1:
+        s.fluid.stirWithTool(s.inst[a].tipWorld(), prevTips[a], s.params.dt)
+      let fluidG = vec3(s.params.gravity.x, s.params.gravity.y * 0.20, s.params.gravity.z)
+      s.fluid.stepShallowWater(s.params.dt, fluidG, nSubsteps = 4)
+
     if frameClash: inc s.toolCollisions
     for a in 0..1:
-      s.inst[a].arm.feedbackDvrkWrench(s.inst[a].force, s.inst[a].torque, s.params.dt)
+      if not s.externalCloth:
+        s.inst[a].arm.feedbackDvrkWrench(s.inst[a].force, s.inst[a].torque, s.params.dt)
       s.inst[a].prevCmdJawAngle = s.inst[a].cmdJawAngle
 
 # Python exports via nimpy
@@ -1175,7 +1313,7 @@ proc set_instrument_instant(h, arm: int, px, py, pz, qx, qy, qz, qw, jaw: float6
   d.prevJawAngle = d.arm.trueJaw
   d.effJawAngle = d.arm.trueJaw
   d.prevEffJawAngle = d.arm.trueJaw
-  d.toolMode = ToolMode(clamp(toolMode, 0, 3))
+  d.toolMode = ToolMode(clamp(toolMode, 0, 4))
   d.toolFired = false
   d.squeezeFrames = 0
   d.tackerFiring = false
@@ -1193,7 +1331,7 @@ proc set_instrument_target(h, arm: int, px, py, pz, qx, qy, qz, qw, jaw: float64
   d.targetQuat = qNorm(Quat(x: qx, y: qy, z: qz, w: qw))
   d.cmdJawAngle = clamp(jaw, 0.0, 1.0)
   if arm == 1:
-    let tm = ToolMode(clamp(toolMode, 0, 3))
+    let tm = ToolMode(clamp(toolMode, 0, 4))
     if d.toolMode != tm:
       d.toolMode = tm
       d.toolFired = false
@@ -1230,6 +1368,129 @@ proc get_cloth_mesh(h: int): (seq[float64], seq[int32], int32, int32) {.exportpy
     tris[3 * i + 1] = tr[1]
     tris[3 * i + 2] = tr[2]
   (packVec3s(s.mesh.pos), tris, s.mesh.nx.int32, s.mesh.ny.int32)
+
+proc set_external_cloth(h: int, enabled: bool) {.exportpy.} =
+  sims[h].externalCloth = enabled
+
+proc get_cloth_topology(h: int): (seq[float64], seq[float64], seq[int32], seq[float64], int32, int32) {.exportpy.} =
+  let s = sims[h]
+  var tris = newSeqUninit[int32](s.mesh.tris.len * 3)
+  for i, tr in s.mesh.tris:
+    tris[3 * i + 0] = tr[0]
+    tris[3 * i + 1] = tr[1]
+    tris[3 * i + 2] = tr[2]
+  (packVec3s(s.mesh.restPos), packVec3s(s.mesh.pos), tris, s.mesh.invMass, s.mesh.nx.int32, s.mesh.ny.int32)
+
+proc get_cloth_sync_state(h: int): (bool, seq[int32], seq[float64], seq[int32], seq[float64], array[2, int32]) {.exportpy.} =
+  let s = sims[h]
+  template cm: ClothMesh = s.mesh
+  let active = s.meshTouched
+  let resp = if s.phys.enabled: s.phys.curRespDisp else: Vec3Zero
+  let wallY = 0.0164 + s.off.y + resp.y
+  let floorZ = 0.0040 + s.off.z
+  let backY = -0.032 + s.off.y
+
+  var pinVerts: seq[int32]
+  var pinTargets: seq[float64]
+  var pinSources: seq[int32]
+
+  template addPin(vi: int32, pt: Vec3, src: int32) =
+    pinVerts.add(vi)
+    pinTargets.add(pt.x)
+    pinTargets.add(min(pt.y, wallY - 0.0005))
+    pinTargets.add(max(pt.z, floorZ + 0.0005))
+    pinSources.add(src)
+
+  for vi in 0 ..< cm.pos.len:
+    if cm.invMass[vi] <= 0.0:
+      addPin(int32(vi), cm.restPos[vi] + resp, 0'i32)
+
+  for pin in cm.pins:
+    if not pin.active: continue
+    let pTgt =
+      if pin.triIdx >= 0 and pin.triIdx < s.fem.surfTris.len:
+        let tr = s.fem.surfTris[pin.triIdx]
+        let (a, b, cp) = (s.fem.pos[tr.idx[0]], s.fem.pos[tr.idx[1]], s.fem.pos[tr.idx[2]])
+        let nOut = normalized(cross(b - a, cp - a), vec3(0.0, -1.0, 0.0))
+        a * pin.bw[0] + b * pin.bw[1] + cp * pin.bw[2] + nOut * pin.normalOffset
+      else:
+        pin.worldAnchor
+    addPin(pin.vertIdx, pTgt, 2'i32)
+
+  var graspMask: array[2, int32]
+  for a in 0..1:
+    template cg: ClothGrasp = s.inst[a].clothGrasp
+    if cg.active:
+      graspMask[a] = 1'i32
+      let g = s.inst[a].lastGeom
+      for anc in cg.anchors:
+        if not anc.active: continue
+        let halfGap = max(0.00020, jawClearHalfGap(g, anc.zLoc))
+        let pTgt = g.clevis + g.eHinge * anc.xLoc + g.eOpen * clamp(anc.yLoc, -halfGap, halfGap) + g.eFwd * anc.zLoc
+        addPin(anc.vertIdx, pTgt, int32(3 + a))
+
+  # Colliders: [wallY, floorZ, backY, 4*jawCaps(28), 2*clevis(6)] = 37 floats
+  var cols = newSeq[float64](37)
+  cols[0] = wallY
+  cols[1] = floorZ
+  cols[2] = backY
+  for a in 0..1:
+    let g = s.inst[a].lastGeom
+    let baseIdx = 3 + a * 14
+    # Blunt helical tacker barrel presses flat onto mesh/wall rather than plowing cloth sideways
+    let shift = if a == 1 and s.inst[1].toolMode == tmTacker: g.eFwd * (-0.0060) else: Vec3Zero
+    packVec3At(cols, baseIdx + 0, g.uBase + shift)
+    packVec3At(cols, baseIdx + 3, g.uTip + shift)
+    cols[baseIdx + 6] = g.profile.jawRadius + cm.thickness
+    packVec3At(cols, baseIdx + 7, g.lBase + shift)
+    packVec3At(cols, baseIdx + 10, g.lTip + shift)
+    cols[baseIdx + 13] = g.profile.jawRadius + cm.thickness
+    packVec3At(cols, 31 + a * 3, g.clevis)
+
+  (active, pinVerts, pinTargets, pinSources, cols, graspMask)
+
+proc set_cloth_external_state(
+  h: int,
+  posFlat, velFlat: openArray[float64],
+  arm0Force, arm0Torque, arm1Force, arm1Torque: openArray[float64],
+) {.exportpy.} =
+  let s = sims[h]
+  template cm: ClothMesh = s.mesh
+  let nv = cm.pos.len
+  if posFlat.len == nv * 3:
+    for i in 0 ..< nv:
+      let p = vec3(posFlat[3 * i], posFlat[3 * i + 1], posFlat[3 * i + 2])
+      cm.prevPos[i] = cm.pos[i]
+      cm.pos[i] = p
+  if velFlat.len == nv * 3:
+    for i in 0 ..< nv:
+      cm.vel[i] = vec3(velFlat[3 * i], velFlat[3 * i + 1], velFlat[3 * i + 2])
+
+  for tk in s.tacks.mitems:
+    if tk.vertIdx >= 0 and tk.vertIdx < nv:
+      tk.pos = cm.pos[tk.vertIdx]
+
+  if arm0Force.len == 3 and arm0Torque.len == 3:
+    let f0 = vec3(arm0Force[0], arm0Force[1], arm0Force[2])
+    let t0 = vec3(arm0Torque[0], arm0Torque[1], arm0Torque[2])
+    s.inst[0].force += f0
+    s.inst[0].torque += t0
+    if s.inst[0].clothGrasp.active:
+      s.inst[0].clothGrasp.shearForce = norm(f0)
+      s.inst[0].pinchForce = max(s.inst[0].pinchForce, s.inst[0].clothGrasp.clampForce)
+  if arm1Force.len == 3 and arm1Torque.len == 3:
+    let f1 = vec3(arm1Force[0], arm1Force[1], arm1Force[2])
+    let t1 = vec3(arm1Torque[0], arm1Torque[1], arm1Torque[2])
+    s.inst[1].force += f1
+    s.inst[1].torque += t1
+    if s.inst[1].clothGrasp.active:
+      s.inst[1].clothGrasp.shearForce = norm(f1)
+      s.inst[1].pinchForce = max(s.inst[1].pinchForce, s.inst[1].clothGrasp.clampForce)
+
+proc finalize_external_cloth_frame(h: int) {.exportpy.} =
+  let s = sims[h]
+  for a in 0..1:
+    s.inst[a].arm.feedbackDvrkWrench(s.inst[a].force, s.inst[a].torque, s.params.dt)
 
 proc get_vessel(h, vid: int): (seq[float64], float64, int32) {.exportpy.} =
   template vs: Vessel = sims[h].vessels[VesselId(clamp(vid, 0, 1))]
@@ -1341,9 +1602,84 @@ proc get_jaw_state(h, arm: int): (array[16, float64], array[3, int32]) {.exportp
     ], [nAnc, d.clothGrasp.slipEvents.int32, 10'i32])
   packJawState(d.lastGeom, d.femGrasp, d.pinchForce)
 
-proc get_telemetry(h: int): (array[10, float64], array[24, int32]) {.exportpy.} =
+proc inject_complication(
+  h, kind: int, rateMlS, initialPoolMl, splatter: float64,
+  tx, ty, tz: float64, useCustomPos: bool,
+) {.exportpy.} =
+  ## Injects a realistic intraoperative IPOM-Plus complication:
+  ##   kind=0: active adhesiolysis wall-bed ooze (controllable via atraumatic tip tamponade + suction-irrigation)
+  ##   kind=1: right rectus epigastric arterial bleed + splatter
+  ##   kind=2: enteric spill / contamination pool
+  ##   kind=3: laparoscope lens blood splatter (cleared via saline irrigation lens-wash)
   let s = sims[h]
-  var adhIntact, adhTotal, stitchesPlaced, safeTacks, unsafeTacks: int32
+  let rate = if rateMlS > 0.0: rateMlS else: 2.4
+  let fluidG = vec3(s.params.gravity.x, s.params.gravity.y * 0.20, s.params.gravity.z)
+  case kind
+  of 0:
+    let tgt = if useCustomPos: vec3(tx, ty, tz) else: vec3(0.011, 0.016, 0.040) + s.off
+    let wv = s.nearestVisceralFemVert(int32(orgWall), tgt)
+    if wv >= 0'i32:
+      s.spawnTissueBleeder(wv, int32(orgWall), rateMlS = rate, pulsatile = true, isBile = false)
+      depositFemStain(s.fem, s.fem.pos[wv], 0.014, 0.35'f32)
+    if initialPoolMl > 0.0:
+      s.fluid.addFluidVolume(vec3(0.000, -0.004, 0.010) + s.off, initialPoolMl, fsBlood, spreadRadiusM = 0.016)
+      s.bloodLossMl += initialPoolMl
+      s.fluid.stepShallowWater(s.params.dt, fluidG, nSubsteps = 4)
+  of 1:
+    s.epigastricInjured = true
+    s.vessels[vRightEpigastric].bleeding = true
+    s.vessels[vRightEpigastric].bleedNodeIdx = 6
+    if initialPoolMl > 0.0:
+      s.fluid.addFluidVolume(vec3(0.000, -0.004, 0.010) + s.off, initialPoolMl, fsBlood, spreadRadiusM = 0.015)
+      s.bloodLossMl += initialPoolMl
+      s.fluid.stepShallowWater(s.params.dt, fluidG, nSubsteps = 4)
+  of 2:
+    let p = if useCustomPos: vec3(tx, ty, tz) else: vec3(0.000, -0.004, 0.010) + s.off
+    let vol = if initialPoolMl > 0.0: initialPoolMl else: 3.5
+    s.fluid.addFluidVolume(p, vol, fsBile, spreadRadiusM = 0.015)
+    s.entericLeakMl += vol
+    depositFemStain(s.fem, p, 0.015, 0.35'f32, isBile = true)
+    s.fluid.stepShallowWater(s.params.dt, fluidG, nSubsteps = 4)
+  of 3:
+    s.lensSplatter = clamp(s.lensSplatter + (if splatter > 0.0: splatter else: 0.85), 0.0, 1.0)
+  else: discard
+  if kind != 3 and splatter > 0.0:
+    s.lensSplatter = clamp(s.lensSplatter + splatter, 0.0, 1.0)
+
+proc add_fluid_pool(h: int, wx, wy, wz, volMl: float64, species: int) {.exportpy.} =
+  let s = sims[h]
+  let sp = FluidSpecies(clamp(species, 0, 2))
+  let fluidG = vec3(s.params.gravity.x, s.params.gravity.y * 0.20, s.params.gravity.z)
+  s.fluid.addFluidVolume(vec3(wx, wy, wz), volMl, sp, spreadRadiusM = 0.015)
+  s.fluid.stepShallowWater(s.params.dt, fluidG, nSubsteps = 4)
+
+proc get_fluid_state(h: int): array[12, float64] {.exportpy.} =
+  let s = sims[h]
+  let dp = s.fluid.sampleDeepestPoolPoint()
+  var bFound = 0.0; var bx, by, bz, bCoag, bIsVessel = 0.0
+  for i in 0 ..< s.nBleeders:
+    if s.bleeders[i].active:
+      let p = s.fem.pos[s.bleeders[i].femVert]
+      bFound = 1.0; bx = p.x; by = p.y; bz = p.z
+      bCoag = s.bleeders[i].coagProgress; bIsVessel = 0.0
+      break
+  if bFound < 0.5:
+    for vid in VesselId:
+      template vs: Vessel = s.vessels[vid]
+      if vs.bleeding and vs.bleedNodeIdx >= 0:
+        let p = vs.pos[vs.bleedNodeIdx]
+        bFound = 1.0; bx = p.x; by = p.y; bz = p.z
+        bCoag = 0.0; bIsVessel = float64(ord(vid) + 1)
+        break
+  [
+    (if dp.found: 1.0 else: 0.0), dp.pos.x, dp.pos.y, dp.pos.z, dp.depthM * 1000.0,
+    bFound, bx, by, bz, bCoag, bIsVessel, s.lensSplatter,
+  ]
+
+proc get_telemetry(h: int): (array[19, float64], array[27, int32]) {.exportpy.} =
+  let s = sims[h]
+  var adhIntact, adhTotal, stitchesPlaced, safeTacks, unsafeTacks, activeBleeders: int32
+  var activeBleedRate = 0.0
   for f in s.adhesions:
     inc adhTotal
     if f.intact: inc adhIntact
@@ -1352,6 +1688,17 @@ proc get_telemetry(h: int): (array[10, float64], array[24, int32]) {.exportpy.} 
   for tk in s.tacks:
     if tk.isUnsafe: inc unsafeTacks
     else: inc safeTacks
+  for i in 0 ..< s.nBleeders:
+    if s.bleeders[i].active:
+      inc activeBleeders
+      activeBleedRate += s.bleeders[i].rateMlS * clamp(1.0 - s.bleeders[i].coagProgress, 0.0, 1.0)
+  for vid in VesselId:
+    if s.vessels[vid].bleeding:
+      inc activeBleeders
+      activeBleedRate += 4.2
+  if s.bowelInjured and s.bowelLeakVert >= 0:
+    inc activeBleeders
+    activeBleedRate += 3.6
 
   let bowelCom = s.bowelCurrentCom()
   let bowelRetrMm = max(0.0, s.bowelRestCom.y - bowelCom.y) * 1000.0
@@ -1366,9 +1713,15 @@ proc get_telemetry(h: int): (array[10, float64], array[24, int32]) {.exportpy.} 
   let outerCount = ord(s.tackOuterSupL).int32 + ord(s.tackOuterSupR).int32 + ord(s.tackOuterInfL).int32 + ord(s.tackOuterInfR).int32
   let allDoubleCrown = innerCount == 2 and outerCount == 4
   let noInjury = (not s.bowelInjured) and (not s.epigastricInjured)
+  let cleanFinish = s.bloodLossMl < 1e-6 and s.entericLeakMl < 1e-6
+  let recoveredFinish =
+    activeBleeders == 0'i32 and
+    s.fluid.bloodPoolMl < 0.65 and s.fluid.bilePoolMl < 0.45 and
+    s.lensSplatter < 0.15 and
+    s.bloodLossMl < 25.0 and s.entericLeakMl < 5.0
   let complete = ord(
     adhIntact == 0 and bowelRed and fasciaClosed and meshPos and allDoubleCrown and
-    noInjury and s.bloodLossMl < 1e-6 and s.entericLeakMl < 1e-6 and unsafeTacks == 0
+    noInjury and (cleanFinish or recoveredFinish) and unsafeTacks == 0
   ).int32
 
   let leftTarget =
@@ -1383,6 +1736,9 @@ proc get_telemetry(h: int): (array[10, float64], array[24, int32]) {.exportpy.} 
     [
       s.simTime, s.bloodLossMl, s.entericLeakMl, s.maxBowelStress,
       bowelRetrMm, gapMm, closeF, spread, cov, norm(s.inst[1].force),
+      s.fluid.totalVolMl, s.fluid.bloodPoolMl, s.fluid.bilePoolMl, s.fluid.salinePoolMl,
+      s.fluid.maxDepthMm, s.fluid.aspiratedBloodMl, s.fluid.irrigatedSalineMl,
+      s.lensSplatter, activeBleedRate,
     ],
     [
       adhIntact, adhTotal, ord(bowelRed).int32,
@@ -1394,6 +1750,7 @@ proc get_telemetry(h: int): (array[10, float64], array[24, int32]) {.exportpy.} 
       ord(s.bowelInjured).int32, ord(s.epigastricInjured).int32,
       s.tissueTears.int32, leftTarget, rightTarget,
       complete, s.toolCollisions.int32, ord(allDoubleCrown).int32,
+      activeBleeders, s.hemostasisCount.int32, s.lensWashCount.int32,
     ],
   )
 
@@ -1505,22 +1862,39 @@ proc renderVentralFrame(s: VentralSim, cam: CamParams, warpDepthSeg = false) =
   for tk in s.tacks:
     s.fb.drawHelicalTack(cam, tk.pos, tk.normal, isUnsafe = tk.isUnsafe, warmEnv = true, clinicalMetal = ap.clinicalTools)
 
-  # 7. Fluid Droplets (Crimson arterial epigastric bleed + Yellow-green enteric enterotomy leak)
+  # 7. Fluid Droplets (Crimson arterial bleed + Yellow-green enteric + Saline lavage) & Active Bleeders
   let bloodMat = makeTissueMat(rgb(228, 20, 30), specPow = 54.0'f32, specGain = 0.72'f32, fresnel = 0.28'f32, texAmp = 0.0'f32, texKind = tkNone, bumpAmp = 0.0'f32, sss = 0.45'f32)
   let entMat = makeTissueMat(rgb(154, 178, 34), specPow = 48.0'f32, specGain = 0.62'f32, fresnel = 0.24'f32, texAmp = 0.0'f32, texKind = tkNone, bumpAmp = 0.0'f32, sss = 0.40'f32)
+  let salineMat = makeTissueMat(rgb(206, 238, 252), specPow = 76.0'f32, specGain = 0.88'f32, fresnel = 0.34'f32, texAmp = 0.0'f32, texKind = tkNone, bumpAmp = 0.0'f32, sss = 0.15'f32)
   for dr in s.droplets:
-    if dr.isEnteric:
+    if dr.isSaline:
+      s.fb.drawSphere(cam, dr.pos, 0.00085, salineMat, SegSmoke, minPixelRadius = 0.75)
+    elif dr.isEnteric:
       s.fb.drawSphere(cam, dr.pos, 0.00120, entMat, SegBileEnteric, minPixelRadius = 1.0)
     else:
       s.fb.drawSphere(cam, dr.pos, 0.00115, bloodMat, SegBlood, minPixelRadius = 1.0)
+  for bi in 0 ..< s.nBleeders:
+    template bl: TissueBleeder = s.bleeders[bi]
+    if not bl.active: continue
+    let p = s.fem.pos[bl.femVert] + vec3(0.0, -0.0014, 0.0)
+    let rBl = 0.0014 * (0.45 + 0.55 * (1.0 - bl.coagProgress))
+    s.fb.drawSphere(cam, p, rBl, (if bl.isBile: entMat else: bloodMat), (if bl.isBile: SegBileEnteric else: SegBlood), minPixelRadius = 1.1)
 
-  # 8. Articulated Bimanual Instruments (+ curved metallic suture needle when Right is in tmNeedleDriver!)
+  # 8. Articulated Bimanual Instruments (+ curved needle + trumpet-valve suction-irrigator!)
   for a in 0..1:
     template d: Instrument = s.inst[a]
     let segId = if a == 0: SegToolLeft else: SegToolRight
     if a == 1 and d.toolMode == tmTacker:
       let (tCol, _) = ap.styleToolColors(rgb(32, 198, 214), rgb(206, 232, 244), 2)
       s.fb.drawHelicalTacker(cam, d.lastGeom, tCol, segId, firing = d.tackerFiring, warmEnv = true, clinicalMetal = ap.clinicalTools)
+    elif a == 1 and d.toolMode == tmSuctionIrrigator:
+      let (sCol, _) = ap.styleToolColors(rgb(34, 198, 168), rgb(212, 224, 236), 1)
+      s.fb.drawSuctionIrrigator(
+        cam, d.lastGeom, sCol, segId,
+        suctionStrength = float32(s.suctionStrength),
+        irrigateStrength = float32(s.irrigateStrength),
+        warmEnv = true,
+      )
     else:
       let (tbCollar, tbJaw, tVar) =
         if a == 0: (rgb(56, 148, 245), rgb(202, 218, 236), 0)
@@ -1530,6 +1904,7 @@ proc renderVentralFrame(s: VentralSim, cam: CamParams, warpDepthSeg = false) =
           of tmScissors: (rgb(238, 68, 138), rgb(236, 238, 246), 3)
           of tmNeedleDriver: (rgb(138, 92, 246), rgb(228, 232, 244), 4)
           of tmTacker: (rgb(32, 198, 214), rgb(206, 232, 244), 2)
+          of tmSuctionIrrigator: (rgb(34, 198, 168), rgb(212, 224, 236), 1)
       let (collarCol, jawCol) = ap.styleToolColors(tbCollar, tbJaw, tVar)
       s.fb.drawInstrument(cam, d.lastGeom, collarCol, jawCol, segId, warmEnv = true)
 
@@ -1548,7 +1923,11 @@ proc renderVentralFrame(s: VentralSim, cam: CamParams, warpDepthSeg = false) =
         let tailEnd = hold + qRot(d.quat, vec3(0.0110, -0.0045, -0.0040))
         s.fb.drawCapsule(cam, nPts[0], tailEnd, 0.00040, sutMat, SegSuture, minPixelRadius = 0.70)
 
-  s.fb.applyOptics(cam, s.optics, warmCavity = true, warpDepthSeg = warpDepthSeg)
+  # 9. Volumetric 2.5D Beer-Lambert peritoneal fluid pool + dynamic lens blood splatter
+  if s.fluid.active:
+    s.fb.drawFluidBasin(cam, s.fluid, simTime = s.simTime)
+
+  s.fb.applyOptics(cam, s.optics, warmCavity = true, warpDepthSeg = warpDepthSeg, dynSplatter = float32(s.lensSplatter))
 
 proc render_camera(
   h: int, ex, ey, ez, tx, ty, tz, ux, uy, uz, fovDeg: float64,

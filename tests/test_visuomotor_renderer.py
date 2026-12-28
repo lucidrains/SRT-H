@@ -103,7 +103,7 @@ def test_1_zbuffer_depth_occlusion_stereo_and_determinism():
     for k in ('joint_state', 'tactile', 'images', 'depth', 'segmentation'):
         assert np.array_equal(obs1[k], obs2[k]), f'non-deterministic {k}'
 
-    assert obs1['joint_state'].shape == (24,)
+    assert obs1['joint_state'].shape == (25,)
     assert obs1['tactile'].shape == (18,)
     assert obs1['images'].shape == (4, 96, 96, 3) and obs1['images'].dtype == np.uint8
     assert obs1['depth'].shape == (4, 96, 96) and obs1['depth'].dtype == np.float32
@@ -147,13 +147,17 @@ def test_1_zbuffer_depth_occlusion_stereo_and_determinism():
 
 def test_2_surgical_semantics_visible_across_all_three_envs():
     """Verify organs, vessels, blood/bile, cautery smoke, Endobag, needle, and suture render cleanly."""
-    # 1. Cholecystectomy: unsafe cut shows blood + bile droplets
+    # 1. Cholecystectomy: clean anatomy shows all organs & vessels; unsafe cut floods pool with blood + bile
+    env_c = make_env('cholecystectomy')
+    env_c.reset(seed = 0)
+    cam_c = env_c._all_cameras(160, 120)['endo_main']
+    buf_c0 = env_c.sim.render_camera(cam_c, include_depth = True, include_seg = True)
+    segs_c0 = set(np.unique(buf_c0['seg']).tolist())
+    assert {SEG_ORGAN_0, SEG_ORGAN_1, SEG_VESSEL_1, SEG_VESSEL_2, SEG_TOOL_LEFT, SEG_TOOL_RIGHT}.issubset(segs_c0)
     sim_bad, _ = run_unsafe_cut_demo(cut_artery = True, cut_duct = True, seed = 0)
-    cam_c = make_env('cholecystectomy')._all_cameras(160, 120)['endo_main']
     buf_c = sim_bad.render_camera(cam_c, include_depth = True, include_seg = True)
     segs_c = set(np.unique(buf_c['seg']).tolist())
-    assert {SEG_ORGAN_0, SEG_ORGAN_1, SEG_VESSEL_1, SEG_VESSEL_2, SEG_TOOL_LEFT, SEG_TOOL_RIGHT}.issubset(segs_c)
-    assert SEG_BLOOD in segs_c and SEG_BILE_ENTERIC in segs_c
+    assert {SEG_ORGAN_0, SEG_ORGAN_1, SEG_TOOL_LEFT, SEG_TOOL_RIGHT, SEG_BLOOD, SEG_BILE_ENTERIC}.issubset(segs_c)
 
     # 2. Appendectomy: Endobag + active bipolar cautery smoke + non-privileged pixels mode
     env_a = make_env(
@@ -162,7 +166,7 @@ def test_2_surgical_semantics_visible_across_all_three_envs():
         include_depth = True, include_seg = True,
     )
     obs_a, _ = env_a.reset(seed = 0)
-    assert obs_a['joint_state'].shape == (24,)
+    assert obs_a['joint_state'].shape == (25,)
     assert obs_a['tactile'].shape == (18,)
     assert obs_a['images'].shape == (4, 84, 84, 3)
     segs_a0 = set(np.unique(obs_a['segmentation'][0]).tolist())
@@ -201,7 +205,7 @@ def test_2_surgical_semantics_visible_across_all_three_envs():
         include_depth = True, include_seg = True,
     )
     obs_h, _ = env_h.reset(seed = 0)
-    assert obs_h['joint_state'].shape == (23,)
+    assert obs_h['joint_state'].shape == (24,)
     assert obs_h['tactile'].shape == (18,)
     assert obs_h['images'].shape == (4, 84, 84, 3)
     segs_h = set(np.unique(obs_h['segmentation'][0]).tolist())
@@ -221,7 +225,7 @@ def test_2_surgical_semantics_visible_across_all_three_envs():
         include_depth = True, include_seg = True,
     )
     obs_v, _ = env_v.reset(seed = 0)
-    assert obs_v['joint_state'].shape == (24,)
+    assert obs_v['joint_state'].shape == (25,)
     assert obs_v['tactile'].shape == (18,)
     assert obs_v['images'].shape == (4, 84, 84, 3)
     segs_v = set(np.unique(obs_v['segmentation'][0]).tolist())
@@ -272,7 +276,7 @@ def test_4_end_to_end_visuomotor_srt_h_training_and_rollout():
     )
     demo = collect_chole_demo(env, seed = 0, randomize_scale = 0.002)
     assert demo.is_success and demo.images is not None
-    assert demo.states.shape[1] == 24
+    assert demo.states.shape[1] == 25
     assert demo.images.shape[1:] == (4, 64, 64, 3)
 
     ds = build_demo_dataset([demo], action_chunk_len = 6, pad_left_jaw = -1.0, pad_right_jaw = 1.0)
@@ -384,7 +388,7 @@ def test_4_end_to_end_visuomotor_srt_h_training_and_rollout():
     env_h = make_env('inguinal_hernia', obs_mode = 'pixels', obs_image_size = (64, 64), max_steps = 460)
     demo_h = collect_hernia_demo(env_h, seed = 0, randomize_scale = 0.0)
     assert demo_h.is_success and demo_h.images is not None
-    assert demo_h.states.shape[1] == 23
+    assert demo_h.states.shape[1] == 24
     ds_h = build_demo_dataset([demo_h], action_chunk_len = 4, pad_left_jaw = -1.0, pad_right_jaw = 1.0)
     srt_h = build_srt_policy(
         hierarchical = True, dim_joint = env_h.joint_dim, dim_tactile = env_h.tactile_dim,
@@ -435,7 +439,7 @@ def test_5_appendectomy_state_to_vision_dagger_distillation_smoke(tmp_path):
     )
 
     student = out['student']
-    assert out['dataset'].obs_mean.shape == (24,) and out['dataset'].tac_mean.shape == (18,)
+    assert out['dataset'].obs_mean.shape == (25,) and out['dataset'].tac_mean.shape == (18,)
     assert len(out['srt_hist']['total']) > 0 and all(np.isfinite(out['srt_hist']['total']))
     assert len(out['srt_hist']['aux']) > 0 and all(np.isfinite(out['srt_hist']['aux']))
     assert 0.0 <= out['hlp_acc'] <= 1.0
@@ -482,7 +486,7 @@ def test_6_inguinal_hernia_state_to_vision_dagger_distillation_smoke(tmp_path):
     )
 
     student = out['student']
-    assert out['dataset'].obs_mean.shape == (23,) and out['dataset'].tac_mean.shape == (18,)
+    assert out['dataset'].obs_mean.shape == (24,) and out['dataset'].tac_mean.shape == (18,)
     assert len(out['srt_hist']['total']) > 0 and all(np.isfinite(out['srt_hist']['total']))
     assert len(out['srt_hist']['aux']) > 0 and all(np.isfinite(out['srt_hist']['aux']))
     assert 0.0 <= out['hlp_acc'] <= 1.0
@@ -528,7 +532,7 @@ def test_7_ventral_hernia_state_to_vision_dagger_distillation_smoke(tmp_path):
     )
 
     student = out['student']
-    assert out['dataset'].obs_mean.shape == (24,) and out['dataset'].tac_mean.shape == (18,)
+    assert out['dataset'].obs_mean.shape == (25,) and out['dataset'].tac_mean.shape == (18,)
     assert len(out['srt_hist']['total']) > 0 and all(np.isfinite(out['srt_hist']['total']))
     assert len(out['srt_hist']['aux']) > 0 and all(np.isfinite(out['srt_hist']['aux']))
     assert 0.0 <= out['hlp_acc'] <= 1.0

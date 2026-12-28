@@ -605,3 +605,17 @@ proc depositClothStain*(
     if d2 < r2:
       let f = float32(1.0 - sqrt(d2) * invR)
       cm.bloodStain[i] = min(1.0'f32, cm.bloodStain[i] + amount * f * f)
+
+proc washClothStain*(
+  cm: var ClothMesh, p: Vec3, radius: float64, amount: float32,
+) =
+  ## Rinses persistent wet blood stain off peritoneal flaps & surgical meshes during saline lavage.
+  if amount <= 0.0'f32 or cm.pos.len == 0 or cm.bloodStain.len != cm.pos.len: return
+  let r2 = radius * radius
+  let invR = 1.0 / max(radius, 1e-6)
+  for i in 0 ..< cm.pos.len:
+    if cm.bloodStain[i] <= 0.0'f32: continue
+    let d2 = norm2(cm.pos[i] - p)
+    if d2 < r2:
+      let f = float32(1.0 - sqrt(d2) * invR)
+      cm.bloodStain[i] = max(0.0'f32, cm.bloodStain[i] - amount * f)

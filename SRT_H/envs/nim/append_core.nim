@@ -9,11 +9,11 @@
 
 import std/[math, sequtils]
 import nimpy
-import ./[math3d, fem, contact, dvrk, optics, cavity, fascia, render, appearance, physiology]
+import ./[math3d, fem, contact, dvrk, optics, cavity, fascia, fluid, render, appearance, physiology]
 
 type
   ToolMode = enum
-    tmDissector = 0, tmCautery = 1, tmEndoloop = 2, tmScissors = 3
+    tmDissector = 0, tmCautery = 1, tmEndoloop = 2, tmScissors = 3, tmSuctionIrrigator = 4
 
   VesselId = enum
     vIleocolicArtery = 0, vAppendicealBase = 1, vAppendicealArtery = 2
@@ -28,7 +28,7 @@ type
     epTissue = 0, epVessel = 1
 
   DropletKind = enum
-    dkBlood = 0, dkEnteric = 1, dkSmoke = 2
+    dkBlood = 0, dkEnteric = 1, dkSmoke = 2, dkSaline = 3
 
   Vessel = object
     radius, stretchCompliance, bendCompliance: float64
@@ -118,6 +118,11 @@ type
     phys: PhysiologyParams
     cavityOff: Vec3
     surround: StaticVisMesh
+    fluid: FluidBasin
+    bleeders: array[MaxBleeders, TissueBleeder]
+    nBleeders: int
+    suctionStrength, irrigateStrength, lensSplatter, smokeLevel: float64
+    hemostasisCount, lensWashCount: int
     fb: FrameBuffer
 
 const
@@ -140,6 +145,7 @@ func toolProfile(arm: int, mode: ToolMode, jawLen, shaftLen: float64): JawProfil
   of tmCautery: profileCautery(jawLen, shaftLen)
   of tmEndoloop: profileEndoloop(jawLen, shaftLen)
   of tmScissors: profileScissors(jawLen, shaftLen)
+  of tmSuctionIrrigator: profileSuctionIrrigator(jawLen, shaftLen)
 
 func defaultAppendArm(arm: int): DvrkArm =
   if arm == 0:
@@ -240,6 +246,12 @@ proc resetState(s: AppendSim) =
   s.anatomyVariant = 0'i32
   s.cavityOff = Vec3Zero
   s.surround.clear()
+  s.fluid.clear()
+  s.nBleeders = 0
+  for i in 0 ..< MaxBleeders: s.bleeders[i] = TissueBleeder()
+  s.suctionStrength = 0.0; s.irrigateStrength = 0.0
+  s.lensSplatter = 0.0; s.smokeLevel = 0.0
+  s.hemostasisCount = 0; s.lensWashCount = 0
   s.fb.opticsScratch.resetOpticsRuntime()
   s.phys.resetPhysiologyRuntime()
 
@@ -352,6 +364,7 @@ proc initAnatomyImpl(
   s.fem.buildVisualSkin()
   s.cavityOff = off
   s.surround.buildAppendSurroundingAnatomy(off, variant)
+  s.fluid.initAppendBasin(off)
 
   # 4. Tubular structures: protected Ileocolic Artery, Appendiceal Base, Appendiceal Artery
   proc buildVessel(vid: VesselId, radius: float64, pts: seq[Vec3], totalMass: float64, pinEnd: bool, preserveCurve = false) =
@@ -562,9 +575,38 @@ proc recomputeVesselLeaks(s: AppendSim, vid: VesselId) =
     vs.cleanlyDivided = false
 
 proc emitSmoke(s: AppendSim, p: Vec3) =
+  s.smokeLevel = min(1.0, s.smokeLevel + 0.08)
   if s.droplets.len < 280 and s.rand01() < 0.45:
     let jit = vec3((s.rand01() - 0.5) * 0.015, (s.rand01() - 0.5) * 0.015, 0.025 + s.rand01() * 0.020)
     s.droplets.add(FluidDroplet(kind: dkSmoke, pos: p, vel: jit))
+
+proc spawnTissueBleeder(s: AppendSim, femVert, organId: int32, rateMlS = 2.6, pulsatile = true, isBile = false) =
+  if femVert < 0'i32 or femVert >= int32(s.fem.pos.len): return
+  for i in 0 ..< s.nBleeders:
+    if s.bleeders[i].active and s.bleeders[i].femVert == femVert:
+      s.bleeders[i].rateMlS = max(s.bleeders[i].rateMlS, rateMlS)
+      s.bleeders[i].coagProgress = min(s.bleeders[i].coagProgress, 0.25)
+      return
+  for i in 0 ..< s.nBleeders:
+    if not s.bleeders[i].active:
+      s.bleeders[i] = TissueBleeder(active: true, femVert: femVert, organId: organId, rateMlS: rateMlS, coagProgress: 0.0, pulsatile: pulsatile, isBile: isBile)
+      return
+  if s.nBleeders < MaxBleeders:
+    s.bleeders[s.nBleeders] = TissueBleeder(active: true, femVert: femVert, organId: organId, rateMlS: rateMlS, coagProgress: 0.0, pulsatile: pulsatile, isBile: isBile)
+    inc s.nBleeders
+
+proc nearestVisceralFemVert(s: AppendSim, organId: int32, target: Vec3): int32 =
+  var bestV = -1'i32; var bestD2 = 1e9
+  for v in 0 ..< s.fem.pos.len:
+    if s.fem.groupId[v] == organId and s.fem.invMass[v] > 0.0:
+      let d2 = norm2(s.fem.pos[v] - target)
+      if d2 < bestD2: (bestD2 = d2; bestV = int32(v))
+  if bestV < 0'i32:
+    for v in 0 ..< s.fem.pos.len:
+      if s.fem.groupId[v] == organId:
+        let d2 = norm2(s.fem.pos[v] - target)
+        if d2 < bestD2: (bestD2 = d2; bestV = int32(v))
+  bestV
 
 proc findEnclosedVessel(
   s: AppendSim, g: JawGeometry, minComp: float64, skipAlreadyCut: bool,
@@ -591,6 +633,8 @@ proc executeRightToolAction(s: AppendSim, g1: JawGeometry, cecumStress: float64,
   let spreadingNow = g1.halfAng > g1.prevHalfAng + 0.0008 or (d.effJawAngle > d.prevEffJawAngle + 0.08)
   let movingNow = norm(d.pos - d.prevPos) > 1e-4
   d.cauteryActive = false
+  s.suctionStrength = 0.0
+  s.irrigateStrength = 0.0
 
   case d.toolMode
   of tmDissector:
@@ -693,10 +737,27 @@ proc executeRightToolAction(s: AppendSim, g1: JawGeometry, cecumStress: float64,
         heatedAny = true
         heatPt = enc.worldPt
       if changed:
+        let wasLeak = vs.proxLeaking or vs.distLeaking
         s.recomputeVesselLeaks(vid)
+        if wasLeak and not (vs.proxLeaking or vs.distLeaking):
+          inc s.hemostasisCount
+    # Bipolar RF hemostasis of active mesoappendix-bed parenchymal tissue bleeders
+    let midJaw = g1.clevis + g1.eFwd * (0.62 * g1.profile.jawLength)
+    for bi in 0 ..< s.nBleeders:
+      template bl: TissueBleeder = s.bleeders[bi]
+      if not bl.active or bl.isBile: continue
+      let pBl = s.fem.pos[bl.femVert]
+      if min(norm(tip - pBl), norm(midJaw - pBl)) < 0.0105:
+        bl.coagProgress = min(1.0, bl.coagProgress + 2.4 * frameDt)
+        heatedAny = true
+        heatPt = pBl
+        if bl.coagProgress >= 1.0:
+          bl.active = false
+          inc s.hemostasisCount
     if heatedAny:
       applyActionWrench(rep1, g1, heatPt, g1.eFwd * (-1.1), 1.4)
       s.emitSmoke(heatPt)
+      s.smokeLevel = min(1.0, s.smokeLevel + 0.14)
 
   of tmEndoloop:
     d.graspingBag = false
@@ -779,6 +840,45 @@ proc executeRightToolAction(s: AppendSim, g1: JawGeometry, cecumStress: float64,
           vs.pos[k] += u * (0.0022 * sc)
           vs.vel[k] += u * (0.16 * sc)
     s.recomputeVesselLeaks(hit.vid)
+
+  of tmSuctionIrrigator:
+    d.graspingBag = false
+    if d.effJawAngle < 0.35:
+      let sStr = clamp((0.35 - d.effJawAngle) / 0.35, 0.0, 1.0)
+      s.suctionStrength = sStr
+      let asp = s.fluid.aspirateAt(tip, maxRateMlS = 18.0 * sStr, dt = frameDt, radiusM = 0.017, zClearanceM = 0.014)
+      if asp.totalMl > 1e-5:
+        applyActionWrench(rep1, g1, tip, g1.eFwd * (-0.28 * sStr), 0.25 * sStr)
+      s.smokeLevel = max(0.0, s.smokeLevel - 2.6 * sStr * frameDt)
+      for dr in s.droplets.mitems:
+        if dr.kind == dkSmoke:
+          let toTip = tip - dr.pos
+          let dist = norm(toTip)
+          if dist < 0.007:
+            dr.age = 9.9
+          elif dist < 0.028:
+            dr.vel += (toTip / max(dist, 1e-5)) * (0.35 * sStr)
+      washFemStain(s.fem, tip, radius = 0.012, amount = float32(0.45 * sStr * frameDt))
+    elif d.effJawAngle > 0.72:
+      let iStr = clamp((d.effJawAngle - 0.72) / 0.28, 0.0, 1.0)
+      s.irrigateStrength = iStr
+      let jetPt = tip + g1.eFwd * 0.011
+      let dSal = 11.0 * iStr * frameDt
+      s.fluid.addFluidVolume(jetPt, dSal, fsSaline, spreadRadiusM = 0.0085, radialKick = 1.4e-6 * iStr)
+      s.fluid.irrigatedSalineMl += dSal
+      washFemStain(s.fem, jetPt, radius = 0.018, amount = float32(1.55 * iStr * frameDt))
+      applyActionWrench(rep1, g1, tip, g1.eFwd * (-0.22 * iStr), 0.18 * iStr)
+      for _ in 0..1:
+        if s.droplets.len < 280:
+          let jit = vec3((s.rand01() - 0.5) * 0.035, (s.rand01() - 0.5) * 0.035, (s.rand01() - 0.5) * 0.030)
+          s.droplets.add(FluidDroplet(kind: dkSaline, pos: tip + g1.eFwd * 0.002, vel: g1.eFwd * (0.14 * iStr) + jit))
+      if s.lensSplatter > 0.0:
+        let prevSpl = s.lensSplatter
+        let towardScope = tip.y < (s.cavityOff.y - 0.010) or g1.eFwd.y < -0.15
+        let washRate = if towardScope: 2.6 else: 0.45
+        s.lensSplatter = max(0.0, s.lensSplatter - washRate * iStr * frameDt)
+        if prevSpl > 0.01 and s.lensSplatter <= 0.01:
+          inc s.lensWashCount
 
 # XPBD constraint solvers
 
@@ -915,17 +1015,25 @@ proc updateThermalAndLoops(s: AppendSim, h: float64) =
       lp.tightness = min(1.0, lp.tightness + 8.5 * h)
 
 proc updateFluidLeaks(s: AppendSim, h: float64) =
+  let artPulse =
+    if s.phys.enabled: 0.55 + 1.15 * s.phys.evalArteryPulse(s.simTime, 0.015)
+    else: 1.0 + 0.45 * sin(2.0 * PI * 1.25 * s.simTime)
+
   for vid in VesselId:
     template vs: Vessel = s.vessels[vid]
     if vs.cutSegIdx < 0: continue
     let kind = if vid == vAppendicealBase: dkEnteric else: dkBlood
-    let pulse = if kind == dkBlood: 1.0 + 0.45 * sin(2.0 * PI * 1.25 * s.simTime) else: 0.65
+    let species = if vid == vAppendicealBase: fsBile else: fsBlood
+    let pulse = if kind == dkBlood: artPulse else: 0.65
 
     proc emit(nodeIdx, dirSign: int, rateMlS: float64) =
       let dvol = rateMlS * pulse * h
       if kind == dkBlood: s.bloodLossMl += dvol else: s.entericLeakMl += dvol
+      let p = s.vessels[vid].pos[nodeIdx]
+      s.fluid.addFluidVolume(p, dvol, species, spreadRadiusM = 0.0055, radialKick = 0.35e-6 * pulse)
+      if kind == dkBlood and rateMlS >= 3.0:
+        s.lensSplatter = min(1.0, s.lensSplatter + 0.14 * pulse * h)
       if s.droplets.len < 280 and s.rand01() < (if kind == dkBlood: 0.36 else: 0.24):
-        let p = s.vessels[vid].pos[nodeIdx]
         var tang = vec3(float64(dirSign), 0.0, 0.2)
         if dirSign > 0 and nodeIdx > 0: tang = p - s.vessels[vid].pos[nodeIdx - 1]
         elif dirSign < 0 and nodeIdx + 1 < s.vessels[vid].pos.len: tang = p - s.vessels[vid].pos[nodeIdx + 1]
@@ -944,18 +1052,46 @@ proc updateFluidLeaks(s: AppendSim, h: float64) =
     if vs.proxLeaking: emit(vs.cutSegIdx, 1, proxRate)
     if vs.distLeaking: emit(vs.cutSegIdx + 1, -1, distRate)
 
+  for bi in 0 ..< s.nBleeders:
+    template bl: TissueBleeder = s.bleeders[bi]
+    if not bl.active: continue
+    let effRate = bl.rateMlS * clamp(1.0 - bl.coagProgress, 0.0, 1.0)
+    if effRate <= 1e-5:
+      bl.active = false
+      continue
+    let pulse = if bl.pulsatile: artPulse else: 0.85
+    let dvol = effRate * pulse * h
+    let p = s.fem.pos[bl.femVert]
+    if bl.isBile:
+      s.entericLeakMl += dvol
+      s.fluid.addFluidVolume(p + vec3(0.0, -0.008, 0.0), dvol, fsBile, spreadRadiusM = 0.0055, radialKick = 0.20e-6)
+    else:
+      s.bloodLossMl += dvol
+      s.fluid.addFluidVolume(p + vec3(0.0, -0.008, 0.0), dvol, fsBlood, spreadRadiusM = 0.0058, radialKick = 0.30e-6 * pulse)
+    if s.droplets.len < 280 and s.rand01() < clamp(0.18 + 0.10 * effRate, 0.10, 0.42):
+      let dk = if bl.isBile: dkEnteric else: dkBlood
+      let jet = vec3((s.rand01() - 0.5) * 0.045, -0.055 - 0.035 * pulse, 0.030 + 0.040 * pulse)
+      s.droplets.add(FluidDroplet(kind: dk, pos: p + vec3(0.0, -0.0018, 0.0), vel: jet))
+      depositFemStain(s.fem, p, 0.011, 0.08'f32, isBile = bl.isBile)
+
   for dr in s.droplets.mitems:
     if dr.kind == dkSmoke:
       dr.vel += vec3(0.0, 0.0, 0.08) * h
       dr.vel *= 0.985
       dr.pos += dr.vel * h
+      dr.age += h
+    elif dr.kind == dkSaline:
+      dr.vel += s.params.gravity * h
+      dr.pos += dr.vel * h
+      dr.age += h * 3.8
+      if dr.pos.z < 0.008: dr.age = 2.5
     else:
       dr.vel += s.params.gravity * h
       dr.pos += dr.vel * h
       if dr.age < 0.45 and s.rand01() < 0.04:
         depositFemStain(s.fem, dr.pos, 0.010, 0.07'f32, isBile = (dr.kind == dkEnteric))
       if dr.pos.z < 0.002: (dr.pos.z = 0.002; dr.vel *= 0.3)
-    dr.age += h
+      dr.age += h
   s.droplets.keepItIf((it.kind == dkSmoke and it.age <= 0.75) or (it.kind != dkSmoke and it.age <= 2.0))
 
 proc stepImpl(s: AppendSim, nFrames: int) =
@@ -965,6 +1101,7 @@ proc stepImpl(s: AppendSim, nFrames: int) =
   let emptyExcl: array[0, int32] = []
 
   for _ in 0 ..< nFrames:
+    let prevTips = [s.inst[0].tipWorld(), s.inst[1].tipWorld()]
     for a in 0..1:
       template d: Instrument = s.inst[a]
       d.force = Vec3Zero; d.torque = Vec3Zero; d.pinchForce = 0.0
@@ -1127,6 +1264,14 @@ proc stepImpl(s: AppendSim, nFrames: int) =
     s.inst[1].torque += actRep.torque
     s.inst[1].pinchForce = max(s.inst[1].pinchForce, actRep.pinchForce)
 
+    # Advance 2.5D shallow-water right iliac fossa basin + tool ripples (zero-cost skip when dry!)
+    s.fluid.baseOffset = s.cavityOff + s.phys.curRespDisp
+    if s.fluid.active:
+      for a in 0..1:
+        s.fluid.stirWithTool(s.inst[a].tipWorld(), prevTips[a], s.params.dt)
+      s.fluid.stepShallowWater(s.params.dt, s.params.gravity, nSubsteps = 4)
+    s.smokeLevel = max(0.0, s.smokeLevel - 0.55 * s.params.dt)
+
     if frameClash: inc s.toolCollisions
     for a in 0..1:
       s.inst[a].arm.feedbackDvrkWrench(s.inst[a].force, s.inst[a].torque, s.params.dt)
@@ -1205,7 +1350,7 @@ proc set_instrument_instant(h, arm: int, px, py, pz, qx, qy, qz, qw, jaw: float6
   d.cmdJawAngle = d.arm.trueJaw; d.prevCmdJawAngle = d.arm.trueJaw
   d.jawAngle = d.arm.trueJaw; d.prevJawAngle = d.arm.trueJaw
   d.effJawAngle = d.arm.trueJaw; d.prevEffJawAngle = d.arm.trueJaw
-  d.toolMode = ToolMode(clamp(toolMode, 0, 3))
+  d.toolMode = ToolMode(clamp(toolMode, 0, 4))
   d.toolFired = false; d.squeezeFrames = 0
   d.wasOpenBeforeClose = d.arm.trueJaw > 0.45
   d.graspingBag = false; d.cauteryActive = false
@@ -1221,7 +1366,7 @@ proc set_instrument_target(h, arm: int, px, py, pz, qx, qy, qz, qw, jaw: float64
   d.targetQuat = qNorm(Quat(x: qx, y: qy, z: qz, w: qw))
   d.cmdJawAngle = clamp(jaw, 0.0, 1.0)
   if arm == 1:
-    let tm = ToolMode(clamp(toolMode, 0, 3))
+    let tm = ToolMode(clamp(toolMode, 0, 4))
     if d.toolMode != tm:
       d.toolMode = tm; d.toolFired = false; d.squeezeFrames = 0
       d.graspingBag = false; d.cauteryActive = false
@@ -1322,14 +1467,102 @@ proc get_appendix_pose(h: int): array[9, float64] {.exportpy.} =
     bs = bs / float64(s.appBaseVerts.len)
   [c.x, c.y, c.z, tp.x, tp.y, tp.z, bs.x, bs.y, bs.z]
 
-proc get_telemetry(h: int): (array[14, float64], array[24, int32]) {.exportpy.} =
+proc inject_complication(
+  h, kind: int, rateMlS, initialPoolMl, splatter: float64,
+  tx, ty, tz: float64, useCustomPos: bool,
+) {.exportpy.} =
+  ## Injects a realistic intraoperative appendectomy complication:
+  ##   kind=0: pulsatile mesoappendix-bed arteriole bleed (coagulable via bipolar RF cautery)
+  ##   kind=1: unsealed appendiceal-artery cut hemorrhage + arterial splatter
+  ##   kind=2: enteric spill / contamination pool
+  ##   kind=3: laparoscope lens blood splatter (cleared via saline irrigation lens-wash)
   let s = sims[h]
-  var winIntact, winTotal, leafIntact, leafTotal, baseLoops: int32
+  let rate = if rateMlS > 0.0: rateMlS else: 2.6
+  case kind
+  of 0:
+    let tgt = if useCustomPos: vec3(tx, ty, tz) else: vec3(0.012, 0.011, 0.020) + s.cavityOff
+    let mv = s.nearestVisceralFemVert(int32(orgMesoBed), tgt)
+    if mv >= 0'i32:
+      s.spawnTissueBleeder(mv, int32(orgMesoBed), rateMlS = rate, pulsatile = true, isBile = false)
+      depositFemStain(s.fem, s.fem.pos[mv], 0.013, 0.35'f32, isBile = false)
+    if initialPoolMl > 0.0:
+      s.fluid.addFluidVolume(vec3(0.002, -0.005, 0.012) + s.cavityOff, initialPoolMl, fsBlood, spreadRadiusM = 0.016)
+      s.bloodLossMl += initialPoolMl
+      s.fluid.stepShallowWater(s.params.dt, s.params.gravity, nSubsteps = 4)
+  of 1:
+    template art: Vessel = s.vessels[vAppendicealArtery]
+    let cutI = clamp(art.segCut.len div 2, 2, art.segCut.len - 3)
+    art.segCut[cutI] = true
+    art.cutSegIdx = cutI
+    s.recomputeVesselLeaks(vAppendicealArtery)
+    if initialPoolMl > 0.0:
+      s.fluid.addFluidVolume(art.pos[cutI], initialPoolMl, fsBlood, spreadRadiusM = 0.015)
+      s.bloodLossMl += initialPoolMl
+      s.fluid.stepShallowWater(s.params.dt, s.params.gravity, nSubsteps = 4)
+  of 2:
+    let p = if useCustomPos: vec3(tx, ty, tz) else: vec3(0.002, -0.005, 0.012) + s.cavityOff
+    let vol = if initialPoolMl > 0.0: initialPoolMl else: 3.5
+    s.fluid.addFluidVolume(p, vol, fsBile, spreadRadiusM = 0.015)
+    s.entericLeakMl += vol
+    depositFemStain(s.fem, p, 0.015, 0.35'f32, isBile = true)
+    s.fluid.stepShallowWater(s.params.dt, s.params.gravity, nSubsteps = 4)
+  of 3:
+    s.lensSplatter = clamp(s.lensSplatter + (if splatter > 0.0: splatter else: 0.85), 0.0, 1.0)
+  else: discard
+  if kind != 3 and splatter > 0.0:
+    s.lensSplatter = clamp(s.lensSplatter + splatter, 0.0, 1.0)
+
+proc add_fluid_pool(h: int, wx, wy, wz, volMl: float64, species: int) {.exportpy.} =
+  let s = sims[h]
+  let sp = FluidSpecies(clamp(species, 0, 2))
+  s.fluid.addFluidVolume(vec3(wx, wy, wz), volMl, sp, spreadRadiusM = 0.015)
+  s.fluid.stepShallowWater(s.params.dt, s.params.gravity, nSubsteps = 4)
+
+proc get_fluid_state(h: int): array[12, float64] {.exportpy.} =
+  let s = sims[h]
+  let dp = s.fluid.sampleDeepestPoolPoint()
+  var bFound = 0.0; var bx, by, bz, bCoag, bIsVessel = 0.0
+  for i in 0 ..< s.nBleeders:
+    if s.bleeders[i].active:
+      let p = s.fem.pos[s.bleeders[i].femVert]
+      bFound = 1.0; bx = p.x; by = p.y; bz = p.z
+      bCoag = s.bleeders[i].coagProgress; bIsVessel = 0.0
+      break
+  if bFound < 0.5:
+    for vid in [vAppendicealArtery, vAppendicealBase]:
+      template vs: Vessel = s.vessels[vid]
+      if vs.cutSegIdx >= 0 and (vs.proxLeaking or vs.distLeaking):
+        let idx = if vs.proxLeaking: max(1, vs.cutSegIdx - 1) else: min(vs.pos.len - 2, vs.cutSegIdx + 2)
+        let p = vs.pos[idx]
+        bFound = 1.0; bx = p.x; by = p.y; bz = p.z
+        bCoag = 0.0; bIsVessel = float64(ord(vid))
+        break
+  [
+    (if dp.found: 1.0 else: 0.0), dp.pos.x, dp.pos.y, dp.pos.z, dp.depthM * 1000.0,
+    bFound, bx, by, bz, bCoag, bIsVessel, s.lensSplatter,
+  ]
+
+proc get_telemetry(h: int): (array[24, float64], array[27, int32]) {.exportpy.} =
+  let s = sims[h]
+  var winIntact, winTotal, leafIntact, leafTotal, baseLoops, activeBleeders: int32
+  var activeBleedRate = 0.0
   for f in s.fibers:
     if f.kind == fkMesoWindow: (inc winTotal; if f.intact: inc winIntact)
     else: (inc leafTotal; if f.intact: inc leafIntact)
   for lp in s.loops:
     if lp.vesselId == vAppendicealBase: inc baseLoops
+  for i in 0 ..< s.nBleeders:
+    if s.bleeders[i].active:
+      inc activeBleeders
+      activeBleedRate += s.bleeders[i].rateMlS * clamp(1.0 - s.bleeders[i].coagProgress, 0.0, 1.0)
+  for vid in [vAppendicealArtery, vAppendicealBase, vIleocolicArtery]:
+    template vs: Vessel = s.vessels[vid]
+    if vs.proxLeaking:
+      inc activeBleeders
+      activeBleedRate += (if vid == vIleocolicArtery: 7.5 elif vid == vAppendicealArtery: 4.2 else: 1.9)
+    if vs.distLeaking:
+      inc activeBleeders
+      activeBleedRate += (if vid == vIleocolicArtery: 3.0 elif vid == vAppendicealArtery: 1.2 else: 1.3)
 
   let com = s.appCurrentCom()
   let retr = (
@@ -1348,9 +1581,15 @@ proc get_telemetry(h: int): (array[14, float64], array[24, int32]) {.exportpy.} 
   let cecInj = ord(s.cecumInjured).int32
   let ileoInj = ord(s.ileocolicInjured).int32
   let leftAppGrasp = ord(s.inst[0].grasp.active and s.inst[0].grasp.organId == int32(orgAppendix)).int32
+  let cleanFinish = s.bloodLossMl < 1e-6 and s.entericLeakMl < 1e-6
+  let recoveredFinish =
+    activeBleeders == 0'i32 and
+    s.fluid.bloodPoolMl < 0.65 and s.fluid.bilePoolMl < 0.45 and
+    s.lensSplatter < 0.15 and
+    s.bloodLossMl < 25.0 and s.entericLeakMl < 5.0
   let complete = ord(
     artClean == 1 and baseClean == 1 and winIntact <= 1 and leafIntact == 0 and
-    cecInj == 0 and ileoInj == 0 and s.bloodLossMl < 1e-6 and s.entericLeakMl < 1e-6 and
+    cecInj == 0 and ileoInj == 0 and s.thermalInjuries == 0 and (cleanFinish or recoveredFinish) and
     s.bag.appendixInBag and s.bag.closed and bagExtr >= 10.0
   ).int32
   (
@@ -1358,6 +1597,9 @@ proc get_telemetry(h: int): (array[14, float64], array[24, int32]) {.exportpy.} 
       s.simTime, s.bloodLossMl, s.entericLeakMl, s.maxAppStress,
       retr, bagExtr, proxCoag, distCoag, s.bag.inBagFrac, s.bag.closure, s.peakArteryTemp,
       s.cecumPeakStress, s.inst[0].grasp.slipDistMm, norm(s.inst[1].force),
+      s.smokeLevel, s.fluid.totalVolMl, s.fluid.bloodPoolMl, s.fluid.bilePoolMl, s.fluid.salinePoolMl,
+      s.fluid.maxDepthMm, s.fluid.aspiratedBloodMl, s.fluid.irrigatedSalineMl,
+      s.lensSplatter, activeBleedRate,
     ],
     [
       winIntact, winTotal, leafIntact, leafTotal,
@@ -1377,6 +1619,7 @@ proc get_telemetry(h: int): (array[14, float64], array[24, int32]) {.exportpy.} 
       s.toolCollisions.int32,
       s.dissectSpreadBreaks.int32,
       s.anatomyVariant,
+      activeBleeders, s.hemostasisCount.int32, s.lensWashCount.int32,
     ],
   )
 
@@ -1545,16 +1788,25 @@ proc renderAppendFrame(s: AppendSim, cam: CamParams, warpDepthSeg = false) =
   s.fb.drawCapsule(cam, mPos, tabPos, 0.00055, tabMat, SegBagOrNeedle, minPixelRadius = 0.75)
   s.fb.drawSphere(cam, tabPos, 0.0020, tabMat, SegBagOrNeedle, minPixelRadius = 1.4)
 
-  # 6. Opaque droplets (blood & enteric; wispy smoke drawn alpha-blended after opaque pass)
+  # 6. Opaque droplets (blood, enteric & saline lavage; wispy smoke drawn alpha-blended after opaque pass)
   let bloodMat = makeTissueMat(rgb(228, 20, 30), specPow = 54.0'f32, specGain = 0.72'f32, fresnel = 0.28'f32, texAmp = 0.0'f32, texKind = tkNone, bumpAmp = 0.0'f32, sss = 0.45'f32)
   let entMat = makeTissueMat(rgb(184, 162, 42), specPow = 40.0'f32, specGain = 0.52'f32, fresnel = 0.22'f32, texAmp = 0.0'f32, texKind = tkNone, bumpAmp = 0.0'f32, sss = 0.36'f32)
+  let salineMat = makeTissueMat(rgb(206, 238, 252), specPow = 76.0'f32, specGain = 0.88'f32, fresnel = 0.34'f32, texAmp = 0.0'f32, texKind = tkNone, bumpAmp = 0.0'f32, sss = 0.15'f32)
   for dr in s.droplets:
     if dr.kind == dkBlood:
       s.fb.drawSphere(cam, dr.pos, 0.0011, bloodMat, SegBlood, minPixelRadius = 1.0)
     elif dr.kind == dkEnteric:
       s.fb.drawSphere(cam, dr.pos, 0.0011, entMat, SegBileEnteric, minPixelRadius = 1.0)
+    elif dr.kind == dkSaline:
+      s.fb.drawSphere(cam, dr.pos, 0.00085, salineMat, SegSmoke, minPixelRadius = 0.75)
+  for bi in 0 ..< s.nBleeders:
+    template bl: TissueBleeder = s.bleeders[bi]
+    if not bl.active: continue
+    let p = s.fem.pos[bl.femVert] + vec3(0.0, -0.0012, 0.0)
+    let rBl = 0.0014 * (0.45 + 0.55 * (1.0 - bl.coagProgress))
+    s.fb.drawSphere(cam, p, rBl, (if bl.isBile: entMat else: bloodMat), (if bl.isBile: SegBileEnteric else: SegBlood), minPixelRadius = 1.1)
 
-  # 7. Articulated 3-capsule bimanual instruments
+  # 7. Articulated 3-capsule bimanual instruments (+ trumpet-valve suction-irrigator)
   for a in 0..1:
     template d: Instrument = s.inst[a]
     let (tbCollar, tbJaw, tVar) =
@@ -1565,6 +1817,7 @@ proc renderAppendFrame(s: AppendSim, cam: CamParams, warpDepthSeg = false) =
         of tmCautery: (rgb(255, 134, 28), rgb(242, 214, 140), 2)
         of tmEndoloop: (rgb(178, 108, 252), rgb(218, 198, 246), 4)
         of tmScissors: (rgb(238, 68, 138), rgb(236, 238, 246), 3)
+        of tmSuctionIrrigator: (rgb(34, 198, 168), rgb(212, 224, 236), 1)
     var (collarCol, jawCol) = ap.styleToolColors(tbCollar, tbJaw, tVar)
     var jawEm = 0.0'f32
     if a == 1 and d.toolMode == tmCautery and d.cauteryActive:
@@ -1575,7 +1828,15 @@ proc renderAppendFrame(s: AppendSim, cam: CamParams, warpDepthSeg = false) =
         jawCol = rgb(255, 226, 92)
         jawEm = 0.58'f32
     let segId = if a == 0: SegToolLeft else: SegToolRight
-    s.fb.drawInstrument(cam, d.lastGeom, collarCol, jawCol, segId, jawEmissive = jawEm, warmEnv = true)
+    if a == 1 and d.toolMode == tmSuctionIrrigator:
+      s.fb.drawSuctionIrrigator(
+        cam, d.lastGeom, collarCol, segId,
+        suctionStrength = float32(s.suctionStrength),
+        irrigateStrength = float32(s.irrigateStrength),
+        warmEnv = true,
+      )
+    else:
+      s.fb.drawInstrument(cam, d.lastGeom, collarCol, jawCol, segId, jawEmissive = jawEm, warmEnv = true)
 
     if a == 1 and d.toolMode == tmEndoloop and d.jawAngle > 0.35:
       let zDir = d.lastGeom.eFwd
@@ -1591,8 +1852,10 @@ proc renderAppendFrame(s: AppendSim, cam: CamParams, warpDepthSeg = false) =
         arcL += norm(curL - prevL)
         prevL = curL
 
-  # 8. Fill remaining background cavity pixels before translucent pass (cobweb fascia, Endobag, RF glow, smoke)
+  # 8. Fill remaining background cavity pixels before shallow-water pool & translucent pass
   s.fb.fillPeritonealCavity(cam, vec3(0.0, -0.026, 0.036) + s.cavityOff + s.phys.curRespDisp)
+  if s.fluid.active:
+    s.fb.drawFluidBasin(cam, s.fluid, simTime = s.simTime)
   s.fb.drawFasciaWeb(
     cam, s.fascia,
     windowCol = if ap.isClinical(): ap.drPeritCol else: rgb(246, 224, 226),
@@ -1622,10 +1885,10 @@ proc renderAppendFrame(s: AppendSim, cam: CamParams, warpDepthSeg = false) =
       let rad = 0.0020 + 0.0034 * dr.age
       s.fb.drawAlphaSphere(cam, dr.pos, rad, rgb(222, 226, 236), 0.62'f32 * fade, SegSmoke, writeSegThresh = 0.22'f32, wispy = true)
 
-  var smokeBoost = min(0.24'f32, float32(nSmoke) * 0.011'f32)
+  var smokeBoost = max(min(0.24'f32, float32(nSmoke) * 0.011'f32), float32(clamp(s.smokeLevel * 0.34, 0.0, 0.34)))
   if s.inst[1].toolMode == tmCautery and s.inst[1].cauteryActive:
-    smokeBoost = min(0.28'f32, smokeBoost + 0.05'f32)
-  s.fb.applyOptics(cam, s.optics, smokeHazeBoost = smokeBoost, warmCavity = true, warpDepthSeg = warpDepthSeg)
+    smokeBoost = min(0.36'f32, smokeBoost + 0.05'f32)
+  s.fb.applyOptics(cam, s.optics, smokeHazeBoost = smokeBoost, warmCavity = true, warpDepthSeg = warpDepthSeg, dynSplatter = float32(s.lensSplatter))
 
 proc render_camera(
   h: int, ex, ey, ez, tx, ty, tz, ux, uy, uz, fovDeg: float64,

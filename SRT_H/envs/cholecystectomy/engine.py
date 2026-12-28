@@ -13,11 +13,29 @@ TOOL_DISSECTOR = 0
 TOOL_CLIP_APPLIER = 1
 TOOL_SCISSORS = 2
 TOOL_HOOK_CAUTERY = 3
+TOOL_SUCTION_IRRIGATOR = 4
 TOOL_NAMES = {
     TOOL_DISSECTOR: 'Maryland Dissector',
     TOOL_CLIP_APPLIER: 'Clip Applier',
     TOOL_SCISSORS: 'Metzenbaum Scissors',
     TOOL_HOOK_CAUTERY: 'Monopolar L-Hook',
+    TOOL_SUCTION_IRRIGATOR: 'Suction-Irrigator',
+}
+
+FLUID_BLOOD = 0
+FLUID_BILE = 1
+FLUID_SALINE = 2
+FLUID_SPECIES_IDS = {'blood': FLUID_BLOOD, 'bile': FLUID_BILE, 'saline': FLUID_SALINE}
+
+COMPLICATION_LIVER_BED_BLEED = 0
+COMPLICATION_ARTERIAL_BLEED = 1
+COMPLICATION_BILE_SPILL = 2
+COMPLICATION_LENS_SPLATTER = 3
+COMPLICATION_IDS = {
+    'liver_bed_bleed': COMPLICATION_LIVER_BED_BLEED,
+    'arterial_bleed': COMPLICATION_ARTERIAL_BLEED,
+    'bile_spill': COMPLICATION_BILE_SPILL,
+    'lens_splatter': COMPLICATION_LENS_SPLATTER,
 }
 
 CHOLE_VARIANT_CLASSIC = 0
@@ -200,6 +218,45 @@ class CholeSim:
         arr = np.asarray(self._core.get_gb_com(self._handle), dtype = np.float64)
         return arr[0:3].copy(), arr[3:6].copy()
 
+    def inject_complication(
+        self,
+        kind: str | int = 'liver_bed_bleed',
+        *,
+        rate_ml_s: float = 2.6,
+        initial_pool_ml: float = 0.0,
+        splatter: float = 0.0,
+        pos: Sequence[float] | None = None,
+    ):
+        kind_id = COMPLICATION_IDS[kind] if isinstance(kind, str) else int(kind)
+        if pos is not None:
+            p = np.asarray(pos, dtype = np.float64)
+            tx, ty, tz, use_pos = float(p[0]), float(p[1]), float(p[2]), True
+        else:
+            tx, ty, tz, use_pos = 0.0, 0.0, 0.0, False
+        self._core.inject_complication(
+            self._handle, int(kind_id),
+            float(rate_ml_s), float(initial_pool_ml), float(splatter),
+            tx, ty, tz, bool(use_pos),
+        )
+
+    def add_fluid_pool(self, pos: Sequence[float], vol_ml: float, species: str | int = 'blood'):
+        sp = FLUID_SPECIES_IDS[species] if isinstance(species, str) else int(species)
+        p = np.asarray(pos, dtype = np.float64)
+        self._core.add_fluid_pool(self._handle, float(p[0]), float(p[1]), float(p[2]), float(vol_ml), int(sp))
+
+    def fluid_state(self) -> dict:
+        arr = np.asarray(self._core.get_fluid_state(self._handle), dtype = np.float64)
+        return {
+            'has_pool': bool(arr[0] > 0.5),
+            'pool_pos': arr[1:4].copy(),
+            'pool_depth_mm': float(arr[4]),
+            'has_bleeder': bool(arr[5] > 0.5),
+            'bleeder_pos': arr[6:9].copy(),
+            'bleeder_coag': float(arr[9]),
+            'bleeder_vessel_id': int(round(arr[10])),
+            'lens_splatter': float(arr[11]),
+        }
+
     def telemetry(self) -> dict:
         out_f, out_i = self._core.get_telemetry(self._handle)
         return {
@@ -214,6 +271,15 @@ class CholeSim:
             'right_contact_force': float(out_f[8]),
             'peak_tissue_temp': float(out_f[9]),
             'smoke_level': float(out_f[10]),
+            'pool_vol_ml': float(out_f[11]),
+            'blood_pool_ml': float(out_f[12]),
+            'bile_pool_ml': float(out_f[13]),
+            'saline_pool_ml': float(out_f[14]),
+            'pool_max_depth_mm': float(out_f[15]),
+            'aspirated_blood_ml': float(out_f[16]),
+            'irrigated_saline_ml': float(out_f[17]),
+            'lens_splatter': float(out_f[18]),
+            'active_bleed_rate_ml_s': float(out_f[19]),
             'calot_fibers_intact': int(out_i[0]),
             'calot_fibers_total': int(out_i[1]),
             'bed_fibers_intact': int(out_i[2]),
@@ -237,6 +303,9 @@ class CholeSim:
             'broken_tets': int(out_i[20]),
             'thermal_ablated_tets': int(out_i[21]),
             'thermal_injuries': int(out_i[22]),
+            'active_bleeders': int(out_i[23]),
+            'hemostasis_count': int(out_i[24]),
+            'lens_wash_count': int(out_i[25]),
         }
 
     def render_camera(self, cam: CameraSpec, *, include_depth: bool = False, include_seg: bool = False) -> np.ndarray | dict[str, np.ndarray]:

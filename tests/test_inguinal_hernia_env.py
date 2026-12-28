@@ -160,8 +160,8 @@ def test_bimanual_cloth_grasp_tacker_pins_and_tool_collision():
 
 
 def test_determinism_speed_and_srt_integration():
-    def run_seeded():
-        env = InguinalHerniaEnv(randomize_scale = 0.0022)
+    def run_seeded(cloth_backend = 'auto'):
+        env = InguinalHerniaEnv(randomize_scale = 0.0022, cloth_backend = cloth_backend)
         obs, _ = env.reset(seed = 7)
         rng = np.random.default_rng(19)
         t0 = time.perf_counter()
@@ -172,12 +172,16 @@ def test_determinism_speed_and_srt_integration():
             act[0:3] = rng.uniform(-0.2, 0.2, 3)
             act[10:13] = rng.uniform(-0.2, 0.2, 3)
             obs, _, _, _, _ = env.step(act, right_tool = HERNIA_TOOL_SCISSORS)
-        return obs['joint_state'], obs['tactile'], 60.0 / (time.perf_counter() - t0)
+        return obs['joint_state'], obs['tactile'], 60.0 / (time.perf_counter() - t0), env.sim.cloth_backend
 
-    j1, t1, fps = run_seeded()
-    j2, t2, _ = run_seeded()
+    j1, t1, fps, backend = run_seeded('auto')
+    j2, t2, _, _ = run_seeded('auto')
     assert np.array_equal(j1, j2) and np.array_equal(t1, t2)
-    assert fps > 150.0, f'expected >150 FPS, got {fps:.1f}'
+    min_fps = 25.0 if backend == 'nedo' else 150.0
+    assert fps > min_fps, f'expected >{min_fps:.0f} FPS ({backend}), got {fps:.1f}'
+    if backend == 'nedo':
+        _, _, xpbd_fps, _ = run_seeded('xpbd')
+        assert xpbd_fps > 150.0, f'expected >150 FPS (xpbd fallback), got {xpbd_fps:.1f}'
 
     env = InguinalHerniaEnv(randomize_scale = 0.0022, max_steps = 460)
     demos = [collect_hernia_demo(env, seed = s, randomize_scale = 0.0022) for s in (0, 1)]

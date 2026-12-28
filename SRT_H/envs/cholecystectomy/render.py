@@ -38,10 +38,12 @@ def srt_chole_cameras(
     *,
     wrist_cam_jitters: list[dict] | None = None,
     ecm_rig: EcmRig | None = None,
+    d0: dict | None = None,
+    d1: dict | None = None,
 ) -> dict[str, CameraSpec]:
     """Canonical 4-camera SRT-H rig: stereo laparoscope + cannula-mounted left/right wrist cameras."""
-    d0 = sim.instrument_state(0)
-    d1 = sim.instrument_state(1)
+    d0 = sim.instrument_state(0) if d0 is None else d0
+    d1 = sim.instrument_state(1) if d1 is None else d1
     j0 = wrist_cam_jitters[0] if wrist_cam_jitters is not None else None
     j1 = wrist_cam_jitters[1] if wrist_cam_jitters is not None else None
     if ecm_rig is not None:

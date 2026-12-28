@@ -10,7 +10,7 @@
 ##   crinkled translucent Endobag film, metric depth (float32), and 16-class segmentation IDs.
 
 import std/math
-import ./[math3d, fem, contact, cloth, optics, cavity, fascia]
+import ./[math3d, fem, contact, cloth, optics, cavity, fascia, fluid]
 
 # semantic segmentation class IDs (shared across all surgical envs)
 
@@ -98,7 +98,7 @@ type
 const
   FillLightDir = vec3(0.2206, -0.6819, 0.7019) # normalized(0.22, -0.68, 0.70)
 
-{.push inline.}
+{.push inline, boundChecks: off, overflowChecks: off, rangeChecks: off.}
 
 func rgb*(r, g, b: float32): Rgb = Rgb(r: r, g: g, b: b)
 
@@ -790,6 +790,8 @@ proc clearEmpty*(fb: var FrameBuffer) =
     fb.depth[i] = FarDepth
     fb.seg[i] = SegBackground
 
+{.push boundChecks: off, overflowChecks: off, rangeChecks: off.}
+
 proc fillPeritonealCavity*(
   fb: var FrameBuffer,
   cam: CamParams,
@@ -920,32 +922,37 @@ proc drawStaticVisMesh*(
     let (n0, n1, n2) = (mesh.norms[i0], mesh.norms[i1], mesh.norms[i2])
     let (r0, r1, r2) = (mesh.restPos[i0], mesh.restPos[i1], mesh.restPos[i2])
 
+    let ds0dx = (v2 - v1) * invArea
+    let ds1dx = (v0 - v2) * invArea
     for py in yMin .. yMax:
       let yf = float64(py) + 0.5
       let rowBase = py * w
+      let xf0 = float64(xMin) + 0.5
+      var s0 = edgeFn(u1, v1, u2, v2, xf0, yf) * invArea
+      var s1 = edgeFn(u2, v2, u0, v0, xf0, yf) * invArea
       for px in xMin .. xMax:
-        let xf = float64(px) + 0.5
-        let s0 = edgeFn(u1, v1, u2, v2, xf, yf) * invArea
-        if s0 < -1e-5: continue
-        let s1 = edgeFn(u2, v2, u0, v0, xf, yf) * invArea
-        if s1 < -1e-5: continue
-        let s2 = 1.0 - s0 - s1
-        if s2 < -1e-5: continue
+        let c0 = s0; let c1 = s1
+        s0 += ds0dx; s1 += ds1dx
+        if c0 < -1e-5 or c1 < -1e-5: continue
+        let c2 = 1.0 - c0 - c1
+        if c2 < -1e-5: continue
 
-        let invZ = s0 * iz0 + s1 * iz1 + s2 * iz2
+        let invZ = c0 * iz0 + c1 * iz1 + c2 * iz2
         if invZ <= 0.0: continue
         let z = 1.0 / invZ
         let idx = rowBase + px
         if float32(z) >= fb.depth[idx]: continue
 
-        let w0 = s0 * iz0 * z
-        let w1 = s1 * iz1 * z
+        let w0 = c0 * iz0 * z
+        let w1 = c1 * iz1 * z
         let w2 = 1.0 - w0 - w1
         let wp = p0 * w0 + p1 * w1 + p2 * w2
         let rp = r0 * w0 + r1 * w1 + r2 * w2
         var n = normalized(n0 * w0 + n1 * w1 + n2 * w2)
         if dot(n, cam.eye - wp) < 0.0: n = -n
         fb.writePixel(idx, float32(z), shadeEndoscopic(cam, wp, rp, n, mat), segId)
+
+{.pop.}
 
 proc applyOptics*(
   fb: var FrameBuffer,
@@ -954,13 +961,15 @@ proc applyOptics*(
   smokeHazeBoost: float32 = 0.0'f32,
   warmCavity: bool = true,
   warpDepthSeg: bool = false,
+  dynSplatter: float32 = 0.0'f32,
 ) =
   applyEndoscopicOptics(
     fb.rgb, fb.depth, fb.seg, fb.opticsScratch,
     fb.width, fb.height,
     cam.eye, cam.right, cam.camUp, cam.fwd, cam.lightPos,
     cam.focal, cam.invFocal, cam.cx, cam.cy, cam.fovDeg,
-    params, smokeHazeBoost = smokeHazeBoost, warmCavity = warmCavity, warpDepthSeg = warpDepthSeg,
+    params, smokeHazeBoost = smokeHazeBoost, warmCavity = warmCavity,
+    warpDepthSeg = warpDepthSeg, dynSplatter = dynSplatter,
   )
 
 proc packDepthBytes*(fb: FrameBuffer): seq[byte] =
@@ -1042,6 +1051,8 @@ proc drawFloorGrid*(fb: var FrameBuffer, cam: CamParams, floorZ: float64, halfEx
 
 # Smooth Phong Z-buffered FEM surface mesh rasterizer with rest-pose material coordinates
 
+{.push boundChecks: off, overflowChecks: off, rangeChecks: off.}
+
 proc drawFemMesh*(
   fb: var FrameBuffer,
   cam: CamParams,
@@ -1050,27 +1061,30 @@ proc drawFemMesh*(
   groupSegs: openArray[byte],
   innerWoundHighlight = false,
   woundMat: Material = makeTissueMat(rgb(185, 62, 68)),
+  refreshSkin = true,
 ) =
   ## Renders the Loop-subdivided organic visual skin linearly bound to `fem` (zero allocs).
   if fem.pos.len == 0 or fem.surfTris.len == 0: return
-  fem.updateVisualSkin()
+  if refreshSkin or not fem.vis.built:
+    fem.updateVisualSkin()
   let nv = fem.vis.nVerts
   if nv == 0 or fem.vis.tris.len == 0: return
   let hasBlood = fem.vis.bloodStain.len == nv
   let hasBile = fem.vis.bileStain.len == nv
   let hasTherm = fem.hasThermalDamage and fem.vis.thermalDamage.len == nv and fem.vis.temp.len == nv
 
-  # 1. Area-weighted smooth per-vertex normals on the curved visual manifold
-  fb.vNorms.setLen(nv)
-  for i in 0 ..< nv: fb.vNorms[i] = Vec3Zero
-  for tri in fem.vis.tris:
-    let (i0, i1, i2) = (tri.idx[0], tri.idx[1], tri.idx[2])
-    let fn = cross(fem.vis.pos[i1] - fem.vis.pos[i0], fem.vis.pos[i2] - fem.vis.pos[i0])
-    fb.vNorms[i0] += fn
-    fb.vNorms[i1] += fn
-    fb.vNorms[i2] += fn
-  for i in 0 ..< nv:
-    fb.vNorms[i] = normalized(fb.vNorms[i], vec3(0.0, 0.0, 1.0))
+  # 1. Area-weighted smooth per-vertex normals on the curved visual manifold (cached across multi-cam views!)
+  if refreshSkin or fb.vNorms.len != nv:
+    fb.vNorms.setLen(nv)
+    for i in 0 ..< nv: fb.vNorms[i] = Vec3Zero
+    for tri in fem.vis.tris:
+      let (i0, i1, i2) = (tri.idx[0], tri.idx[1], tri.idx[2])
+      let fn = cross(fem.vis.pos[i1] - fem.vis.pos[i0], fem.vis.pos[i2] - fem.vis.pos[i0])
+      fb.vNorms[i0] += fn
+      fb.vNorms[i1] += fn
+      fb.vNorms[i2] += fn
+    for i in 0 ..< nv:
+      fb.vNorms[i] = normalized(fb.vNorms[i], vec3(0.0, 0.0, 1.0))
 
   # 2. Project all visual vertices once
   fb.projU.setLen(nv); fb.projV.setLen(nv); fb.projZ.setLen(nv)
@@ -1113,27 +1127,36 @@ proc drawFemMesh*(
     let (iz0, iz1, iz2) = (1.0 / z0, 1.0 / z1, 1.0 / z2)
     let (n0, n1, n2) = (fb.vNorms[i0], fb.vNorms[i1], fb.vNorms[i2])
     let (r0, r1, r2) = (fem.vis.restPos[i0], fem.vis.restPos[i1], fem.vis.restPos[i2])
+    let triBlood = hasBlood and (fem.vis.bloodStain[i0] + fem.vis.bloodStain[i1] + fem.vis.bloodStain[i2] > 0.01'f32)
+    let triBile = hasBile and (fem.vis.bileStain[i0] + fem.vis.bileStain[i1] + fem.vis.bileStain[i2] > 0.01'f32)
+    let triTherm = hasTherm and (
+      fem.vis.thermalDamage[i0] + fem.vis.thermalDamage[i1] + fem.vis.thermalDamage[i2] > 0.02'f32 or
+      fem.vis.temp[i0] > 105.0'f32 or fem.vis.temp[i1] > 105.0'f32 or fem.vis.temp[i2] > 105.0'f32
+    )
 
+    let ds0dx = (v2 - v1) * invArea
+    let ds1dx = (v0 - v2) * invArea
     for py in yMin .. yMax:
       let yf = float64(py) + 0.5
       let rowBase = py * w
+      let xf0 = float64(xMin) + 0.5
+      var s0 = edgeFn(u1, v1, u2, v2, xf0, yf) * invArea
+      var s1 = edgeFn(u2, v2, u0, v0, xf0, yf) * invArea
       for px in xMin .. xMax:
-        let xf = float64(px) + 0.5
-        let s0 = edgeFn(u1, v1, u2, v2, xf, yf) * invArea
-        if s0 < -1e-5: continue
-        let s1 = edgeFn(u2, v2, u0, v0, xf, yf) * invArea
-        if s1 < -1e-5: continue
-        let s2 = 1.0 - s0 - s1
-        if s2 < -1e-5: continue
+        let c0 = s0; let c1 = s1
+        s0 += ds0dx; s1 += ds1dx
+        if c0 < -1e-5 or c1 < -1e-5: continue
+        let c2 = 1.0 - c0 - c1
+        if c2 < -1e-5: continue
 
-        let invZ = s0 * iz0 + s1 * iz1 + s2 * iz2
+        let invZ = c0 * iz0 + c1 * iz1 + c2 * iz2
         if invZ <= 0.0: continue
         let z = 1.0 / invZ
         let idx = rowBase + px
         if float32(z) >= fb.depth[idx]: continue
 
-        let w0 = s0 * iz0 * z
-        let w1 = s1 * iz1 * z
+        let w0 = c0 * iz0 * z
+        let w1 = c1 * iz1 * z
         let w2 = 1.0 - w0 - w1
         let wp = p0 * w0 + p1 * w1 + p2 * w2
         let rp = r0 * w0 + r1 * w1 + r2 * w2
@@ -1147,7 +1170,7 @@ proc drawFemMesh*(
             mat.base = lerpRgb(baseMat.base, woundMat.base, sBlend)
             mat.specGain = baseMat.specGain * (1.0'f32 - sBlend) + woundMat.specGain * sBlend
             mat.texParam = sBlend
-        if hasBlood:
+        if triBlood:
           let bs = clamp(fem.vis.bloodStain[i0] * float32(w0) + fem.vis.bloodStain[i1] * float32(w1) + fem.vis.bloodStain[i2] * float32(w2), 0.0'f32, 1.0'f32)
           if bs > 0.01'f32:
             # Glossy wet hemoglobin crimson pooling film over tissue surface
@@ -1155,13 +1178,13 @@ proc drawFemMesh*(
             mat.specGain = min(0.95'f32, mat.specGain + 0.42'f32 * bs)
             mat.specPow = min(72.0'f32, mat.specPow + 26.0'f32 * bs)
             mat.bumpAmp *= (1.0'f32 - 0.55'f32 * bs)
-        if hasBile:
+        if triBile:
           let bi = clamp(fem.vis.bileStain[i0] * float32(w0) + fem.vis.bileStain[i1] * float32(w1) + fem.vis.bileStain[i2] * float32(w2), 0.0'f32, 1.0'f32)
           if bi > 0.01'f32:
             mat.base = lerpRgb(mat.base, rgb(138, 152, 22), 0.72'f32 * bi)
             mat.specGain = min(0.90'f32, mat.specGain + 0.30'f32 * bi)
             mat.specPow = min(64.0'f32, mat.specPow + 18.0'f32 * bi)
-        if hasTherm:
+        if triTherm:
           let td = clamp(fem.vis.thermalDamage[i0] * float32(w0) + fem.vis.thermalDamage[i1] * float32(w1) + fem.vis.thermalDamage[i2] * float32(w2), 0.0'f32, 1.0'f32)
           if td > 0.02'f32:
             # Blanching coagulum (0..0.45) -> brown desiccation (0.45..0.80) -> black carbon eschar (0.80..1.0)
@@ -1179,7 +1202,11 @@ proc drawFemMesh*(
             mat.emissive = max(mat.emissive, 0.65'f32 * glow)
         fb.writePixel(idx, float32(z), shadeEndoscopic(cam, wp, rp, n, mat), segId)
 
+{.pop.}
+
 # Exact analytic 3D ray-capsule rasterizer with cylindrical material coords (near-plane clipped for wrist cams!)
+
+{.push boundChecks: off, overflowChecks: off, rangeChecks: off.}
 
 proc drawCapsule*(
   fb: var FrameBuffer,
@@ -1507,6 +1534,53 @@ proc drawDiathermyHook*(
   if energized:
     fb.drawAlphaSphere(cam, elbow * 0.5 + hookTip * 0.5, 0.0030, rgb(255, 204, 84), 0.52'f32, SegSmoke, wispy = false)
 
+proc drawSuctionIrrigator*(
+  fb: var FrameBuffer,
+  cam: CamParams,
+  g: JawGeometry,
+  collarCol: Rgb,
+  segId: byte,
+  suctionStrength: float32 = 0.0'f32,
+  irrigateStrength: float32 = 0.0'f32,
+  warmEnv = true,
+) =
+  ## 5 mm laparoscopic atraumatic fenestrated suction-irrigator cannula with perforated distal
+  ## aspiration eyelets, shimmering saline irrigation jet, and subtle suction shimmer.
+  let sDir = if norm2(g.eShaft) > 0.25: g.eShaft else: g.eFwd
+  let collarPos = g.clevis - sDir * 0.015
+  let clevisBack = g.clevis - sDir * 0.0020
+  let tipEnd = g.clevis + g.eFwd * g.profile.jawLength
+  let shaftMat = makeMetalMat(rgb(138, 148, 164), specPow = 60.0'f32, specGain = 0.80'f32, texKind = tkBrushedMetal, bumpAmp = 0.08'f32, warmEnv = warmEnv)
+  var collarMat = makeMetalMat(collarCol, specPow = 30.0'f32, specGain = 0.36'f32, texKind = tkMatteCollar, bumpAmp = 0.10'f32, warmEnv = warmEnv)
+  collarMat.metallic = 0.26'f32
+  let cannulaMat = makeMetalMat(rgb(198, 208, 222), specPow = 74.0'f32, specGain = 0.88'f32, texKind = tkBrushedMetal, bumpAmp = 0.05'f32, warmEnv = warmEnv)
+  let portMat = makeMetalMat(rgb(28, 32, 38), specPow = 16.0'f32, specGain = 0.14'f32, texKind = tkNone, bumpAmp = 0.0'f32, warmEnv = warmEnv)
+
+  fb.drawCapsule(cam, g.sBack, collarPos, g.profile.shaftRadius, shaftMat, segId, minPixelRadius = 0.9, refDir = g.eOpen)
+  fb.drawCapsule(cam, collarPos, clevisBack, g.profile.shaftRadius * 1.14, collarMat, segId, minPixelRadius = 0.9, refDir = g.eOpen)
+  fb.drawCapsule(cam, clevisBack, tipEnd, g.profile.shaftRadius * 0.92, cannulaMat, segId, minPixelRadius = 0.9, refDir = g.eOpen)
+  # Distal atraumatic lumen bore + 4 fenestrated side aspiration ports
+  fb.drawSphere(cam, tipEnd + g.eFwd * 0.0004, g.profile.shaftRadius * 0.52, portMat, segId, minPixelRadius = 0.7)
+  let rPort = g.profile.shaftRadius * 0.82
+  for ring in 0..1:
+    let zBack = 0.0024 + float64(ring) * 0.0026
+    let pRing = tipEnd - g.eFwd * zBack
+    let dA = if ring == 0: g.eOpen else: g.eHinge
+    fb.drawSphere(cam, pRing + dA * rPort, 0.00058, portMat, segId, minPixelRadius = 0.6)
+    fb.drawSphere(cam, pRing - dA * rPort, 0.00058, portMat, segId, minPixelRadius = 0.6)
+
+  if irrigateStrength > 0.05'f32:
+    # Fine sparkling sterile 0.9% NaCl lavage stream extending forward from tip
+    for k in 1..4:
+      let f = float64(k) / 4.0
+      let pJet = tipEnd + g.eFwd * (0.0020 + f * 0.013)
+      let rJet = 0.00075 + f * 0.0011
+      let aJet = clamp((0.28'f32 - 0.05'f32 * float32(k)) * irrigateStrength, 0.04'f32, 0.26'f32)
+      fb.drawAlphaSphere(cam, pJet, rJet, rgb(210, 240, 255), aJet, SegSmoke, writeSegThresh = 0.95'f32, wispy = false)
+  elif suctionStrength > 0.05'f32:
+    # Subtle inward aspiration shimmer right around the fenestrated suction ports
+    fb.drawAlphaSphere(cam, tipEnd - g.eFwd * 0.0012, 0.0028, rgb(186, 218, 232), 0.14'f32 * suctionStrength, SegSmoke, writeSegThresh = 0.95'f32, wispy = true)
+
 # Laparoscopic helical tacker (5 mm cylindrical barrel + recessed coil tip) & deployed spiral tacks
 
 proc drawHelicalTacker*(
@@ -1645,26 +1719,29 @@ proc drawClothMesh*(
     let (iz0, iz1, iz2) = (1.0 / z0, 1.0 / z1, 1.0 / z2)
     let (uv0, uv1, uv2) = if hasUv: (c.uv[i0], c.uv[i1], c.uv[i2]) else: ([0.0, 0.0], [1.0, 0.0], [0.0, 1.0])
 
+    let ds0dx = (v2 - v1) * invArea
+    let ds1dx = (v0 - v2) * invArea
     for py in yMin .. yMax:
       let yf = float64(py) + 0.5
       let rowBase = py * w
+      let xf0 = float64(xMin) + 0.5
+      var s0 = edgeFn(u1, v1, u2, v2, xf0, yf) * invArea
+      var s1 = edgeFn(u2, v2, u0, v0, xf0, yf) * invArea
       for px in xMin .. xMax:
-        let xf = float64(px) + 0.5
-        let s0 = edgeFn(u1, v1, u2, v2, xf, yf) * invArea
-        if s0 < -1e-5: continue
-        let s1 = edgeFn(u2, v2, u0, v0, xf, yf) * invArea
-        if s1 < -1e-5: continue
-        let s2 = 1.0 - s0 - s1
-        if s2 < -1e-5: continue
+        let c0 = s0; let c1 = s1
+        s0 += ds0dx; s1 += ds1dx
+        if c0 < -1e-5 or c1 < -1e-5: continue
+        let c2 = 1.0 - c0 - c1
+        if c2 < -1e-5: continue
 
-        let invZ = s0 * iz0 + s1 * iz1 + s2 * iz2
+        let invZ = c0 * iz0 + c1 * iz1 + c2 * iz2
         if invZ <= 0.0: continue
         let z = 1.0 / invZ
         let idx = rowBase + px
         if float32(z) >= fb.depth[idx]: continue
 
-        let w0 = s0 * iz0 * z
-        let w1 = s1 * iz1 * z
+        let w0 = c0 * iz0 * z
+        let w1 = c1 * iz1 * z
         let w2 = 1.0 - w0 - w1
         let wp = p0 * w0 + p1 * w1 + p2 * w2
         let rp = r0 * w0 + r1 * w1 + r2 * w2
@@ -2309,3 +2386,204 @@ proc drawDissectibleFatVeil*(
       let nCenter = cent + bd * (thick * 1.10)
       # Kidney-bean ovoid lymph node rendered as a smooth short capsule
       fb.drawCapsule(cam, nCenter - ax * (rad * 0.55), nCenter + ax * (rad * 0.55), rad, nodeMat, segId, minPixelRadius = 1.0)
+
+# Physically-based Volumetric Ray-Heightfield Beer-Lambert Surgical Fluid Renderer
+# (sub-pixel smooth meniscus intersection against organs/vessels/duodenum/tools, zero floating edges!)
+
+proc drawFluidBasin*(
+  fb: var FrameBuffer,
+  cam: CamParams,
+  b: FluidBasin,
+  simTime: float64 = 0.0,
+) =
+  ## Volumetric screen-space ray-plane/heightfield Beer-Lambert cavity liquid renderer.
+  ## Treats the pooled fluid as a single continuous free-surface `z = eta(x, y)` bounded naturally
+  ## by the real 3D anatomy (liver, gallbladder, duodenum, vessels, cavity walls, instruments) —
+  ## zero floating sheet edges, zero rectangular cutouts, sub-pixel smooth wet menisci!
+  if not b.initialized or not b.active: return
+
+  # Weighted mean free-surface elevation + species composition across wet cells (tracks gravity tilt too!)
+  var wSum, zWaterAcc, fBAcc, fBiAcc, fSAcc, cxAcc, cyAcc, maxH = 0.0
+  var maxWaterZ = -1e9
+  for iy in 0 ..< FluidNy:
+    let wy = b.cellWorldY(iy)
+    let row = iy * FluidNx
+    for ix in 0 ..< FluidNx:
+      let i = row + ix
+      let hi = b.h[i]
+      if hi > 0.0003:
+        let eta = b.bedZ[i] + b.baseOffset.z + hi
+        let wt = hi * hi
+        wSum += wt
+        zWaterAcc += eta * wt
+        cxAcc += b.cellWorldX(ix) * wt
+        cyAcc += wy * wt
+        fBAcc += b.hBlood[i] * hi
+        fBiAcc += b.hBile[i] * hi
+        fSAcc += b.hSaline[i] * hi
+        if hi > maxH: maxH = hi
+        if eta > maxWaterZ: maxWaterZ = eta
+  if wSum <= 1e-12 or maxH <= 0.0004: return
+  let zWaterMean = zWaterAcc / wSum
+  let totSpec = max(1e-12, fBAcc + fBiAcc + fSAcc)
+  let globFB = float32(fBAcc / totSpec)
+  let globFBi = float32(fBiAcc / totSpec)
+  let globFS = float32(fSAcc / totSpec)
+
+  let w = fb.width; let h = fb.height
+  let tAnim = float32(simTime * 2.5)
+  let zCeil = max(maxWaterZ, zWaterMean) + 0.0012
+  let yToolCut = b.baseOffset.y - 0.022 # proximal trocar shaft entering from camera side stays dry
+
+  for py in 0 ..< h:
+    let rowBase = py * w
+    for px in 0 ..< w:
+      let idx = rowBase + px
+      let zSceneF = fb.depth[idx]
+      if zSceneF <= float32(NearPlane): continue
+
+      let rd = cam.pixelRay(px, py)
+      let cosF = max(dot(rd, cam.fwd), 1e-4)
+      let tScene = float64(zSceneF) / cosF
+      let pScene = cam.eye + rd * tScene
+
+      # Fast early-out for all dry anatomy strictly above the highest liquid surface
+      if pScene.z >= zCeil:
+        continue
+
+      # Never falsely paint crimson water onto foreground trocar shafts entering from the camera side
+      let segCur = fb.seg[idx]
+      if (segCur == SegToolLeft or segCur == SegToolRight) and pScene.y < yToolCut:
+        continue
+
+      # Intersect downward view ray with the continuous cavity free surface z = eta(x, y)
+      var tEnter = NearPlane
+      var pHit = pScene
+      var etaLoc = zWaterMean
+      var fBlood = globFB; var fBile = globFBi; var fSaline = globFS
+      var dEdx = 0.0; var dEdy = 0.0
+
+      if rd.z < -1e-4 and cam.eye.z > zWaterMean - 0.003:
+        var t = (zWaterMean - cam.eye.z) / rd.z
+        if t >= tScene:
+          continue
+        # 2 gentle damped refinements pull surface ripples & suction drawdown funnels cleanly
+        for _ in 0..1:
+          if t <= NearPlane: break
+          let p = cam.eye + rd * t
+          let smp = b.sampleFluidBilinear(p.x, p.y)
+          if smp.inBounds and smp.h > 0.0012:
+            # Blend smoothly toward local shallow-water wave height only inside interior wet pool
+            let wWave = clamp((smp.h - 0.0012) / 0.0030, 0.0, 1.0)
+            let targetZ = zWaterMean * (1.0 - wWave) + smp.eta * wWave
+            t = clamp(t + (targetZ - p.z) / rd.z * 0.75, NearPlane, tScene)
+        if t >= tScene:
+          continue
+        tEnter = max(NearPlane, t)
+        pHit = cam.eye + rd * tEnter
+        let smp = b.sampleFluidBilinear(pHit.x, pHit.y)
+        if smp.inBounds and smp.h > 0.0006:
+          let wMix = clamp((smp.h - 0.0006) / 0.0025, 0.0, 1.0)
+          let invH = 1.0 / smp.h
+          let lFB = float32(clamp(smp.hBlood * invH, 0.0, 1.0))
+          let lFBi = float32(clamp(smp.hBile * invH, 0.0, 1.0))
+          let lFS = float32(clamp(smp.hSaline * invH, 0.0, 1.0))
+          let wM = float32(wMix)
+          fBlood = globFB * (1.0'f32 - wM) + lFB * wM
+          fBile = globFBi * (1.0'f32 - wM) + lFBi * wM
+          fSaline = globFS * (1.0'f32 - wM) + lFS * wM
+          etaLoc = zWaterMean * (1.0 - wMix) + smp.eta * wMix
+          dEdx = smp.dEdx * wMix * 0.65
+          dEdy = smp.dEdy * wMix * 0.65
+      else:
+        # Camera below or grazing water surface: submerge directly if scene point lies below zWaterMean
+        if pScene.z >= zWaterMean: continue
+        tEnter = NearPlane
+        pHit = cam.eye + rd * tEnter
+
+      # Exact submergence depth below the free surface right where the ray terminates on solid tissue
+      let dzVert = max(0.0, etaLoc - pScene.z)
+      if dzVert <= 0.00008: continue
+      let rayDist = max(0.0, tScene - tEnter)
+      if rayDist <= 1e-5: continue
+
+      # Sub-pixel smooth capillary meniscus fade hugging liver, duodenum, gallbladder, vessels & tools
+      let volFade = smoothstepf(0.08'f32, 0.60'f32, float32(b.totalVolMl))
+      let meniscusFade = smoothstepf(0.0'f32, 0.0014'f32, float32(dzVert)) * volFade
+      if meniscusFade <= 0.01'f32: continue
+
+      # Optical Beer-Lambert ray path length through the submerged liquid column
+      let pathM = float32(min(rayDist, max(dzVert * 3.6, 0.0010))) * meniscusFade
+
+      # Living capillary micro-ripples on smooth free-surface normal for wet coaxial specular sheen
+      let ripA = vnoise2(float32(pHit.x * 190.0) + tAnim, float32(pHit.y * 190.0) - tAnim * 0.7'f32) - 0.5'f32
+      let ripB = vnoise2(float32(pHit.x * 190.0) - tAnim * 0.6'f32 + 5.1'f32, float32(pHit.y * 190.0) + tAnim * 0.9'f32) - 0.5'f32
+      let slopeCap = 0.24
+      var n = normalized(vec3(
+        -clamp(dEdx, -slopeCap, slopeCap) + float64(ripA) * 0.042,
+        -clamp(dEdy, -slopeCap, slopeCap) + float64(ripB) * 0.042,
+        1.0,
+      ))
+
+      let toCam = cam.eye - pHit
+      let distCam = max(0.010, norm(toCam))
+      let viewDir = toCam / distCam
+      if dot(n, viewDir) < 0.0: n = -n
+
+      let toLight = cam.lightPos - pHit
+      let distL = max(0.010, norm(toLight))
+      let lDir = toLight / distL
+      let ndotl = float32(max(0.0, dot(n, lDir)))
+      let ndotv = float32(max(0.0, dot(n, viewDir)))
+      let halfV = normalized(lDir + viewDir, n)
+      let ndoth = float32(max(0.0, dot(n, halfV)))
+      let atten = float32(clamp(0.118 / (0.042 + 0.56 * distL + 1.9 * distL * distL), 0.48, 1.38))
+
+      # Beer-Lambert spectral extinction (m^-1):
+      #   whole blood -> bright crimson thin rim, opaque dark venous maroon at >=3.5 mm
+      #   saline -> optically clear (zero milky backscatter!), dilutes blood to translucent ruby-rose!
+      let sigR = fBlood * 290.0'f32 + fBile * 380.0'f32 + fSaline * 12.0'f32
+      let sigG = fBlood * 1420.0'f32 + fBile * 240.0'f32 + fSaline * 8.0'f32
+      let sigB = fBlood * 1680.0'f32 + fBile * 1250.0'f32 + fSaline * 7.0'f32
+
+      let trR = exp(-sigR * pathM)
+      let trG = exp(-sigG * pathM)
+      let trB = exp(-sigB * pathM)
+
+      # Only pigment-bearing blood & bile backscatter volume color; clear saline stays crystal transparent!
+      let pigSum = fBlood + fBile
+      let pigGain = clamp(pigSum * 1.35'f32, 0.0'f32, 1.0'f32)
+      let invPig = if pigSum > 1e-4'f32: 1.0'f32 / pigSum else: 0.0'f32
+      let pB = fBlood * invPig; let pBi = fBile * invPig
+      let bodyR = (pB * 128.0'f32 + pBi * 148.0'f32) * pigGain + (1.0'f32 - pigGain) * 76.0'f32
+      let bodyG = (pB * 12.0'f32 + pBi * 158.0'f32) * pigGain + (1.0'f32 - pigGain) * 112.0'f32
+      let bodyB = (pB * 16.0'f32 + pBi * 24.0'f32) * pigGain + (1.0'f32 - pigGain) * 126.0'f32
+      let wrapD = (0.34'f32 + 0.66'f32 * ndotl) * atten
+
+      # Glossy meniscus Schlick Fresnel + tight coaxial wet specular highlight
+      let omv = 1.0'f32 - ndotv
+      let fres = (0.032'f32 + 0.36'f32 * omv * omv * omv) * meniscusFade
+      let spec = fastSpecPow(float64(ndoth), 96.0) * (0.90'f32 + 0.30'f32 * fSaline) * meniscusFade * atten
+      let specR = 255.0'f32 * spec + (190.0'f32 + 42.0'f32 * fSaline) * fres * atten
+      let specG = 242.0'f32 * spec + (146.0'f32 + 76.0'f32 * fSaline) * fres * atten
+      let specB = 236.0'f32 * spec + (150.0'f32 + 86.0'f32 * fSaline) * fres * atten
+
+      let off = idx * 3
+      let bgR = float32(fb.rgb[off + 0])
+      let bgG = float32(fb.rgb[off + 1])
+      let bgB = float32(fb.rgb[off + 2])
+
+      let outR = bgR * trR + (bodyR * wrapD) * (1.0'f32 - trR) + specR
+      let outG = bgG * trG + (bodyG * wrapD) * (1.0'f32 - trG) + specG
+      let outB = bgB * trB + (bodyB * wrapD) * (1.0'f32 - trB) + specB
+
+      fb.rgb[off + 0] = toneMapByte(outR)
+      fb.rgb[off + 1] = toneMapByte(outG)
+      fb.rgb[off + 2] = toneMapByte(outB)
+
+      let optOpacity = (1.0'f32 - (trR + trG + trB) * 0.333333'f32) * meniscusFade
+      if optOpacity >= 0.52'f32 and pigSum > 0.22'f32:
+        fb.depth[idx] = float32(tEnter * cosF)
+        fb.seg[idx] = if fBlood >= fBile: SegBlood else: SegBileEnteric
+
+{.pop.}

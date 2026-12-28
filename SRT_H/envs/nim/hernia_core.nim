@@ -14,11 +14,14 @@
 
 import std/[math, sequtils]
 import nimpy
-import ./[math3d, fem, contact, cloth, dvrk, optics, cavity, render, appearance, physiology]
+import ./[math3d, fem, contact, cloth, dvrk, optics, cavity, fluid, render, appearance, physiology]
 
 type
   ToolMode = enum
-    tmDissector = 0, tmScissors = 1, tmTacker = 2
+    tmDissector = 0, tmScissors = 1, tmTacker = 2, tmSuctionIrrigator = 3
+
+  DropletKind = enum
+    dkBlood = 0, dkSaline = 1
 
   VesselId = enum
     vExtIliac = 0, vInfEpigastric = 1, vVasDeferens = 2, vGonadal = 3
@@ -54,6 +57,7 @@ type
     landmark: int32 # 0=other, 1=Cooper, 2=MedialSup, 3=LateralSup, 4=FlapMed, 5=FlapLat
 
   FluidDroplet = object
+    kind: DropletKind
     pos, vel: Vec3
     age: float64
 
@@ -96,6 +100,7 @@ type
     sacRestCom: Vec3
     peritoneum: ClothMesh
     mesh: ClothMesh
+    externalCloth: bool
     meshTouched, meshBimanualUnfurled: bool
     vessels: array[VesselId, Vessel]
     nerves: array[2, NerveTrunk]
@@ -115,6 +120,11 @@ type
     appearance: AppearanceParams
     phys: PhysiologyParams
     surround: StaticVisMesh
+    fluid: FluidBasin
+    bleeders: array[MaxBleeders, TissueBleeder]
+    nBleeders: int
+    suctionStrength, irrigateStrength, lensSplatter: float64
+    hemostasisCount, lensWashCount: int
     fb: FrameBuffer
 
 func defaultParams(): HerniaParams =
@@ -134,6 +144,7 @@ func toolProfile(arm: int, mode: ToolMode, jawLen, shaftLen: float64): JawProfil
   of tmDissector: profileGrasper(jawLen, shaftLen) # atraumatic fenestrated dissector/grasper for bimanual mesh unfurling
   of tmScissors: profileScissors(jawLen, shaftLen)
   of tmTacker: profileTacker(0.011, shaftLen)
+  of tmSuctionIrrigator: profileSuctionIrrigator(jawLen, shaftLen)
 
 func defaultHerniaArm(arm: int): DvrkArm =
   if arm == 0:
@@ -221,6 +232,12 @@ proc resetState(s: HerniaSim) =
   s.wallPeakStress = 0.0
   s.rngState = 4096'u32
   s.surround.clear()
+  s.fluid.clear()
+  s.nBleeders = 0
+  for i in 0 ..< MaxBleeders: s.bleeders[i] = TissueBleeder()
+  s.suctionStrength = 0.0; s.irrigateStrength = 0.0
+  s.lensSplatter = 0.0
+  s.hemostasisCount = 0; s.lensWashCount = 0
   s.fb.opticsScratch.resetOpticsRuntime()
   s.phys.resetPhysiologyRuntime()
 
@@ -307,6 +324,7 @@ proc initAnatomyImpl(s: HerniaSim, offX, offY, offZ, defXJit, defZJit, sacScale:
   s.fem.extractSurface()
   s.fem.buildVisualSkin()
   s.surround.buildHerniaSurroundingAnatomy(off, isVentral = false)
+  s.fluid.initHerniaBasin(off)
 
   # 4. Critical Neurovascular Landmarks ("Inverted-Y" of the Myopectineal Orifice)
   proc buildVessel(vid: VesselId, radius: float64, pts: seq[Vec3], totalMass: float64) =
@@ -390,8 +408,8 @@ proc initAnatomyImpl(s: HerniaSim, offX, offY, offZ, defXJit, defZJit, sacScale:
         compliance: 2.8e-4, maxStretch: 3.4, intact: true,
       ))
 
-  # 7. Deformable Translucent Peritoneal Flap (XPBD ClothMesh, fixed along inferior pelvic base iv==0)
-  const (pNx, pNy) = (6, 4)
+  # 7. Deformable Translucent Peritoneal Flap (higher resolution when solved via external NeDO engine)
+  let (pNx, pNy) = if s.externalCloth: (8, 5) else: (6, 4)
   let peritPosFn = proc(fu, fv: float64): Vec3 =
     vec3(
       -0.032 + fu * 0.066 + off.x,
@@ -406,8 +424,10 @@ proc initAnatomyImpl(s: HerniaSim, offX, offY, offZ, defXJit, defZJit, sacScale:
     initPosFn = peritPosFn,
     fixedFn = proc(iu, iv, nx, ny: int): bool = iv == 0,
   )
-  # Superior peritoneal reflection peel fibers (7 fibers along top edge iv==pNy)
-  for iu in 0..pNx:
+  # Superior peritoneal reflection peel fibers (7 evenly spaced fibers along top edge iv==pNy)
+  const nPeelFibers = 7
+  for k in 0 ..< nPeelFibers:
+    let iu = int(round(float64(k) * float64(pNx) / float64(nPeelFibers - 1)))
     let cv = int32(pNy * (pNx + 1) + iu)
     var
       bestWv = -1'i32
@@ -425,10 +445,10 @@ proc initAnatomyImpl(s: HerniaSim, offX, offY, offZ, defXJit, defZJit, sacScale:
         compliance: 2.2e-4, maxStretch: 3.5, intact: true,
       ))
 
-  # 8. Macroporous Polypropylene Surgical Mesh (XPBD ClothMesh: 8x5 grid, flat rest pose covering MPO,
+  # 8. Macroporous Polypropylene Surgical Mesh (10x6 under NeDO / 8x5 XPBD, flat rest pose covering MPO,
   #    initially folded via an isometric cavity-side 3D V-fold so it stays genuinely folded in the cavity
   #    until BOTH arms unfurl and press it onto the anterior wall in Phase 6!)
-  const (mNx, mNy) = (8, 5)
+  let (mNx, mNy) = if s.externalCloth: (10, 6) else: (8, 5)
   s.mesh.initClothGrid(
     mNx, mNy,
     totalMass = 0.0032, stretchCompliance = 2.5e-5, shearCompliance = 4.5e-5, bendCompliance = 4.5e-3,
@@ -625,15 +645,60 @@ proc checkNeurovascularTackSafety(s: HerniaSim, impactPt: Vec3): bool =
 
   unsafe
 
-proc executeRightToolAction(s: HerniaSim, g1: JawGeometry, rep1: var ContactReport) =
+proc spawnTissueBleeder(s: HerniaSim, femVert, organId: int32, rateMlS = 2.4, pulsatile = true) =
+  if femVert < 0'i32 or femVert >= int32(s.fem.pos.len): return
+  for i in 0 ..< s.nBleeders:
+    if s.bleeders[i].active and s.bleeders[i].femVert == femVert:
+      s.bleeders[i].rateMlS = max(s.bleeders[i].rateMlS, rateMlS)
+      s.bleeders[i].coagProgress = min(s.bleeders[i].coagProgress, 0.25)
+      return
+  for i in 0 ..< s.nBleeders:
+    if not s.bleeders[i].active:
+      s.bleeders[i] = TissueBleeder(active: true, femVert: femVert, organId: organId, rateMlS: rateMlS, coagProgress: 0.0, pulsatile: pulsatile, isBile: false)
+      return
+  if s.nBleeders < MaxBleeders:
+    s.bleeders[s.nBleeders] = TissueBleeder(active: true, femVert: femVert, organId: organId, rateMlS: rateMlS, coagProgress: 0.0, pulsatile: pulsatile, isBile: false)
+    inc s.nBleeders
+
+proc nearestVisceralFemVert(s: HerniaSim, organId: int32, target: Vec3): int32 =
+  var bestV = -1'i32; var bestD2 = 1e9
+  for v in 0 ..< s.fem.pos.len:
+    if s.fem.groupId[v] == organId and s.fem.invMass[v] > 0.0:
+      let d2 = norm2(s.fem.pos[v] - target)
+      if d2 < bestD2: (bestD2 = d2; bestV = int32(v))
+  if bestV < 0'i32:
+    for v in 0 ..< s.fem.pos.len:
+      if s.fem.groupId[v] == organId:
+        let d2 = norm2(s.fem.pos[v] - target)
+        if d2 < bestD2: (bestD2 = d2; bestV = int32(v))
+  bestV
+
+proc applyTamponadeHemostasis(s: HerniaSim, g1: JawGeometry, tip: Vec3, rep1: var ContactReport, frameDt: float64) =
+  ## Direct atraumatic compression/tamponade seals preperitoneal ooze without risking thermal nerve injury.
+  for bi in 0 ..< s.nBleeders:
+    template bl: TissueBleeder = s.bleeders[bi]
+    if not bl.active or bl.isBile: continue
+    let pBl = s.fem.pos[bl.femVert]
+    if norm(tip - pBl) < 0.0095:
+      bl.coagProgress = min(1.0, bl.coagProgress + 2.3 * frameDt)
+      applyActionWrench(rep1, g1, pBl, g1.eFwd * (-0.35), 0.35)
+      if bl.coagProgress >= 1.0:
+        bl.active = false
+        inc s.hemostasisCount
+
+proc executeRightToolAction(s: HerniaSim, g1: JawGeometry, rep1: var ContactReport, frameDt: float64) =
   template d: Instrument = s.inst[1]
   let closingNow = d.effJawAngle < 0.35
   let spreadingNow = g1.halfAng > g1.prevHalfAng + 0.0008 or (d.effJawAngle > d.prevEffJawAngle + 0.08)
   let movingNow = norm(d.pos - d.prevPos) > 1e-4
   d.tackerFiring = false
+  s.suctionStrength = 0.0
+  s.irrigateStrength = 0.0
 
   case d.toolMode
   of tmDissector:
+    if closingNow and not d.clothGrasp.active:
+      s.applyTamponadeHemostasis(g1, d.tipWorld(), rep1, frameDt)
     # Blunt dissection of hernia sac-neck adhesions (spreading jaws or active sweep)
     if not d.clothGrasp.active:
       for f in s.sacFibers.mitems:
@@ -797,6 +862,42 @@ proc executeRightToolAction(s: HerniaSim, g1: JawGeometry, rep1: var ContactRepo
     d.tackerFiring = true
     applyActionWrench(rep1, g1, impactPt, g1.eFwd * (-2.0), 2.4)
 
+  of tmSuctionIrrigator:
+    let tip = d.tipWorld()
+    if d.effJawAngle <= 0.72:
+      s.applyTamponadeHemostasis(g1, tip, rep1, frameDt)
+    if d.effJawAngle < 0.35:
+      let sStr = clamp((0.35 - d.effJawAngle) / 0.35, 0.0, 1.0)
+      s.suctionStrength = sStr
+      let asp = s.fluid.aspirateAt(tip, maxRateMlS = 18.0 * sStr, dt = frameDt, radiusM = 0.017, zClearanceM = 0.014)
+      if asp.totalMl > 1e-5:
+        applyActionWrench(rep1, g1, tip, g1.eFwd * (-0.28 * sStr), 0.25 * sStr)
+      washFemStain(s.fem, tip, radius = 0.012, amount = float32(0.45 * sStr * frameDt))
+      washClothStain(s.peritoneum, tip, radius = 0.014, amount = float32(0.45 * sStr * frameDt))
+      washClothStain(s.mesh, tip, radius = 0.014, amount = float32(0.45 * sStr * frameDt))
+    elif d.effJawAngle > 0.72:
+      let iStr = clamp((d.effJawAngle - 0.72) / 0.28, 0.0, 1.0)
+      s.irrigateStrength = iStr
+      let jetPt = tip + g1.eFwd * 0.011
+      let dSal = 11.0 * iStr * frameDt
+      s.fluid.addFluidVolume(jetPt, dSal, fsSaline, spreadRadiusM = 0.0085, radialKick = 1.4e-6 * iStr)
+      s.fluid.irrigatedSalineMl += dSal
+      washFemStain(s.fem, jetPt, radius = 0.018, amount = float32(1.55 * iStr * frameDt))
+      washClothStain(s.peritoneum, jetPt, radius = 0.020, amount = float32(1.55 * iStr * frameDt))
+      washClothStain(s.mesh, jetPt, radius = 0.020, amount = float32(1.55 * iStr * frameDt))
+      applyActionWrench(rep1, g1, tip, g1.eFwd * (-0.22 * iStr), 0.18 * iStr)
+      for _ in 0..1:
+        if s.droplets.len < 280:
+          let jit = vec3((s.rand01() - 0.5) * 0.035, (s.rand01() - 0.5) * 0.035, (s.rand01() - 0.5) * 0.030)
+          s.droplets.add(FluidDroplet(kind: dkSaline, pos: tip + g1.eFwd * 0.002, vel: g1.eFwd * (0.14 * iStr) + jit))
+      if s.lensSplatter > 0.0:
+        let prevSpl = s.lensSplatter
+        let towardScope = tip.y < (s.off.y - 0.010) or g1.eFwd.y < -0.15
+        let washRate = if towardScope: 2.6 else: 0.45
+        s.lensSplatter = max(0.0, s.lensSplatter - washRate * iStr * frameDt)
+        if prevSpl > 0.01 and s.lensSplatter <= 0.01:
+          inc s.lensWashCount
+
 # XPBD solvers
 
 proc solveVessels(s: HerniaSim, invH2: float64) =
@@ -853,35 +954,63 @@ proc solveSacFibers(s: HerniaSim, invH2: float64) =
     s.fem.pos[f.wallVert] += (wb * dl) * dir
 
 proc updateFluidLeaks(s: HerniaSim, h: float64) =
-  let pulse = 1.0 + 0.50 * sin(2.0 * PI * 1.3 * s.simTime)
+  let pulse =
+    if s.phys.enabled: 0.55 + 1.15 * s.phys.evalArteryPulse(s.simTime, 0.015)
+    else: 1.0 + 0.50 * sin(2.0 * PI * 1.3 * s.simTime)
   for vid in [vExtIliac, vInfEpigastric]:
     template vs: Vessel = s.vessels[vid]
     if not vs.bleeding or vs.bleedNodeIdx < 0: continue
     let rate = if vid == vExtIliac: 8.5 else: 3.4
-    s.bloodLossMl += rate * pulse * h
+    let dvol = rate * pulse * h
+    s.bloodLossMl += dvol
+    let p = vs.pos[vs.bleedNodeIdx]
+    s.fluid.addFluidVolume(p + vec3(0.0, -0.008, 0.0), dvol, fsBlood, spreadRadiusM = 0.0060, radialKick = 0.35e-6 * pulse)
+    s.lensSplatter = min(1.0, s.lensSplatter + (if vid == vExtIliac: 0.16 else: 0.08) * pulse * h)
     if s.droplets.len < 280 and s.rand01() < (if vid == vExtIliac: 0.48 else: 0.30):
-      let p = vs.pos[vs.bleedNodeIdx]
       let spd = (if vid == vExtIliac: 0.16 else: 0.09) * pulse
       let dir = normalized(vec3((s.rand01() - 0.5) * 0.5, -1.0, 0.25 + (s.rand01() - 0.4) * 0.5))
-      s.droplets.add(FluidDroplet(pos: p, vel: dir * spd))
+      s.droplets.add(FluidDroplet(kind: dkBlood, pos: p, vel: dir * spd))
       depositFemStain(s.fem, p, 0.015, 0.14'f32)
       depositClothStain(s.peritoneum, p, 0.014, 0.12'f32)
       depositClothStain(s.mesh, p, 0.014, 0.12'f32)
 
+  for bi in 0 ..< s.nBleeders:
+    template bl: TissueBleeder = s.bleeders[bi]
+    if not bl.active: continue
+    let effRate = bl.rateMlS * clamp(1.0 - bl.coagProgress, 0.0, 1.0)
+    if effRate <= 1e-5:
+      bl.active = false
+      continue
+    let bPulse = if bl.pulsatile: pulse else: 0.85
+    let dvol = effRate * bPulse * h
+    let p = s.fem.pos[bl.femVert]
+    s.bloodLossMl += dvol
+    s.fluid.addFluidVolume(p + vec3(0.0, -0.010, 0.0), dvol, fsBlood, spreadRadiusM = 0.0058, radialKick = 0.30e-6 * bPulse)
+    if s.droplets.len < 280 and s.rand01() < clamp(0.18 + 0.10 * effRate, 0.10, 0.42):
+      let jet = vec3((s.rand01() - 0.5) * 0.045, -0.055 - 0.035 * bPulse, 0.015 + 0.030 * bPulse)
+      s.droplets.add(FluidDroplet(kind: dkBlood, pos: p + vec3(0.0, -0.0018, 0.0), vel: jet))
+      depositFemStain(s.fem, p, 0.011, 0.08'f32)
+      depositClothStain(s.peritoneum, p, 0.011, 0.06'f32)
+      depositClothStain(s.mesh, p, 0.011, 0.06'f32)
+
   for dr in s.droplets.mitems:
     dr.vel += s.params.gravity * h
     dr.pos += dr.vel * h
-    if dr.age < 0.45 and s.rand01() < 0.04:
-      depositFemStain(s.fem, dr.pos, 0.010, 0.07'f32)
-      depositClothStain(s.peritoneum, dr.pos, 0.010, 0.06'f32)
-      depositClothStain(s.mesh, dr.pos, 0.010, 0.06'f32)
-    if dr.pos.z < 0.002:
-      dr.pos.z = 0.002
-      dr.vel *= 0.25
-    if dr.pos.y < -0.035:
-      dr.pos.y = -0.035
-      dr.vel *= 0.25
-    dr.age += h
+    if dr.kind == dkSaline:
+      dr.age += h * 3.8
+      if dr.pos.z < 0.006: dr.age = 2.5
+    else:
+      if dr.age < 0.45 and s.rand01() < 0.04:
+        depositFemStain(s.fem, dr.pos, 0.010, 0.07'f32)
+        depositClothStain(s.peritoneum, dr.pos, 0.010, 0.06'f32)
+        depositClothStain(s.mesh, dr.pos, 0.010, 0.06'f32)
+      if dr.pos.z < 0.002:
+        dr.pos.z = 0.002
+        dr.vel *= 0.25
+      if dr.pos.y < -0.035:
+        dr.pos.y = -0.035
+        dr.vel *= 0.25
+      dr.age += h
   s.droplets.keepItIf(it.age <= 2.2)
 
 proc acquireArmGrasp(s: HerniaSim, arm: int, gProbe: JawGeometry, cmdNow: float64) =
@@ -923,13 +1052,33 @@ proc acquireArmGrasp(s: HerniaSim, arm: int, gProbe: JawGeometry, cmdNow: float6
   # Prefer closest target within aperture (keep staged mesh untouched until sac is reduced; avoid double-grasping same vertices)
   let otherArm = 1 - arm
   let meshAllow = s.sacEverReduced or s.meshTouched
-  if meshAllow and dMesh <= dPerit and (arm == 1 or dMesh <= dSac * 1.15):
+  let allMeshTacked = s.tackCooper and s.tackMedialSup and s.tackLateralSup
+  var peritExcl = s.inst[otherArm].clothExclVerts[0]
+  if s.externalCloth and allMeshTacked:
+    # During flap reapproximation, grasp the free superior cut border (iv == ny) rather than folded mid-belly
+    let minLead = int32(s.peritoneum.ny * (s.peritoneum.nx + 1))
+    for vi in 0'i32 ..< minLead:
+      peritExcl.add(vi)
+
+  var peelIntact = 0
+  for f in s.peritoneum.peelFibers:
+    if f.intact: inc peelIntact
+  let sacPhase = arm == 0 and s.externalCloth and peelIntact == 0 and not s.sacEverReduced
+  let sacPriority = sacPhase and dSac <= 0.0110 * 0.0110
+
+  if sacPriority:
+    if d.femGrasp.acquirePinchGrasp(s.fem, gProbe, cmdNow, preferredOrganId = int32(orgHerniaSac)):
+      return
+  if meshAllow and not allMeshTacked and dMesh <= dPerit and (arm == 1 or dMesh <= dSac * 1.15):
     if d.clothGrasp.acquireClothGrasp(s.mesh, int32(clMesh), gProbe, cmdNow, probePad = 0.0036, excludeVerts = s.inst[otherArm].clothExclVerts[1]):
       s.meshTouched = true
       return
-  if dPerit <= dMesh and (arm == 1 or dPerit <= dSac * 1.15):
-    if d.clothGrasp.acquireClothGrasp(s.peritoneum, int32(clPeritoneum), gProbe, cmdNow, probePad = 0.0036, excludeVerts = s.inst[otherArm].clothExclVerts[0]):
-      return
+  let peritPad = if s.externalCloth and allMeshTacked: 0.0044 else: 0.0036
+  let peritNearOk = (not sacPhase) or (dPerit < dSac * 0.35)
+  if peritNearOk and (dPerit <= dMesh or allMeshTacked):
+    if arm == 1 or dPerit <= dSac * 1.15 or allMeshTacked:
+      if d.clothGrasp.acquireClothGrasp(s.peritoneum, int32(clPeritoneum), gProbe, cmdNow, probePad = peritPad, excludeVerts = peritExcl):
+        return
   if arm == 0:
     if d.femGrasp.acquirePinchGrasp(s.fem, gProbe, cmdNow, preferredOrganId = int32(orgHerniaSac)):
       return
@@ -937,7 +1086,8 @@ proc acquireArmGrasp(s: HerniaSim, arm: int, gProbe: JawGeometry, cmdNow: float6
   if meshAllow and d.clothGrasp.acquireClothGrasp(s.mesh, int32(clMesh), gProbe, cmdNow, probePad = 0.0036, excludeVerts = s.inst[otherArm].clothExclVerts[1]):
     s.meshTouched = true
     return
-  discard d.clothGrasp.acquireClothGrasp(s.peritoneum, int32(clPeritoneum), gProbe, cmdNow, probePad = 0.0036, excludeVerts = s.inst[otherArm].clothExclVerts[0])
+  if peritNearOk:
+    discard d.clothGrasp.acquireClothGrasp(s.peritoneum, int32(clPeritoneum), gProbe, cmdNow, probePad = 0.0036, excludeVerts = s.inst[otherArm].clothExclVerts[0])
 
 proc stepImpl(s: HerniaSim, nFrames: int) =
   let
@@ -947,6 +1097,7 @@ proc stepImpl(s: HerniaSim, nFrames: int) =
     invSub = 1.0 / float64(s.params.substeps)
 
   for _ in 0 ..< nFrames:
+    let prevTips = [s.inst[0].tipWorld(), s.inst[1].tipWorld()]
     for a in 0 .. 1:
       template d: Instrument = s.inst[a]
       d.force = Vec3Zero
@@ -1032,26 +1183,27 @@ proc stepImpl(s: HerniaSim, nFrames: int) =
               break
           applyArteryPulsation(art.pos, art.invMass, s.phys, s.simTime + h, h, perfUpTo, pulseAxisHint = vec3(0.0, -1.0, 0.0))
 
-      # Predict Peritoneum & Surgical Mesh (lightweight Trendelenburg gravity; gentle staging hold on mesh before touched)
-      s.peritoneum.predictCloth(s.params.gravity, h, floorZ = 0.004, gravityScale = 0.65)
+      # Predict Peritoneum & Surgical Mesh (skipped when solved externally by NeDO)
       if s.inst[0].clothGrasp.active and s.inst[0].clothGrasp.clothId == int32(clMesh) and
          s.inst[1].clothGrasp.active and s.inst[1].clothGrasp.clothId == int32(clMesh):
         s.meshBimanualUnfurled = true
 
-      if s.meshTouched:
-        s.mesh.predictCloth(s.params.gravity, h, floorZ = 0.005, gravityScale = 0.10)
-        # Wet-serosal & pneumoperitoneum wall conformance engages cleanly once bimanually unfurled onto wall
-        let yWallNear = (if s.meshBimanualUnfurled: 0.0055 else: 0.0120) + s.off.y
-        for vi in 0 ..< s.mesh.pos.len:
-          if s.mesh.pos[vi].y >= yWallNear:
-            s.mesh.vel[vi] *= 0.70
-            if s.mesh.pos[vi].y < 0.0132 + s.off.y:
-              s.mesh.pos[vi].y += (0.0132 + s.off.y - s.mesh.pos[vi].y) * 0.10
-          if s.mesh.pos[vi].y > 0.0156 + s.off.y:
-            s.mesh.pos[vi].y = 0.0156 + s.off.y
-      else:
-        for i in 0 ..< s.mesh.pos.len:
-          s.mesh.prevPos[i] = s.mesh.pos[i]
+      if not s.externalCloth:
+        s.peritoneum.predictCloth(s.params.gravity, h, floorZ = 0.004, gravityScale = 0.65)
+        if s.meshTouched:
+          s.mesh.predictCloth(s.params.gravity, h, floorZ = 0.005, gravityScale = 0.10)
+          # Wet-serosal & pneumoperitoneum wall conformance engages cleanly once bimanually unfurled onto wall
+          let yWallNear = (if s.meshBimanualUnfurled: 0.0055 else: 0.0120) + s.off.y
+          for vi in 0 ..< s.mesh.pos.len:
+            if s.mesh.pos[vi].y >= yWallNear:
+              s.mesh.vel[vi] *= 0.70
+              if s.mesh.pos[vi].y < 0.0132 + s.off.y:
+                s.mesh.pos[vi].y += (0.0132 + s.off.y - s.mesh.pos[vi].y) * 0.10
+            if s.mesh.pos[vi].y > 0.0156 + s.off.y:
+              s.mesh.pos[vi].y = 0.0156 + s.off.y
+        else:
+          for i in 0 ..< s.mesh.pos.len:
+            s.mesh.prevPos[i] = s.mesh.pos[i]
 
       var subFemF: array[2, Vec3]
       var subClothF: array[2, Vec3]
@@ -1060,15 +1212,16 @@ proc stepImpl(s: HerniaSim, nFrames: int) =
         s.fem.solveNeoHookean(invH2)
         s.solveVessels(invH2)
         s.solveSacFibers(invH2)
-        s.peritoneum.solveClothConstraints(s.fem, invH2, s.tissueTears)
-        if s.meshTouched:
-          s.mesh.solveClothConstraints(s.fem, invH2, s.tissueTears)
+        if not s.externalCloth:
+          s.peritoneum.solveClothConstraints(s.fem, invH2, s.tissueTears)
+          if s.meshTouched:
+            s.mesh.solveClothConstraints(s.fem, invH2, s.tissueTears)
 
         # Solve active FEM & Cloth grasps on BOTH arms
         for a in 0..1:
           if s.inst[a].femGrasp.active:
             s.inst[a].femGrasp.solvePinchGrasp(s.fem, geoms[a], invH2, subRep[a], subFemF[a])
-          elif s.inst[a].clothGrasp.active:
+          elif s.inst[a].clothGrasp.active and not s.externalCloth:
             if s.inst[a].clothGrasp.clothId == int32(clPeritoneum):
               s.inst[a].clothGrasp.solveClothGrasp(s.peritoneum, geoms[a], invH2, subRep[a], subClothF[a])
             else:
@@ -1078,17 +1231,19 @@ proc stepImpl(s: HerniaSim, nFrames: int) =
           # Deformable organ-organ & cloth-wall contact
           solveOrganOrganContact(s.fem, int32(orgHerniaSac), int32(orgWall), pad = 0.0005)
           solveOrganOrganContact(s.fem, int32(orgHerniaSac), int32(orgCooper), pad = 0.0005)
-          solveClothFemContact(s.peritoneum, s.fem, int32(orgWall), pad = 0.0014, muS = 0.25, muD = 0.18)
-          if s.meshTouched:
-            solveClothFemContact(s.mesh, s.fem, int32(orgWall), pad = 0.0010, muS = 0.42, muD = 0.30)
-            solveClothFemContact(s.mesh, s.fem, int32(orgCooper), pad = 0.0010, muS = 0.45, muD = 0.32)
+          if not s.externalCloth:
+            solveClothFemContact(s.peritoneum, s.fem, int32(orgWall), pad = 0.0014, muS = 0.25, muD = 0.18)
+            if s.meshTouched:
+              solveClothFemContact(s.mesh, s.fem, int32(orgWall), pad = 0.0010, muS = 0.42, muD = 0.30)
+              solveClothFemContact(s.mesh, s.fem, int32(orgCooper), pad = 0.0010, muS = 0.45, muD = 0.32)
 
           # Articulated 3-capsule tool contact with FEM organs, cloths, and vessels
           for a in 0..1:
             solveJawFemContact(s.fem, geoms[a], invH2, s.inst[a].femExclVerts, subRep[a])
-            solveJawClothContact(s.peritoneum, geoms[a], invH2, s.inst[a].clothExclVerts[0], subRep[a])
-            if s.meshTouched:
-              solveJawClothContact(s.mesh, geoms[a], invH2, s.inst[a].clothExclVerts[1], subRep[a])
+            if not s.externalCloth:
+              solveJawClothContact(s.peritoneum, geoms[a], invH2, s.inst[a].clothExclVerts[0], subRep[a])
+              if s.meshTouched:
+                solveJawClothContact(s.mesh, geoms[a], invH2, s.inst[a].clothExclVerts[1], subRep[a])
             for vid in VesselId:
               template vs: Vessel = s.vessels[vid]
               solveJawVesselContact(vs.pos, vs.prevPos, vs.invMass, vs.segCut, vs.radius, geoms[a], invH2, ord(vid), subRep[a])
@@ -1115,17 +1270,18 @@ proc stepImpl(s: HerniaSim, nFrames: int) =
           )
           s.inst[a].jawAngle = s.inst[a].femGrasp.actualJawAngle
         elif s.inst[a].clothGrasp.active:
-          var dummyStress = 0.0
-          if s.inst[a].clothGrasp.clothId == int32(clPeritoneum):
-            s.inst[a].clothGrasp.finalizeSubstepClothGrasp(
-              s.peritoneum, geoms[a], cmdNowA, invH2, subClothF[a], 6.5,
-              subRep[a], dummyStress, s.tissueTears,
-            )
-          else:
-            s.inst[a].clothGrasp.finalizeSubstepClothGrasp(
-              s.mesh, geoms[a], cmdNowA, invH2, subClothF[a], 9.0,
-              subRep[a], dummyStress, s.tissueTears,
-            )
+          if not s.externalCloth:
+            var dummyStress = 0.0
+            if s.inst[a].clothGrasp.clothId == int32(clPeritoneum):
+              s.inst[a].clothGrasp.finalizeSubstepClothGrasp(
+                s.peritoneum, geoms[a], cmdNowA, invH2, subClothF[a], 6.5,
+                subRep[a], dummyStress, s.tissueTears,
+              )
+            else:
+              s.inst[a].clothGrasp.finalizeSubstepClothGrasp(
+                s.mesh, geoms[a], cmdNowA, invH2, subClothF[a], 9.0,
+                subRep[a], dummyStress, s.tissueTears,
+              )
           s.inst[a].jawAngle = s.inst[a].clothGrasp.actualJawAngle
 
       # Accumulate bilateral wrenches & check blunt vessel crush
@@ -1149,9 +1305,10 @@ proc stepImpl(s: HerniaSim, nFrames: int) =
         template vs: Vessel = s.vessels[vid]
         for i in 0 ..< vs.pos.len:
           vs.vel[i] = if vs.invMass[i] <= 0.0: Vec3Zero else: (vs.pos[i] - vs.prevPos[i]) * velScale
-      s.peritoneum.updateClothVelocities(invH, 0.96)
-      if s.meshTouched:
-        s.mesh.updateClothVelocities(invH, 0.94)
+      if not s.externalCloth:
+        s.peritoneum.updateClothVelocities(invH, 0.96)
+        if s.meshTouched:
+          s.mesh.updateClothVelocities(invH, 0.94)
 
       # Keep deployed tacks tracking their pinned cloth vertices
       for tk in s.tacks.mitems:
@@ -1182,14 +1339,23 @@ proc stepImpl(s: HerniaSim, nFrames: int) =
         dr.squeezeFrames = 0
 
     var actRep: ContactReport
-    s.executeRightToolAction(s.inst[1].lastGeom, actRep)
+    s.executeRightToolAction(s.inst[1].lastGeom, actRep, s.params.dt)
     s.inst[1].force += actRep.force
     s.inst[1].torque += actRep.torque
     s.inst[1].pinchForce = max(s.inst[1].pinchForce, actRep.pinchForce)
 
+    # Advance 2.5D shallow-water retropubic pelvic gutter fluid pool (zero-cost skip when dry!)
+    s.fluid.baseOffset = s.off + s.phys.curRespDisp
+    if s.fluid.active:
+      for a in 0..1:
+        s.fluid.stirWithTool(s.inst[a].tipWorld(), prevTips[a], s.params.dt)
+      let fluidG = vec3(s.params.gravity.x, s.params.gravity.y * 0.22, s.params.gravity.z)
+      s.fluid.stepShallowWater(s.params.dt, fluidG, nSubsteps = 4)
+
     if frameClash: inc s.toolCollisions
     for a in 0..1:
-      s.inst[a].arm.feedbackDvrkWrench(s.inst[a].force, s.inst[a].torque, s.params.dt)
+      if not s.externalCloth:
+        s.inst[a].arm.feedbackDvrkWrench(s.inst[a].force, s.inst[a].torque, s.params.dt)
       s.inst[a].prevCmdJawAngle = s.inst[a].cmdJawAngle
 
 # Python exports via nimpy
@@ -1269,7 +1435,7 @@ proc set_instrument_instant(h, arm: int, px, py, pz, qx, qy, qz, qw, jaw: float6
   d.prevJawAngle = d.arm.trueJaw
   d.effJawAngle = d.arm.trueJaw
   d.prevEffJawAngle = d.arm.trueJaw
-  d.toolMode = ToolMode(clamp(toolMode, 0, 2))
+  d.toolMode = ToolMode(clamp(toolMode, 0, 3))
   d.toolFired = false
   d.squeezeFrames = 0
   d.tackerFiring = false
@@ -1289,7 +1455,7 @@ proc set_instrument_target(h, arm: int, px, py, pz, qx, qy, qz, qw, jaw: float64
   d.targetQuat = qNorm(Quat(x: qx, y: qy, z: qz, w: qw))
   d.cmdJawAngle = clamp(jaw, 0.0, 1.0)
   if arm == 1:
-    let tm = ToolMode(clamp(toolMode, 0, 2))
+    let tm = ToolMode(clamp(toolMode, 0, 3))
     if d.toolMode != tm:
       d.toolMode = tm
       d.toolFired = false
@@ -1329,6 +1495,161 @@ proc packClothMesh(cm: ClothMesh): (seq[float64], seq[int32], int32, int32) =
 proc get_cloth_mesh(h, cid: int): (seq[float64], seq[int32], int32, int32) {.exportpy.} =
   let s = sims[h]
   if cid == 0: packClothMesh(s.peritoneum) else: packClothMesh(s.mesh)
+
+proc set_external_cloth(h: int, enabled: bool) {.exportpy.} =
+  sims[h].externalCloth = enabled
+
+proc get_cloth_topology(h, cid: int): (seq[float64], seq[float64], seq[int32], seq[float64], int32, int32) {.exportpy.} =
+  ## Returns `(restPosFlat, initPosFlat, trisFlat, invMass, nx, ny)` for initializing an external NeDO cloth solver.
+  let s = sims[h]
+  let cm = if cid == 0: addr s.peritoneum else: addr s.mesh
+  var tris = newSeqUninit[int32](cm[].tris.len * 3)
+  for i, tr in cm[].tris:
+    tris[3 * i + 0] = tr[0]
+    tris[3 * i + 1] = tr[1]
+    tris[3 * i + 2] = tr[2]
+  (packVec3s(cm[].restPos), packVec3s(cm[].pos), tris, cm[].invMass, cm[].nx.int32, cm[].ny.int32)
+
+proc get_cloth_sync_state(h, cid: int): (bool, seq[int32], seq[float64], seq[int32], seq[float64], array[2, int32]) {.exportpy.} =
+  ## Packs active flag, live pin constraints (`pinVerts`, `pinTargets`, `pinSources`), rigid colliders,
+  ## and arm grasp flags for stepping an external NeDO cloth solver in a single Nim->Python call.
+  ## `pinSources`: 0=fixed base, 1=peel fiber, 2=surgical tack, 3=arm 0 grasp, 4=arm 1 grasp.
+  let s = sims[h]
+  let isPerit = cid == 0
+  let cm = if isPerit: addr s.peritoneum else: addr s.mesh
+  let active = isPerit or s.meshTouched
+  let resp = if s.phys.enabled: s.phys.curRespDisp else: Vec3Zero
+  let wallY = 0.0156 + s.off.y + resp.y
+  let floorZ = 0.0040 + s.off.z
+  let backY = -0.028 + s.off.y
+
+  var pinVerts: seq[int32]
+  var pinTargets: seq[float64]
+  var pinSources: seq[int32]
+
+  template addPin(vi: int32, pt: Vec3, src: int32) =
+    pinVerts.add(vi)
+    pinTargets.add(pt.x)
+    pinTargets.add(min(pt.y, wallY - 0.0005))
+    pinTargets.add(max(pt.z, floorZ + 0.0005))
+    pinSources.add(src)
+
+  # 1. Fixed anatomical base vertices (e.g. inferior pelvic border of peritoneum)
+  for vi in 0 ..< cm[].pos.len:
+    if cm[].invMass[vi] <= 0.0:
+      addPin(int32(vi), cm[].restPos[vi] + resp, 0'i32)
+
+  # 2. Permanent helical tack pins (live barycentric FEM wall/Cooper anchors)
+  for pin in cm[].pins:
+    if not pin.active: continue
+    let pTgt =
+      if pin.triIdx >= 0 and pin.triIdx < s.fem.surfTris.len:
+        let tr = s.fem.surfTris[pin.triIdx]
+        let (a, b, cp) = (s.fem.pos[tr.idx[0]], s.fem.pos[tr.idx[1]], s.fem.pos[tr.idx[2]])
+        let nOut = normalized(cross(b - a, cp - a), vec3(0.0, -1.0, 0.0))
+        a * pin.bw[0] + b * pin.bw[1] + cp * pin.bw[2] + nOut * pin.normalOffset
+      else:
+        pin.worldAnchor
+    addPin(pin.vertIdx, pTgt, 2'i32)
+
+  # 3. Intact peritoneal reflection peel fibers (tethered to live anterior wall FEM vertices)
+  for f in cm[].peelFibers:
+    if not f.intact: continue
+    let pTgt = cm[].restPos[f.clothVert] + (s.fem.pos[f.femVert] - s.fem.restPos[f.femVert])
+    addPin(f.clothVert, pTgt, 1'i32)
+
+  # 4. Active bimanual jaw grasp anchors (arms 0 & 1)
+  var graspMask: array[2, int32]
+  for a in 0..1:
+    template cg: ClothGrasp = s.inst[a].clothGrasp
+    if cg.active and cg.clothId == int32(cid):
+      graspMask[a] = 1'i32
+      let g = s.inst[a].lastGeom
+      for anc in cg.anchors:
+        if not anc.active: continue
+        let halfGap = max(0.00020, jawClearHalfGap(g, anc.zLoc))
+        var pTgt = g.clevis + g.eHinge * anc.xLoc + g.eOpen * clamp(anc.yLoc, -halfGap, halfGap) + g.eFwd * anc.zLoc
+        # If vertex still has an intact peel fiber, limit stretch smoothly to tether length so scissors can incise under tension
+        for f in cm[].peelFibers:
+          if f.intact and f.clothVert == anc.vertIdx:
+            let pWall = s.fem.pos[f.femVert]
+            let diff = pTgt - pWall
+            let d = norm(diff)
+            let maxD = f.restLen * 2.15
+            if d > maxD and d > 1e-9:
+              pTgt = pWall + diff * (maxD / d)
+            break
+        addPin(anc.vertIdx, pTgt, int32(3 + a))
+
+  # 5. Rigid collider geometry: [wallY, floorZ, backY, cooperA(3), cooperB(3), cooperRad, 4*jawCaps(28), 2*clevis(6)] = 44 floats
+  var cols = newSeq[float64](44)
+  cols[0] = wallY
+  cols[1] = floorZ
+  cols[2] = backY
+  let coopA = vec3(-0.032, 0.0138, 0.0145) + s.off + resp
+  let coopB = vec3(-0.007, 0.0138, 0.0163) + s.off + resp
+  packVec3At(cols, 3, coopA)
+  packVec3At(cols, 6, coopB)
+  cols[9] = 0.0022
+  for a in 0..1:
+    let g = s.inst[a].lastGeom
+    let baseIdx = 10 + a * 14
+    # Blunt helical tacker barrel presses flat onto mesh/wall rather than plowing cloth sideways
+    let shift = if a == 1 and s.inst[1].toolMode == tmTacker: g.eFwd * (-0.0060) else: Vec3Zero
+    packVec3At(cols, baseIdx + 0, g.uBase + shift)
+    packVec3At(cols, baseIdx + 3, g.uTip + shift)
+    cols[baseIdx + 6] = g.profile.jawRadius + cm[].thickness
+    packVec3At(cols, baseIdx + 7, g.lBase + shift)
+    packVec3At(cols, baseIdx + 10, g.lTip + shift)
+    cols[baseIdx + 13] = g.profile.jawRadius + cm[].thickness
+    packVec3At(cols, 38 + a * 3, g.clevis)
+
+  (active, pinVerts, pinTargets, pinSources, cols, graspMask)
+
+proc set_cloth_external_state(
+  h, cid: int,
+  posFlat, velFlat: openArray[float64],
+  arm0Force, arm0Torque, arm1Force, arm1Torque: openArray[float64],
+) {.exportpy.} =
+  ## Writes externally solved (NeDO) cloth vertices, velocities, and Newton's 3rd-law arm wrenches into Nim.
+  let s = sims[h]
+  let cm = if cid == 0: addr s.peritoneum else: addr s.mesh
+  let nv = cm[].pos.len
+  if posFlat.len == nv * 3:
+    for i in 0 ..< nv:
+      let p = vec3(posFlat[3 * i], posFlat[3 * i + 1], posFlat[3 * i + 2])
+      cm[].prevPos[i] = cm[].pos[i]
+      cm[].pos[i] = p
+  if velFlat.len == nv * 3:
+    for i in 0 ..< nv:
+      cm[].vel[i] = vec3(velFlat[3 * i], velFlat[3 * i + 1], velFlat[3 * i + 2])
+
+  for tk in s.tacks.mitems:
+    if tk.clothId == ClothId(cid) and tk.vertIdx >= 0 and tk.vertIdx < nv:
+      tk.pos = cm[].pos[tk.vertIdx]
+
+  if arm0Force.len == 3 and arm0Torque.len == 3:
+    let f0 = vec3(arm0Force[0], arm0Force[1], arm0Force[2])
+    let t0 = vec3(arm0Torque[0], arm0Torque[1], arm0Torque[2])
+    s.inst[0].force += f0
+    s.inst[0].torque += t0
+    if s.inst[0].clothGrasp.active and s.inst[0].clothGrasp.clothId == int32(cid):
+      s.inst[0].clothGrasp.shearForce = norm(f0)
+      s.inst[0].pinchForce = max(s.inst[0].pinchForce, s.inst[0].clothGrasp.clampForce)
+  if arm1Force.len == 3 and arm1Torque.len == 3:
+    let f1 = vec3(arm1Force[0], arm1Force[1], arm1Force[2])
+    let t1 = vec3(arm1Torque[0], arm1Torque[1], arm1Torque[2])
+    s.inst[1].force += f1
+    s.inst[1].torque += t1
+    if s.inst[1].clothGrasp.active and s.inst[1].clothGrasp.clothId == int32(cid):
+      s.inst[1].clothGrasp.shearForce = norm(f1)
+      s.inst[1].pinchForce = max(s.inst[1].pinchForce, s.inst[1].clothGrasp.clampForce)
+
+proc finalize_external_cloth_frame(h: int) {.exportpy.} =
+  ## Runs two-way dVRK cable compliance & FK encoder update once per frame after external cloth wrenches arrive.
+  let s = sims[h]
+  for a in 0..1:
+    s.inst[a].arm.feedbackDvrkWrench(s.inst[a].force, s.inst[a].torque, s.params.dt)
 
 proc get_vessel(h, vid: int): (seq[float64], float64, int32) {.exportpy.} =
   template vs: Vessel = sims[h].vessels[VesselId(clamp(vid, 0, 3))]
@@ -1439,9 +1760,76 @@ proc get_jaw_state(h, arm: int): (array[16, float64], array[3, int32]) {.exportp
     ], [nAnc, d.clothGrasp.slipEvents.int32, int32(10 + d.clothGrasp.clothId)])
   packJawState(d.lastGeom, d.femGrasp, d.pinchForce)
 
-proc get_telemetry(h: int): (array[12, float64], array[25, int32]) {.exportpy.} =
+proc inject_complication(
+  h, kind: int, rateMlS, initialPoolMl, splatter: float64,
+  tx, ty, tz: float64, useCustomPos: bool,
+) {.exportpy.} =
+  ## Injects a realistic intraoperative TAPP hernia complication:
+  ##   kind=0: active preperitoneal wall bleed (controllable via atraumatic tip tamponade + suction-irrigation)
+  ##   kind=1: inferior epigastric vessel bleed + arterial splatter
+  ##   kind=2: laparoscope lens blood splatter (cleared via saline irrigation lens-wash)
   let s = sims[h]
-  var flapIntact, flapTotal, sacIntact, sacTotal, meshTacks, flapTacks, unsafeTacks: int32
+  let rate = if rateMlS > 0.0: rateMlS else: 2.4
+  let fluidG = vec3(s.params.gravity.x, s.params.gravity.y * 0.22, s.params.gravity.z)
+  case kind
+  of 0:
+    let tgt = if useCustomPos: vec3(tx, ty, tz) else: vec3(0.016, 0.015, 0.036) + s.off
+    let wv = s.nearestVisceralFemVert(int32(orgWall), tgt)
+    if wv >= 0'i32:
+      s.spawnTissueBleeder(wv, int32(orgWall), rateMlS = rate, pulsatile = true)
+      depositFemStain(s.fem, s.fem.pos[wv], 0.014, 0.35'f32)
+    if initialPoolMl > 0.0:
+      s.fluid.addFluidVolume(vec3(0.000, -0.004, 0.010) + s.off, initialPoolMl, fsBlood, spreadRadiusM = 0.016)
+      s.bloodLossMl += initialPoolMl
+      s.fluid.stepShallowWater(s.params.dt, fluidG, nSubsteps = 4)
+  of 1:
+    s.epigastricInjured = true
+    s.vessels[vInfEpigastric].bleeding = true
+    s.vessels[vInfEpigastric].bleedNodeIdx = 6
+    if initialPoolMl > 0.0:
+      s.fluid.addFluidVolume(vec3(0.000, -0.004, 0.010) + s.off, initialPoolMl, fsBlood, spreadRadiusM = 0.015)
+      s.bloodLossMl += initialPoolMl
+      s.fluid.stepShallowWater(s.params.dt, fluidG, nSubsteps = 4)
+  of 2:
+    s.lensSplatter = clamp(s.lensSplatter + (if splatter > 0.0: splatter else: 0.85), 0.0, 1.0)
+  else: discard
+  if kind != 2 and splatter > 0.0:
+    s.lensSplatter = clamp(s.lensSplatter + splatter, 0.0, 1.0)
+
+proc add_fluid_pool(h: int, wx, wy, wz, volMl: float64, species: int) {.exportpy.} =
+  let s = sims[h]
+  let sp = FluidSpecies(clamp(species, 0, 2))
+  let fluidG = vec3(s.params.gravity.x, s.params.gravity.y * 0.22, s.params.gravity.z)
+  s.fluid.addFluidVolume(vec3(wx, wy, wz), volMl, sp, spreadRadiusM = 0.015)
+  s.fluid.stepShallowWater(s.params.dt, fluidG, nSubsteps = 4)
+
+proc get_fluid_state(h: int): array[12, float64] {.exportpy.} =
+  let s = sims[h]
+  let dp = s.fluid.sampleDeepestPoolPoint()
+  var bFound = 0.0; var bx, by, bz, bCoag, bIsVessel = 0.0
+  for i in 0 ..< s.nBleeders:
+    if s.bleeders[i].active:
+      let p = s.fem.pos[s.bleeders[i].femVert]
+      bFound = 1.0; bx = p.x; by = p.y; bz = p.z
+      bCoag = s.bleeders[i].coagProgress; bIsVessel = 0.0
+      break
+  if bFound < 0.5:
+    for vid in [vExtIliac, vInfEpigastric]:
+      template vs: Vessel = s.vessels[vid]
+      if vs.bleeding and vs.bleedNodeIdx >= 0:
+        let p = vs.pos[vs.bleedNodeIdx]
+        bFound = 1.0; bx = p.x; by = p.y; bz = p.z
+        bCoag = 0.0; bIsVessel = float64(ord(vid) + 1)
+        break
+  [
+    (if dp.found: 1.0 else: 0.0), dp.pos.x, dp.pos.y, dp.pos.z, dp.depthM * 1000.0,
+    bFound, bx, by, bz, bCoag, bIsVessel, s.lensSplatter,
+  ]
+
+proc get_telemetry(h: int): (array[21, float64], array[28, int32]) {.exportpy.} =
+  let s = sims[h]
+  var flapIntact, flapTotal, sacIntact, sacTotal, meshTacks, flapTacks, unsafeTacks, activeBleeders: int32
+  var activeBleedRate = 0.0
   for f in s.peritoneum.peelFibers:
     inc flapTotal
     if f.intact: inc flapIntact
@@ -1452,6 +1840,14 @@ proc get_telemetry(h: int): (array[12, float64], array[25, int32]) {.exportpy.} 
     if tk.isUnsafe: inc unsafeTacks
     elif tk.clothId == clMesh: inc meshTacks
     else: inc flapTacks
+  for i in 0 ..< s.nBleeders:
+    if s.bleeders[i].active:
+      inc activeBleeders
+      activeBleedRate += s.bleeders[i].rateMlS * clamp(1.0 - s.bleeders[i].coagProgress, 0.0, 1.0)
+  for vid in [vExtIliac, vInfEpigastric]:
+    if s.vessels[vid].bleeding:
+      inc activeBleeders
+      activeBleedRate += (if vid == vExtIliac: 8.5 else: 3.4)
 
   let sacCom = s.sacCurrentCom()
   let sacRetrMm = max(0.0, s.sacRestCom.y - sacCom.y) * 1000.0
@@ -1464,9 +1860,15 @@ proc get_telemetry(h: int): (array[12, float64], array[25, int32]) {.exportpy.} 
   let allMeshSafe = s.tackCooper and s.tackMedialSup and s.tackLateralSup
   let flapClosed = s.flapMedTacked and s.flapLatTacked and reappF >= 0.65
   let noInjury = (not s.iliacInjured) and (not s.nerveInjured) and (not s.epigastricInjured) and (not s.cordInjured)
+  let cleanFinish = s.bloodLossMl < 1e-6
+  let recoveredFinish =
+    activeBleeders == 0'i32 and
+    s.fluid.bloodPoolMl < 0.65 and
+    s.lensSplatter < 0.15 and
+    s.bloodLossMl < 25.0
   let complete = ord(
     flapIntact == 0 and sacIntact <= 1 and sacRed and meshPos and allMeshSafe and flapClosed and
-    noInjury and s.bloodLossMl < 1e-6 and unsafeTacks == 0
+    noInjury and (cleanFinish or recoveredFinish) and unsafeTacks == 0
   ).int32
 
   let leftTarget =
@@ -1485,6 +1887,9 @@ proc get_telemetry(h: int): (array[12, float64], array[25, int32]) {.exportpy.} 
       spread, cov, peelF, reappF,
       s.wallPeakStress, s.inst[0].femGrasp.slipDistMm + s.inst[0].clothGrasp.slipDistMm,
       norm(s.inst[1].force), s.defectRadius * 1000.0,
+      s.fluid.totalVolMl, s.fluid.bloodPoolMl, s.fluid.bilePoolMl, s.fluid.salinePoolMl,
+      s.fluid.maxDepthMm, s.fluid.aspiratedBloodMl, s.fluid.irrigatedSalineMl,
+      s.lensSplatter, activeBleedRate,
     ],
     [
       flapIntact, flapTotal, sacIntact, sacTotal,
@@ -1496,6 +1901,7 @@ proc get_telemetry(h: int): (array[12, float64], array[25, int32]) {.exportpy.} 
       ord(s.epigastricInjured).int32, ord(s.cordInjured).int32,
       s.tissueTears.int32, leftTarget, rightTarget,
       complete, s.toolCollisions.int32, s.herniaType,
+      activeBleeders, s.hemostasisCount.int32, s.lensWashCount.int32,
     ],
   )
 
@@ -1651,10 +2057,20 @@ proc renderHerniaFrame(s: HerniaSim, cam: CamParams, warpDepthSeg = false) =
   for tk in s.tacks:
     s.fb.drawHelicalTack(cam, tk.pos, tk.normal, isUnsafe = tk.isUnsafe, warmEnv = true, clinicalMetal = ap.clinicalTools)
 
-  # 7. Arterial Blood Droplets (if Triangle of Doom or Epigastric injured!)
+  # 7. Arterial Blood & Saline Lavage Droplets + Active Preperitoneal Bleeders
   let bloodMat = makeTissueMat(rgb(228, 20, 30), specPow = 54.0'f32, specGain = 0.72'f32, fresnel = 0.28'f32, texAmp = 0.0'f32, texKind = tkNone, bumpAmp = 0.0'f32, sss = 0.45'f32)
+  let salineMat = makeTissueMat(rgb(206, 238, 252), specPow = 76.0'f32, specGain = 0.88'f32, fresnel = 0.34'f32, texAmp = 0.0'f32, texKind = tkNone, bumpAmp = 0.0'f32, sss = 0.15'f32)
   for dr in s.droplets:
-    s.fb.drawSphere(cam, dr.pos, 0.00115, bloodMat, SegBlood, minPixelRadius = 1.0)
+    if dr.kind == dkSaline:
+      s.fb.drawSphere(cam, dr.pos, 0.00085, salineMat, SegSmoke, minPixelRadius = 0.75)
+    else:
+      s.fb.drawSphere(cam, dr.pos, 0.00115, bloodMat, SegBlood, minPixelRadius = 1.0)
+  for bi in 0 ..< s.nBleeders:
+    template bl: TissueBleeder = s.bleeders[bi]
+    if not bl.active: continue
+    let p = s.fem.pos[bl.femVert] + vec3(0.0, -0.0014, 0.0)
+    let rBl = 0.0014 * (0.45 + 0.55 * (1.0 - bl.coagProgress))
+    s.fb.drawSphere(cam, p, rBl, bloodMat, SegBlood, minPixelRadius = 1.1)
 
   # 8. Translucent Peritoneal Flap
   let peritMat = ap.styleTissueMat(
@@ -1666,13 +2082,21 @@ proc renderHerniaFrame(s: HerniaSim, cam: CamParams, warpDepthSeg = false) =
   )
   s.fb.drawClothMesh(cam, s.peritoneum, peritMat, SegMembrane, isPorousMesh = false, translucentAlpha = 0.58'f32)
 
-  # 9. Articulated Bimanual Surgical Instruments (Left Grasper + Right Dissector / Scissors / Helical Tacker)
+  # 9. Articulated Bimanual Surgical Instruments (+ Trumpet-Valve Suction-Irrigator)
   for a in 0..1:
     template d: Instrument = s.inst[a]
     let segId = if a == 0: SegToolLeft else: SegToolRight
     if a == 1 and d.toolMode == tmTacker:
       let (tCol, _) = ap.styleToolColors(rgb(32, 198, 214), rgb(206, 232, 244), 2)
       s.fb.drawHelicalTacker(cam, d.lastGeom, tCol, segId, firing = d.tackerFiring, warmEnv = true, clinicalMetal = ap.clinicalTools)
+    elif a == 1 and d.toolMode == tmSuctionIrrigator:
+      let (sCol, _) = ap.styleToolColors(rgb(34, 198, 168), rgb(212, 224, 236), 1)
+      s.fb.drawSuctionIrrigator(
+        cam, d.lastGeom, sCol, segId,
+        suctionStrength = float32(s.suctionStrength),
+        irrigateStrength = float32(s.irrigateStrength),
+        warmEnv = true,
+      )
     else:
       let (tbCollar, tbJaw, tVar) =
         if a == 0: (rgb(56, 148, 245), rgb(202, 218, 236), 0)
@@ -1681,10 +2105,15 @@ proc renderHerniaFrame(s: HerniaSim, cam: CamParams, warpDepthSeg = false) =
           of tmDissector: (rgb(242, 178, 48), rgb(224, 208, 178), 1)
           of tmScissors: (rgb(238, 68, 138), rgb(236, 238, 246), 3)
           of tmTacker: (rgb(32, 198, 214), rgb(206, 232, 244), 2)
+          of tmSuctionIrrigator: (rgb(34, 198, 168), rgb(212, 224, 236), 1)
       let (collarCol, jawCol) = ap.styleToolColors(tbCollar, tbJaw, tVar)
       s.fb.drawInstrument(cam, d.lastGeom, collarCol, jawCol, segId, warmEnv = true)
 
-  s.fb.applyOptics(cam, s.optics, warmCavity = true, warpDepthSeg = warpDepthSeg)
+  # 10. Volumetric 2.5D Beer-Lambert pelvic fluid pool + dynamic lens blood splatter
+  if s.fluid.active:
+    s.fb.drawFluidBasin(cam, s.fluid, simTime = s.simTime)
+
+  s.fb.applyOptics(cam, s.optics, warmCavity = true, warpDepthSeg = warpDepthSeg, dynSplatter = float32(s.lensSplatter))
 
 proc render_camera(
   h: int, ex, ey, ez, tx, ty, tz, ux, uy, uz, fovDeg: float64,

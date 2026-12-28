@@ -5,7 +5,18 @@ from typing import Sequence
 
 import numpy as np
 
-from SRT_H.envs.common import CameraSpec, quat_normalize, render_nim_camera, render_nim_cameras, unpack_arm_state, unpack_jaw_state, unpack_physiology_state
+from SRT_H.envs.common import (
+    CLOTH_MATERIALS,
+    CameraSpec,
+    NedoSurgicalCloth,
+    quat_normalize,
+    render_nim_camera,
+    render_nim_cameras,
+    resolve_cloth_backend,
+    unpack_arm_state,
+    unpack_jaw_state,
+    unpack_physiology_state,
+)
 
 # helpers
 
@@ -21,12 +32,25 @@ TOOL_DISSECTOR = 0
 TOOL_SCISSORS = 1
 TOOL_NEEDLE_DRIVER = 2
 TOOL_TACKER = 3
+TOOL_SUCTION_IRRIGATOR = 4
 
 TOOL_NAMES = {
     TOOL_DISSECTOR: 'Maryland Grasper',
     TOOL_SCISSORS: 'Cold Scissors',
     TOOL_NEEDLE_DRIVER: 'Needle Driver',
     TOOL_TACKER: 'Helical Tacker',
+    TOOL_SUCTION_IRRIGATOR: 'Suction-Irrigator',
+}
+
+FLUID_BLOOD = 0
+FLUID_ENTERIC = 1
+FLUID_SALINE = 2
+
+COMPLICATION_KINDS = {
+    'adhesiolysis_bleed': 0,
+    'epigastric_bleed': 1,
+    'enteric_spill': 2,
+    'lens_splatter': 3,
 }
 
 _CORE = None
@@ -48,12 +72,16 @@ class VentralConfig:
     solver_iters: int = 2
     gravity: tuple[float, float, float] = (0.0, -0.75, -1.60)
     bowel_tear_force: float = 6.2
+    cloth_backend: str = 'auto'
+    nedo_device: str = 'cpu'
 
 class VentralSim:
     def __init__(self, config: VentralConfig | None = None):
         self._core = _get_core()
         self._handle = self._core.create_sim()
         self.config = default(config, VentralConfig())
+        self.cloth_backend = 'xpbd'
+        self._nedo_mesh: NedoSurgicalCloth | None = None
         self.apply_config(self.config)
 
     def __del__(self):
@@ -65,6 +93,21 @@ class VentralSim:
     def apply_config(self, cfg: VentralConfig):
         self.config = cfg
         self._core.set_params(self._handle, cfg.dt, cfg.substeps, cfg.solver_iters, *cfg.gravity, cfg.bowel_tear_force)
+        backend = resolve_cloth_backend(cfg.cloth_backend)
+        self.cloth_backend = backend
+        use_nedo = backend == 'nedo'
+        self._core.set_external_cloth(self._handle, use_nedo)
+        if use_nedo:
+            if self._nedo_mesh is None or self._nedo_mesh.device != cfg.nedo_device:
+                self._nedo_mesh = NedoSurgicalCloth(
+                    CLOTH_MATERIALS['composite_mesh'],
+                    dt = cfg.dt,
+                    gravity = cfg.gravity,
+                    has_cooper = False,
+                    device = cfg.nedo_device,
+                )
+        else:
+            self._nedo_mesh = None
 
     def init_anatomy(
         self,
@@ -78,6 +121,17 @@ class VentralSim:
             float(offset[0]), float(offset[1]), float(offset[2]),
             float(defect_x_jitter), float(defect_z_jitter), float(defect_scale),
         )
+        if self._nedo_mesh is not None:
+            rest_flat, init_flat, tris_flat, _inv_m, nx, ny = self._core.get_cloth_topology(self._handle)
+            self._nedo_mesh.reset(
+                np.asarray(rest_flat, dtype = np.float32).reshape(-1, 3),
+                np.asarray(init_flat, dtype = np.float32).reshape(-1, 3),
+                np.asarray(tris_flat, dtype = np.int32).reshape(-1, 3),
+                nx = int(nx),
+                ny = int(ny),
+                dt = self.config.dt,
+                gravity = self.config.gravity,
+            )
 
     def set_arm_config(self, arm: int, *, rcm_enabled: bool, latency_steps: int, rng_seed: int, packed_cfg: Sequence[float]):
         self._core.set_arm_config(self._handle, int(arm), bool(rcm_enabled), int(latency_steps), int(rng_seed), [float(x) for x in packed_cfg])
@@ -106,7 +160,36 @@ class VentralSim:
         self._core.set_instrument_target(self._handle, int(arm), *map(float, p), *map(float, q), float(jaw), int(tool_mode))
 
     def step(self, n_frames: int = 1):
-        self._core.step(self._handle, int(n_frames))
+        if self._nedo_mesh is None:
+            self._core.step(self._handle, int(n_frames))
+            return
+        for _ in range(int(n_frames)):
+            self._core.step(self._handle, 1)
+            active, pv, pt, ps, cols, gmask = self._core.get_cloth_sync_state(self._handle)
+            if active:
+                pos_si, vel_si, f0, t0, f1, t1 = self._nedo_mesh.step(
+                    pin_verts = pv,
+                    pin_targets = pt,
+                    pin_sources = ps,
+                    colliders = cols,
+                    grasp_mask = gmask,
+                )
+                self._core.set_cloth_external_state(
+                    self._handle,
+                    pos_si.reshape(-1).tolist(),
+                    vel_si.reshape(-1).tolist(),
+                    f0.tolist(), t0.tolist(), f1.tolist(), t1.tolist(),
+                )
+            self._core.finalize_external_cloth_frame(self._handle)
+
+    def nedo_cloth_metrics(self) -> dict:
+        if self._nedo_mesh is None:
+            return {'cloth_backend': self.cloth_backend}
+        return {
+            'cloth_backend': self.cloth_backend,
+            'mesh_min_wall_dist_mm': self._nedo_mesh.last_min_wall_dist_m * 1000.0,
+            'mesh_arm_forces': tuple(f.copy() for f in self._nedo_mesh.last_arm_forces),
+        }
 
     def tissue_mesh(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         verts, v_org, tris, t_org = self._core.get_tissue_mesh(self._handle)
@@ -199,6 +282,39 @@ class VentralSim:
     def jaw_state(self, arm: int) -> dict:
         return unpack_jaw_state(*self._core.get_jaw_state(self._handle, int(arm)))
 
+    def inject_complication(
+        self,
+        kind: str | int = 'adhesiolysis_bleed',
+        *,
+        rate_ml_s: float = 2.4,
+        initial_pool_ml: float = 4.2,
+        splatter: float = 0.0,
+        pos: Sequence[float] | None = None,
+    ):
+        kid = COMPLICATION_KINDS.get(kind, 0) if isinstance(kind, str) else int(kind)
+        use_pos = pos is not None
+        px, py, pz = (float(pos[0]), float(pos[1]), float(pos[2])) if use_pos else (0.0, 0.0, 0.0)
+        self._core.inject_complication(
+            self._handle, int(kid), float(rate_ml_s), float(initial_pool_ml), float(splatter),
+            px, py, pz, bool(use_pos),
+        )
+
+    def add_fluid_pool(self, pos: Sequence[float], vol_ml: float, species: int = FLUID_BLOOD):
+        self._core.add_fluid_pool(self._handle, float(pos[0]), float(pos[1]), float(pos[2]), float(vol_ml), int(species))
+
+    def fluid_state(self) -> dict:
+        f = np.asarray(self._core.get_fluid_state(self._handle), dtype = np.float64)
+        return {
+            'has_pool': bool(f[0] > 0.5),
+            'pool_pos': f[1:4].copy(),
+            'pool_depth_mm': float(f[4]),
+            'has_bleeder': bool(f[5] > 0.5),
+            'bleeder_pos': f[6:9].copy(),
+            'bleeder_coag': float(f[9]),
+            'bleeder_vessel_id': int(round(f[10])),
+            'lens_splatter': float(f[11]),
+        }
+
     def telemetry(self) -> dict:
         out_f, out_i = self._core.get_telemetry(self._handle)
         return {
@@ -207,6 +323,11 @@ class VentralSim:
             'defect_gap_mm': float(out_f[5]), 'defect_closure_frac': float(out_f[6]),
             'mesh_spread_frac': float(out_f[7]), 'defect_coverage_frac': float(out_f[8]),
             'right_contact_force': float(out_f[9]),
+            'pool_vol_ml': float(out_f[10]), 'blood_pool_ml': float(out_f[11]),
+            'enteric_pool_ml': float(out_f[12]), 'bile_pool_ml': float(out_f[12]),
+            'saline_pool_ml': float(out_f[13]), 'pool_max_depth_mm': float(out_f[14]),
+            'aspirated_blood_ml': float(out_f[15]), 'irrigated_saline_ml': float(out_f[16]),
+            'lens_splatter': float(out_f[17]), 'active_bleed_rate_ml_s': float(out_f[18]),
             'adhesions_intact': int(out_i[0]), 'adhesions_total': int(out_i[1]),
             'bowel_reduced': bool(out_i[2]),
             'fascial_stitches': int(out_i[3]), 'fascia_closed': bool(out_i[4]),
@@ -222,6 +343,8 @@ class VentralSim:
             'procedure_complete': bool(out_i[21]),
             'tool_collisions': int(out_i[22]),
             'double_crown_complete': bool(out_i[23]),
+            'active_bleeders': int(out_i[24]), 'hemostasis_count': int(out_i[25]), 'lens_wash_count': int(out_i[26]),
+            'cloth_backend': self.cloth_backend,
         }
 
     def render_camera(self, cam: CameraSpec, *, include_depth: bool = False, include_seg: bool = False) -> np.ndarray | dict[str, np.ndarray]:

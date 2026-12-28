@@ -5,7 +5,18 @@ from typing import Sequence
 
 import numpy as np
 
-from SRT_H.envs.common import CameraSpec, quat_normalize, render_nim_camera, render_nim_cameras, unpack_arm_state, unpack_jaw_state, unpack_physiology_state
+from SRT_H.envs.common import (
+    CLOTH_MATERIALS,
+    CameraSpec,
+    NedoSurgicalCloth,
+    quat_normalize,
+    render_nim_camera,
+    render_nim_cameras,
+    resolve_cloth_backend,
+    unpack_arm_state,
+    unpack_jaw_state,
+    unpack_physiology_state,
+)
 
 # helpers
 
@@ -20,11 +31,23 @@ def default(v, d):
 TOOL_DISSECTOR = 0
 TOOL_SCISSORS = 1
 TOOL_TACKER = 2
+TOOL_SUCTION_IRRIGATOR = 3
 
 TOOL_NAMES = {
     TOOL_DISSECTOR: 'Maryland Grasper',
     TOOL_SCISSORS: 'Metzenbaum Scissors',
     TOOL_TACKER: 'Helical Tacker',
+    TOOL_SUCTION_IRRIGATOR: 'Suction-Irrigator',
+}
+
+FLUID_BLOOD = 0
+FLUID_BILE = 1
+FLUID_SALINE = 2
+
+COMPLICATION_KINDS = {
+    'preperitoneal_bleed': 0,
+    'epigastric_bleed': 1,
+    'lens_splatter': 2,
 }
 
 HERNIA_INDIRECT = 0
@@ -51,12 +74,16 @@ class HerniaConfig:
     solver_iters: int = 2
     gravity: tuple[float, float, float] = (0.0, -0.65, -1.55)
     sac_tear_force: float = 5.2
+    cloth_backend: str = 'auto'
+    nedo_device: str = 'cpu'
 
 class HerniaSim:
     def __init__(self, config: HerniaConfig | None = None):
         self._core = _get_core()
         self._handle = self._core.create_sim()
         self.config = default(config, HerniaConfig())
+        self.cloth_backend = 'xpbd'
+        self._nedo_cloths: list[NedoSurgicalCloth] | None = None
         self.apply_config(self.config)
 
     def __del__(self):
@@ -68,6 +95,18 @@ class HerniaSim:
     def apply_config(self, cfg: HerniaConfig):
         self.config = cfg
         self._core.set_params(self._handle, cfg.dt, cfg.substeps, cfg.solver_iters, *cfg.gravity, cfg.sac_tear_force)
+        backend = resolve_cloth_backend(cfg.cloth_backend)
+        self.cloth_backend = backend
+        use_nedo = backend == 'nedo'
+        self._core.set_external_cloth(self._handle, use_nedo)
+        if use_nedo:
+            if self._nedo_cloths is None or self._nedo_cloths[0].device != cfg.nedo_device:
+                self._nedo_cloths = [
+                    NedoSurgicalCloth(CLOTH_MATERIALS['peritoneum'], dt = cfg.dt, gravity = cfg.gravity, has_cooper = True, device = cfg.nedo_device),
+                    NedoSurgicalCloth(CLOTH_MATERIALS['polypropylene_mesh'], dt = cfg.dt, gravity = cfg.gravity, has_cooper = True, device = cfg.nedo_device),
+                ]
+        else:
+            self._nedo_cloths = None
 
     def init_anatomy(
         self,
@@ -84,6 +123,18 @@ class HerniaSim:
             float(defect_x_jitter), float(defect_z_jitter), float(sac_scale),
             int(ht_id),
         )
+        if self._nedo_cloths is not None:
+            for cid, cloth in enumerate(self._nedo_cloths):
+                rest_flat, init_flat, tris_flat, _inv_m, nx, ny = self._core.get_cloth_topology(self._handle, cid)
+                cloth.reset(
+                    np.asarray(rest_flat, dtype = np.float32).reshape(-1, 3),
+                    np.asarray(init_flat, dtype = np.float32).reshape(-1, 3),
+                    np.asarray(tris_flat, dtype = np.int32).reshape(-1, 3),
+                    nx = int(nx),
+                    ny = int(ny),
+                    dt = self.config.dt,
+                    gravity = self.config.gravity,
+                )
 
     def set_arm_config(self, arm: int, *, rcm_enabled: bool, latency_steps: int, rng_seed: int, packed_cfg: Sequence[float]):
         self._core.set_arm_config(self._handle, int(arm), bool(rcm_enabled), int(latency_steps), int(rng_seed), [float(x) for x in packed_cfg])
@@ -112,7 +163,40 @@ class HerniaSim:
         self._core.set_instrument_target(self._handle, int(arm), *map(float, p), *map(float, q), float(jaw), int(tool_mode))
 
     def step(self, n_frames: int = 1):
-        self._core.step(self._handle, int(n_frames))
+        if self._nedo_cloths is None:
+            self._core.step(self._handle, int(n_frames))
+            return
+        for _ in range(int(n_frames)):
+            self._core.step(self._handle, 1)
+            for cid, cloth in enumerate(self._nedo_cloths):
+                active, pv, pt, ps, cols, gmask = self._core.get_cloth_sync_state(self._handle, cid)
+                if not active:
+                    continue
+                pos_si, vel_si, f0, t0, f1, t1 = cloth.step(
+                    pin_verts = pv,
+                    pin_targets = pt,
+                    pin_sources = ps,
+                    colliders = cols,
+                    grasp_mask = gmask,
+                )
+                self._core.set_cloth_external_state(
+                    self._handle, cid,
+                    pos_si.reshape(-1).tolist(),
+                    vel_si.reshape(-1).tolist(),
+                    f0.tolist(), t0.tolist(), f1.tolist(), t1.tolist(),
+                )
+            self._core.finalize_external_cloth_frame(self._handle)
+
+    def nedo_cloth_metrics(self) -> dict:
+        if self._nedo_cloths is None:
+            return {'cloth_backend': self.cloth_backend}
+        return {
+            'cloth_backend': self.cloth_backend,
+            'peritoneum_min_wall_dist_mm': self._nedo_cloths[0].last_min_wall_dist_m * 1000.0,
+            'mesh_min_wall_dist_mm': self._nedo_cloths[1].last_min_wall_dist_m * 1000.0,
+            'peritoneum_arm_forces': tuple(f.copy() for f in self._nedo_cloths[0].last_arm_forces),
+            'mesh_arm_forces': tuple(f.copy() for f in self._nedo_cloths[1].last_arm_forces),
+        }
 
     def tissue_mesh(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         verts, v_org, tris, t_org = self._core.get_tissue_mesh(self._handle)
@@ -199,6 +283,39 @@ class HerniaSim:
     def jaw_state(self, arm: int) -> dict:
         return unpack_jaw_state(*self._core.get_jaw_state(self._handle, int(arm)))
 
+    def inject_complication(
+        self,
+        kind: str | int = 'preperitoneal_bleed',
+        *,
+        rate_ml_s: float = 2.4,
+        initial_pool_ml: float = 4.2,
+        splatter: float = 0.0,
+        pos: Sequence[float] | None = None,
+    ):
+        kid = COMPLICATION_KINDS.get(kind, 0) if isinstance(kind, str) else int(kind)
+        use_pos = pos is not None
+        px, py, pz = (float(pos[0]), float(pos[1]), float(pos[2])) if use_pos else (0.0, 0.0, 0.0)
+        self._core.inject_complication(
+            self._handle, int(kid), float(rate_ml_s), float(initial_pool_ml), float(splatter),
+            px, py, pz, bool(use_pos),
+        )
+
+    def add_fluid_pool(self, pos: Sequence[float], vol_ml: float, species: int = FLUID_BLOOD):
+        self._core.add_fluid_pool(self._handle, float(pos[0]), float(pos[1]), float(pos[2]), float(vol_ml), int(species))
+
+    def fluid_state(self) -> dict:
+        f = np.asarray(self._core.get_fluid_state(self._handle), dtype = np.float64)
+        return {
+            'has_pool': bool(f[0] > 0.5),
+            'pool_pos': f[1:4].copy(),
+            'pool_depth_mm': float(f[4]),
+            'has_bleeder': bool(f[5] > 0.5),
+            'bleeder_pos': f[6:9].copy(),
+            'bleeder_coag': float(f[9]),
+            'bleeder_vessel_id': int(round(f[10])),
+            'lens_splatter': float(f[11]),
+        }
+
     def telemetry(self) -> dict:
         out_f, out_i = self._core.get_telemetry(self._handle)
         return {
@@ -208,6 +325,11 @@ class HerniaSim:
             'flap_reapprox_frac': float(out_f[7]), 'wall_peak_stress': float(out_f[8]),
             'grasp_slip_mm': float(out_f[9]), 'right_contact_force': float(out_f[10]),
             'defect_radius_mm': float(out_f[11]),
+            'pool_vol_ml': float(out_f[12]), 'blood_pool_ml': float(out_f[13]),
+            'bile_pool_ml': float(out_f[14]), 'saline_pool_ml': float(out_f[15]),
+            'pool_max_depth_mm': float(out_f[16]), 'aspirated_blood_ml': float(out_f[17]),
+            'irrigated_saline_ml': float(out_f[18]), 'lens_splatter': float(out_f[19]),
+            'active_bleed_rate_ml_s': float(out_f[20]),
             'flap_fibers_intact': int(out_i[0]), 'flap_fibers_total': int(out_i[1]),
             'sac_fibers_intact': int(out_i[2]), 'sac_fibers_total': int(out_i[3]),
             'sac_reduced': bool(out_i[4]), 'mesh_positioned': bool(out_i[5]),
@@ -222,6 +344,8 @@ class HerniaSim:
             'tool_collisions': int(out_i[23]),
             'hernia_type': HERNIA_TYPE_NAMES.get(int(out_i[24]), 'indirect'),
             'is_direct': bool(out_i[24] == HERNIA_DIRECT),
+            'active_bleeders': int(out_i[25]), 'hemostasis_count': int(out_i[26]), 'lens_wash_count': int(out_i[27]),
+            'cloth_backend': self.cloth_backend,
         }
 
     def render_camera(self, cam: CameraSpec, *, include_depth: bool = False, include_seg: bool = False) -> np.ndarray | dict[str, np.ndarray]:

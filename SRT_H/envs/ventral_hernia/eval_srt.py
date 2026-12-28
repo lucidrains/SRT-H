@@ -24,8 +24,8 @@ from SRT_H.envs.common import (
     save_video,
     train_srt_policy,
 )
-from SRT_H.envs.ventral_hernia.engine import TOOL_DISSECTOR, TOOL_NAMES, TOOL_NEEDLE_DRIVER, TOOL_SCISSORS, TOOL_TACKER
-from SRT_H.envs.ventral_hernia.env import PHASE_TO_RIGHT_TOOL, VENTRAL_CORRECTIVE_COMMANDS, VENTRAL_PHASES, VentralHerniaEnv
+from SRT_H.envs.ventral_hernia.engine import TOOL_DISSECTOR, TOOL_NAMES, TOOL_NEEDLE_DRIVER, TOOL_SCISSORS, TOOL_SUCTION_IRRIGATOR, TOOL_TACKER
+from SRT_H.envs.ventral_hernia.env import CORRECTIVE_TO_RIGHT_TOOL, PHASE_TO_RIGHT_TOOL, VENTRAL_CORRECTIVE_COMMANDS, VENTRAL_PHASES, VentralHerniaEnv
 from SRT_H.envs.ventral_hernia.render import render_ventral_quad
 from SRT_H.envs.ventral_hernia.teachers import collect_ventral_demo, run_unsafe_ventral_demo, ventral_expert_action
 
@@ -106,6 +106,7 @@ def run_ventral_rollout(
         model, env, dataset,
         seed = seed, seed_offset = 5000, max_steps = max_steps, device = device,
         right_tool_fn = lambda p_id, info: _resolve_right_tool(tool_policy, p_id, info),
+        corrective_tool_fn = (lambda c_id, _info: CORRECTIVE_TO_RIGHT_TOOL.get(c_id, TOOL_SUCTION_IRRIGATOR)) if tool_policy == 'hlp' else None,
         render = render, render_stride = render_stride,
         render_step_fn = render_step, render_final_fn = render_final,
     )

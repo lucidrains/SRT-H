@@ -11,8 +11,8 @@ import numpy as np
 import torch
 
 from SRT_H.SRT_H import SRT, exists
-from SRT_H.envs.cholecystectomy.engine import TOOL_CLIP_APPLIER, TOOL_DISSECTOR, TOOL_HOOK_CAUTERY, TOOL_NAMES, TOOL_SCISSORS
-from SRT_H.envs.cholecystectomy.env import CHOLE_CORRECTIVE_COMMANDS, CHOLE_PHASES, CholecystectomyEnv, PHASE_TO_RIGHT_TOOL
+from SRT_H.envs.cholecystectomy.engine import TOOL_CLIP_APPLIER, TOOL_DISSECTOR, TOOL_HOOK_CAUTERY, TOOL_NAMES, TOOL_SCISSORS, TOOL_SUCTION_IRRIGATOR
+from SRT_H.envs.cholecystectomy.env import CHOLE_CORRECTIVE_COMMANDS, CHOLE_PHASES, CORRECTIVE_TO_RIGHT_TOOL, CholecystectomyEnv, PHASE_TO_RIGHT_TOOL
 from SRT_H.envs.cholecystectomy.render import render_chole_quad
 from SRT_H.envs.cholecystectomy.teachers import CholeDemo, chole_expert_action, collect_chole_demo, run_unsafe_cut_demo
 from SRT_H.envs.common import (
@@ -103,6 +103,7 @@ def run_chole_rollout(
         model, env, dataset,
         seed = seed, seed_offset = 2000, max_steps = max_steps, device = device,
         right_tool_fn = lambda p_id, info: _resolve_right_tool(tool_policy, p_id, info),
+        corrective_tool_fn = (lambda c_id, _info: CORRECTIVE_TO_RIGHT_TOOL.get(c_id, TOOL_SUCTION_IRRIGATOR)) if tool_policy == 'hlp' else None,
         render = render, render_stride = render_stride,
         render_step_fn = render_step, render_final_fn = render_final,
     )

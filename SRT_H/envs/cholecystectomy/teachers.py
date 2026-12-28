@@ -7,8 +7,19 @@ from typing import Callable
 
 import numpy as np
 
-from SRT_H.envs.cholecystectomy.engine import CholeSim, TOOL_NAMES, TOOL_SCISSORS
-from SRT_H.envs.cholecystectomy.env import CHOLE_PHASES, CholecystectomyEnv, PHASE_TO_RIGHT_TOOL
+from SRT_H.envs.cholecystectomy.engine import (
+    CholeSim,
+    TOOL_NAMES,
+    TOOL_SCISSORS,
+    TOOL_SUCTION_IRRIGATOR,
+)
+from SRT_H.envs.cholecystectomy.env import (
+    CHOLE_CORRECTIVE_COMMANDS,
+    CHOLE_PHASES,
+    CORRECTIVE_TO_RIGHT_TOOL,
+    CholecystectomyEnv,
+    PHASE_TO_RIGHT_TOOL,
+)
 from SRT_H.envs.common import jaw_approach_target, quat_nlerp, quat_rotate, vessel_jaw_quat
 
 
@@ -24,6 +35,8 @@ class CholeDemo:
     metrics: dict
     frames: list[np.ndarray]
     images: np.ndarray | None = None
+    is_corrective: np.ndarray | None = None
+    corrective_ids: np.ndarray | None = None
 
 
 def collect_chole_demo(
@@ -222,17 +235,48 @@ def live_chole_phase(tel: dict) -> int:
     return 10 if tel['bed_fibers_intact'] > 0 else 11
 
 
-def chole_expert_action(env: CholecystectomyEnv) -> tuple[np.ndarray, int]:
-    """Reactive closed-loop surgical supervisor from any drifted state (for DAgger)."""
+def live_chole_corrective(tel: dict, fl: dict) -> int | None:
+    """Determines whether an active intraoperative complication demands corrective recovery:
+      3 = wash blood splatter from laparoscope lens
+      0 = aspirate pooled blood/bile & irrigate surgical field
+      1 = thermally coagulate active liver-bed parenchymal bleeder (62-105 C)
+      2 = apply rescue clip to bleeding cystic vessel stump
+    """
+    if tel['lens_splatter'] >= 0.02:
+        return 3
+    suctioning = int(tel.get('right_tool', -1)) == TOOL_SUCTION_IRRIGATOR
+    # Hysteresis: enter suction when deep pool (>= 2.8 mL) obscures field, and keep suctioning
+    # down to < 0.75 mL before switching to hemostasis so active bleeders don't ping-pong tools!
+    pool_hi = 0.75 if suctioning else 2.8
+    bile_hi = 0.45 if suctioning else 1.5
+    if tel['blood_pool_ml'] >= pool_hi or tel['bile_pool_ml'] >= bile_hi:
+        return 0
+    if fl['has_bleeder']:
+        return 1 if fl['bleeder_vessel_id'] == 0 else 2
+    if tel['blood_pool_ml'] >= 0.45 or tel['bile_pool_ml'] >= 0.30 or tel['saline_pool_ml'] >= 1.2:
+        return 0
+    return None
+
+
+def chole_expert_step(env: CholecystectomyEnv) -> tuple[np.ndarray, int, int | None, int]:
+    """Reactive closed-loop surgical supervisor with full intraoperative complication recovery.
+
+    Returns `(action, nominal_phase_id, corrective_id_or_None, right_tool_id)`.
+    """
     sim = env.sim
     tel = sim.telemetry()
+    fl = sim.fluid_state()
     phase = live_chole_phase(tel)
+    corr_id = live_chole_corrective(tel, fl)
+
     q_l = env._inst_quat[0].copy()
     q_r = env._inst_quat[1].copy()
     l_bite_off = quat_rotate(q_l, np.array([0.0, 0.0, 0.0085]))
     r_bite_off = quat_rotate(q_r, np.array([0.0, 0.0, 0.0080]))
+    r_tip_off = quat_rotate(q_r, np.array([0.0, 0.0, 0.0130]))
     bite_l = env._inst_pos[0] + l_bite_off
     bite_r = env._inst_pos[1] + r_bite_off
+    tip_r = env._inst_pos[1] + r_tip_off
 
     gb_com, gb_neck = sim.gb_com_and_neck()
     grasp_pt = 0.55 * gb_neck + 0.45 * gb_com + np.array([0.0, -0.002, 0.0])
@@ -247,6 +291,60 @@ def chole_expert_action(env: CholecystectomyEnv) -> tuple[np.ndarray, int]:
         tl_tgt, jl = base_neck + np.array([0.0065, -0.0075, 0.0055]), 0.0
     else:
         tl_tgt, jl = base_neck + np.array([0.018, -0.011, 0.018]), 0.0
+
+    def clamp_step(cur, des):
+        d = des - cur
+        dn = np.linalg.norm(d)
+        return cur + d * (env.pos_step_scale / dn) if dn > env.pos_step_scale else des
+
+    # Active complication recovery overrides nominal phase until hemostasis & field visibility are restored!
+    if corr_id is not None:
+        r_tool = CORRECTIVE_TO_RIGHT_TOOL[corr_id]
+        q_r_nom = quat_rotate(np.array([0.0, 0.0, 0.0, 1.0]), np.array([0.0, 0.0, 1.0]))
+        _ = q_r_nom
+        q_r_des = q_r.copy()
+        if corr_id == 3:
+            # Retract suction-irrigator cannula toward laparoscope & flush sterile saline over optics
+            wash_tip = np.array([-0.006, -0.018, 0.030]) + env._anatomy_offset
+            dist = float(np.linalg.norm(tip_r - wash_tip))
+            jr = 1.0 if dist < 0.012 else 0.52
+            r_clevis_tgt = wash_tip - r_tip_off
+        elif corr_id == 0:
+            # Suction / brief saline lavage over deepest pooled pocket
+            pool_tgt = (fl['pool_pos'] + np.array([0.0, 0.0, -0.0015])) if fl['has_pool'] else (np.array([-0.004, 0.003, 0.014]) + env._anatomy_offset)
+            dist = float(np.linalg.norm(tip_r - pool_tgt))
+            if dist > 0.011:
+                jr = 0.52  # neutral trumpet valve during traverse
+            elif tel['blood_pool_ml'] > 2.6 and tel['irrigated_saline_ml'] < 0.9:
+                jr = 1.0   # brief saline lavage pulse to dilute crimson opacity & rinse tissue
+            else:
+                jr = 0.0   # full 18 mL/s aspiration
+            r_clevis_tgt = pool_tgt - r_tip_off
+        elif corr_id == 1:
+            # Controlled soft-coag hemostasis (65-102 C) of liver-bed parenchymal bleeder without ablation!
+            bl_tgt = fl['bleeder_pos'] + np.array([0.0, -0.0020, 0.0])
+            dist = float(np.linalg.norm(tip_r - bl_tgt))
+            jr = 0.22 if dist < 0.0065 else 1.0  # soft-coag pedal only when squarely on bleeder!
+            r_clevis_tgt = bl_tgt - r_tip_off
+        else:
+            # Rescue clip onto leaking cystic vessel stump
+            vid = fl['bleeder_vessel_id'] if fl['bleeder_vessel_id'] in (1, 2) else 2
+            vs = sim.vessel_state(vid)
+            pts = vs['pos']
+            cut_indices = np.where(vs['seg_cut'])[0]
+            cut_i = int(cut_indices[0]) if len(cut_indices) > 0 else 8
+            # Pick nearest unclipped node on proximal or distal stump
+            cand = [i for i in range(max(2, cut_i - 3), min(len(pts) - 2, cut_i + 4)) if not vs['clipped'][i]]
+            node_i = cand[0] if cand else max(2, cut_i - 1)
+            q_r_des = vessel_jaw_quat(pts, node_i)
+            tr_tgt, jr, r_bite_off_al = jaw_approach_target(env._inst_pos[1], q_r, pts[node_i], q_r_des, bite_depth = 0.0080)
+            r_clevis_tgt = tr_tgt - r_bite_off_al
+
+        act = env.compute_relative_action(
+            (clamp_step(env._inst_pos[0], tl_tgt - l_bite_off), q_l, jl),
+            (clamp_step(env._inst_pos[1], r_clevis_tgt), quat_nlerp(q_r, q_r_des, 0.5), jr),
+        )
+        return act, phase, corr_id, r_tool
 
     tr_tgt, jr, q_r_des = bite_r.copy(), 1.0, q_r.copy()
     if phase == 0:
@@ -285,15 +383,124 @@ def chole_expert_action(env: CholecystectomyEnv) -> tuple[np.ndarray, int]:
     else:
         tr_tgt = np.array([-0.014, -0.018, 0.016]) + env._anatomy_offset
 
-    def clamp_step(cur, des):
-        d = des - cur
-        dn = np.linalg.norm(d)
-        return cur + d * (env.pos_step_scale / dn) if dn > env.pos_step_scale else des
-
-    return env.compute_relative_action(
+    act = env.compute_relative_action(
         (clamp_step(env._inst_pos[0], tl_tgt - l_bite_off), q_l, jl),
         (clamp_step(env._inst_pos[1], tr_tgt - r_bite_off), quat_nlerp(q_r, q_r_des, 0.5), jr),
-    ), phase
+    )
+    return act, phase, None, PHASE_TO_RIGHT_TOOL[phase]
+
+
+def chole_expert_action(env: CholecystectomyEnv) -> tuple[np.ndarray, int]:
+    """Reactive closed-loop surgical supervisor from any drifted state (for DAgger)."""
+    act, phase, _corr, _tool = chole_expert_step(env)
+    return act, phase
+
+
+def collect_chole_hemorrhage_recovery_demo(
+    env: CholecystectomyEnv | None = None,
+    *,
+    seed: int = 0,
+    randomize_scale: float = 0.0020,
+    trigger_step: int = 62,
+    rate_ml_s: float = 2.6,
+    initial_pool_ml: float = 4.6,
+    splatter: float = 0.65,
+    max_steps: int = 620,
+    render_fn: Callable[[CholeSim, list[str]], np.ndarray] | None = None,
+    render_stride: int = 2,
+) -> CholeDemo:
+    """Closed-loop cholecystectomy demo with mid-procedure liver-bed hemorrhage, blood pooling,
+    laparoscope splatter, saline lens-wash, suction-irrigation lavage, soft-coag thermal hemostasis,
+    and full surgical completion (generating real `is_corrective` / `corrective_ids` labels for SRT-H)."""
+    if env is None:
+        env = CholecystectomyEnv(
+            randomize_scale = randomize_scale,
+            max_steps = max_steps,
+            complication_config = dict(
+                kind = 'liver_bed_bleed',
+                trigger_step = trigger_step,
+                rate_ml_s = rate_ml_s,
+                initial_pool_ml = initial_pool_ml,
+                splatter = splatter,
+            ),
+        )
+    obs, last_info = env.reset(seed = seed)
+    sim = env.sim
+    variant_tag = env._episode_anatomy_variant
+
+    states, tactiles, actions, phase_ids, phases, right_tools = [], [], [], [], [], []
+    is_corr_list, corr_id_list, frames, images = [], [], [], []
+    is_success = False
+    cur_tool = int(env._right_tool)
+    prev_is_c = 0
+    exchange_rem = 0
+
+    for step_idx in range(max_steps):
+        act, phase, corr_id, desired_tool = chole_expert_step(env)
+        is_c = 1 if corr_id is not None else 0
+        c_lbl = int(corr_id) if corr_id is not None else 0
+        cmd_str = CHOLE_CORRECTIVE_COMMANDS[c_lbl] if is_c else CHOLE_PHASES[phase]
+
+        # Realistic onset reaction window (~6 frames) when first entering corrective recovery so
+        # HLP learns onset detection from bleed/pool/splatter cues rather than a tool_oh shortcut!
+        if is_c and not prev_is_c and desired_tool != cur_tool:
+            exchange_rem = 6
+        if is_c and exchange_rem > 0:
+            exchange_rem -= 1
+            tool = cur_tool
+        else:
+            cur_tool = desired_tool
+            exchange_rem = 0
+            tool = cur_tool
+        prev_is_c = is_c
+
+        states.append(obs['joint_state'].copy())
+        tactiles.append(obs['tactile'].copy())
+        if 'images' in obs:
+            images.append(obs['images'].copy())
+        actions.append(act.copy())
+        phase_ids.append(phase)
+        phases.append(cmd_str)
+        right_tools.append(tool)
+        is_corr_list.append(is_c)
+        corr_id_list.append(c_lbl)
+
+        obs, _rew, term, trunc, last_info = env.step(act, right_tool = tool)
+        if render_fn is not None and (step_idx % render_stride == 0):
+            tel = last_info['telemetry']
+            tag = f'CORRECTIVE[{c_lbl}]' if is_c else f'Phase {phase}'
+            frames.append(render_fn(sim, [
+                f'Hemorrhage Recovery [{variant_tag}] Seed {seed} | Step {step_idx:3d} | {TOOL_NAMES[tool]}',
+                f'{tag}: {cmd_str}',
+                f'Pool:{tel["blood_pool_ml"]:.2f}mL B / {tel["saline_pool_ml"]:.2f}mL S | Bleeders:{tel["active_bleeders"]} | Hemostasis:{tel["hemostasis_count"]} | Splatter:{tel["lens_splatter"]:.2f}',
+                f'Clips D/A:{tel["duct_clips"]}/{tel["artery_clips"]} | Bed:{tel["bed_fibers_intact"]}/{tel["bed_fibers_total"]} | ThermInj:{tel["thermal_injuries"]} | Ext:{tel["gb_extraction_mm"]:.1f}mm',
+            ]))
+        if term or trunc:
+            is_success = bool(last_info['is_success'])
+            break
+
+    tel_final = last_info['telemetry']
+    if render_fn is not None:
+        frames.append(render_fn(sim, [
+            f'{"RECOVERED & COMPLETE" if is_success else "INCOMPLETE"} | Seed {seed} | Steps={len(actions)}',
+            f'Hemostasis:{tel_final["hemostasis_count"]} | Aspirated:{tel_final["aspirated_blood_ml"]:.2f}mL | Saline:{tel_final["irrigated_saline_ml"]:.2f}mL | Wash:{tel_final["lens_wash_count"]}',
+            f'BloodPool:{tel_final["blood_pool_ml"]:.2f}mL | Bleeders:{tel_final["active_bleeders"]} | ThermInj:{tel_final["thermal_injuries"]} | Ext:{tel_final["gb_extraction_mm"]:.1f}mm',
+        ]))
+
+    return CholeDemo(
+        states = np.asarray(states, dtype = np.float32),
+        tactiles = np.asarray(tactiles, dtype = np.float32),
+        actions = np.asarray(actions, dtype = np.float32),
+        phase_ids = np.asarray(phase_ids, dtype = np.int64),
+        phases = phases,
+        right_tools = np.asarray(right_tools, dtype = np.int64),
+        is_success = is_success,
+        metrics = {'seed': seed, 'steps': len(actions), 'is_success': is_success, **tel_final},
+        frames = frames,
+        images = np.asarray(images, dtype = np.uint8) if images else None,
+        is_corrective = np.asarray(is_corr_list, dtype = np.int64),
+        corrective_ids = np.asarray(corr_id_list, dtype = np.int64),
+    )
 
 
 def run_unsafe_cut_demo(*, cut_artery: bool = True, cut_duct: bool = True, seed: int = 0) -> tuple[CholeSim, dict]:

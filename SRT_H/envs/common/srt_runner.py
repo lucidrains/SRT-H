@@ -84,6 +84,7 @@ def run_srt_rollout(
     max_steps: int = 460,
     device: torch.device = torch.device('cpu'),
     right_tool_fn: Callable[[int, dict], int] | None = None,
+    corrective_tool_fn: Callable[[int, dict], int] | None = None,
     render: bool = False,
     render_stride: int = 2,
     render_step_fn: Callable[[int, int, str, int | None, dict], np.ndarray] | None = None,
@@ -94,16 +95,22 @@ def run_srt_rollout(
     torch.manual_seed(seed + seed_offset)
 
     obs, last_info = env.reset(seed = seed)
-    frames, pred_phases, is_success, step = [], [], False, 0
+    frames, pred_phases, pred_corrective, is_success, step = [], [], [], False, 0
 
     for step in range(max_steps):
         act_t, act_info = act_from_obs(model, obs, dataset, device = device)
         cmd = act_info['command']
         p_id = int(cmd.task_indices[0].item()) if (exists(cmd) and exists(cmd.task_indices)) else -1
-        p_str = cmd.commands[0] if p_id >= 0 else 'flat ACT (no language command)'
+        is_corr = bool(cmd.is_corrective[0].item()) if (exists(cmd) and exists(cmd.is_corrective)) else False
+        c_id = int(cmd.corrective_indices[0].item()) if (is_corr and exists(cmd.corrective_indices)) else -1
+        p_str = cmd.commands[0] if (exists(cmd) and exists(cmd.commands)) else 'flat ACT (no language command)'
         pred_phases.append(p_id)
+        pred_corrective.append(c_id if is_corr else -1)
 
-        r_tool = right_tool_fn(p_id, last_info) if exists(right_tool_fn) else None
+        if is_corr and c_id >= 0 and exists(corrective_tool_fn):
+            r_tool = corrective_tool_fn(c_id, last_info)
+        else:
+            r_tool = right_tool_fn(p_id, last_info) if exists(right_tool_fn) else None
         step_kw = dict(right_tool = r_tool) if exists(r_tool) else dict()
         obs, _, term, trunc, last_info = env.step(act_t[0].cpu().numpy().astype(np.float32), **step_kw)
 
@@ -118,7 +125,11 @@ def run_srt_rollout(
         frames.append(render_final_fn(is_success, step + 1, last_info))
 
     tel = last_info.get('telemetry', {})
-    return {'seed': seed, 'is_success': is_success, 'steps': step + 1, 'pred_phases': pred_phases, 'frames': frames, 'info': last_info, **tel}
+    return {
+        'seed': seed, 'is_success': is_success, 'steps': step + 1,
+        'pred_phases': pred_phases, 'pred_corrective': pred_corrective,
+        'frames': frames, 'info': last_info, **tel,
+    }
 
 
 @dataclass
@@ -136,6 +147,9 @@ class DemoDataset:
     images: Tensor | None = None  # optional compact uint8 (N, V, H, W, 3)
     ll_feats: Tensor | None = None  # optional cached frozen EfficientNet features (N, V, P, D)
     hl_feats: Tensor | None = None  # optional cached frozen Swin-T features (N, V, P, D)
+    is_corrective: Tensor | None = None  # optional binary corrective flag (N,)
+    corrective_ids: Tensor | None = None  # optional corrective command indices (N,)
+    corrective_indices: np.ndarray | None = None  # indices where is_corrective == 1
 
     def normalize(self, joint: np.ndarray, tactile: np.ndarray, device: torch.device) -> tuple[Tensor, Tensor]:
         s = ((torch.tensor(joint, dtype = torch.float32) - self.obs_mean) / self.obs_std).to(device)
@@ -176,9 +190,13 @@ def build_demo_dataset(
     ], dtype = np.float32)
 
     chunks, s_list, t_list, p_list, jaw_flips, img_list = [], [], [], [], [], []
+    has_corrective = any(exists(getattr(d, 'is_corrective', None)) for d in demos)
+    ic_list, cid_list, corr_indices = [], [], []
     g_idx = 0
     for d in demos:
         T = len(d.actions)
+        d_ic = getattr(d, 'is_corrective', None)
+        d_cid = getattr(d, 'corrective_ids', None)
         for i in range(T):
             end = i + action_chunk_len
             ch = d.actions[i:end] if end <= T else np.concatenate([d.actions[i:T], np.repeat(pad[None, :], end - T, axis = 0)], axis = 0)
@@ -190,6 +208,13 @@ def build_demo_dataset(
                 img_list.append(d.images[i])
             chunks.append(ch)
             p_list.append(d.phase_ids[i])
+            if has_corrective:
+                ic_v = int(d_ic[i]) if exists(d_ic) else 0
+                cid_v = int(d_cid[i]) if (exists(d_cid) and ic_v) else 0
+                ic_list.append(ic_v)
+                cid_list.append(cid_v)
+                if ic_v:
+                    corr_indices.append(g_idx)
             g_idx += 1
 
     images = torch.from_numpy(np.asarray(img_list, dtype = np.uint8)) if has_images else None
@@ -213,6 +238,9 @@ def build_demo_dataset(
         images = images,
         ll_feats = ll_feats,
         hl_feats = hl_feats,
+        is_corrective = torch.tensor(np.asarray(ic_list), dtype = torch.long) if has_corrective else None,
+        corrective_ids = torch.tensor(np.asarray(cid_list), dtype = torch.long) if has_corrective else None,
+        corrective_indices = np.asarray(corr_indices, dtype = np.int64) if has_corrective else None,
     )
 
 
@@ -399,6 +427,9 @@ def train_srt_policy(
     tactiles = dataset.tactiles.to(device)
     chunks = dataset.action_chunks.to(device)
     phases = dataset.phase_ids.to(device)
+    is_corr_all = dataset.is_corrective.to(device) if exists(dataset.is_corrective) else None
+    corr_ids_all = dataset.corrective_ids.to(device) if exists(dataset.corrective_ids) else None
+    corr_pool = dataset.corrective_indices if (exists(dataset.corrective_indices) and len(dataset.corrective_indices) > 0) else None
     images_cpu = dataset.images  # keep uint8 on CPU to save VRAM/memory
     n_samples = len(states)
 
@@ -440,9 +471,11 @@ def train_srt_policy(
     opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr = lr, weight_decay = weight_decay)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max = max(steps, 1), eta_min = lr * min_lr_scale)
 
+    n_corr = int(batch_size * 0.22) if exists(corr_pool) else 0
     n_jaw = int(batch_size * jaw_oversample) if len(dataset.jaw_flip_indices) > 0 else 0
-    n_unif = (batch_size - n_jaw) // 2
-    n_bal = batch_size - n_jaw - n_unif
+    n_rem = max(0, batch_size - n_corr - n_jaw)
+    n_unif = n_rem // 2
+    n_bal = n_rem - n_unif
     history: dict[str, list[float]] = {'total': [], 'low_level': [], 'high_level': []}
     log_every = max(steps // 4, 1) if (use_vision and steps >= 100) else 0
 
@@ -453,6 +486,8 @@ def train_srt_policy(
         ]
         if n_jaw > 0:
             parts.append(jaw_pool[rng.integers(0, len(jaw_pool), size = n_jaw)])
+        if n_corr > 0:
+            parts.append(corr_pool[rng.integers(0, len(corr_pool), size = n_corr)])
         idx_np = np.concatenate(parts)
         idx = torch.from_numpy(idx_np).to(device)
 
@@ -481,11 +516,19 @@ def train_srt_policy(
             kwargs['video'] = vid_b
 
         if hierarchical:
-            kwargs.update(
-                task_labels = p_b,
-                is_corrective_labels = torch.zeros(batch_size, dtype = torch.long, device = device),
-                temperature = temperature,
-            )
+            if exists(is_corr_all) and exists(corr_ids_all):
+                kwargs.update(
+                    task_labels = p_b,
+                    is_corrective_labels = is_corr_all[idx],
+                    correct_motion_labels = corr_ids_all[idx],
+                    temperature = temperature,
+                )
+            else:
+                kwargs.update(
+                    task_labels = p_b,
+                    is_corrective_labels = torch.zeros(batch_size, dtype = torch.long, device = device),
+                    temperature = temperature,
+                )
 
         opt.zero_grad()
         loss, brk = model(**kwargs)

@@ -1,4 +1,7 @@
 from SRT_H.envs.inguinal_hernia.engine import (
+    FLUID_BILE,
+    FLUID_BLOOD,
+    FLUID_SALINE,
     HERNIA_DIRECT,
     HERNIA_INDIRECT,
     HerniaConfig,
@@ -6,10 +9,13 @@ from SRT_H.envs.inguinal_hernia.engine import (
     TOOL_DISSECTOR,
     TOOL_NAMES,
     TOOL_SCISSORS,
+    TOOL_SUCTION_IRRIGATOR,
     TOOL_TACKER,
     VALID_HERNIA_TYPES,
 )
 from SRT_H.envs.inguinal_hernia.env import (
+    COMPLICATION_PRESETS,
+    CORRECTIVE_TO_RIGHT_TOOL,
     HERNIA_CORRECTIVE_COMMANDS,
     HERNIA_PHASES,
     InguinalHerniaEnv,
@@ -24,12 +30,20 @@ from SRT_H.envs.inguinal_hernia.render import (
 from SRT_H.envs.inguinal_hernia.teachers import (
     HerniaDemo,
     collect_hernia_demo,
+    collect_hernia_hemorrhage_recovery_demo,
     hernia_expert_action,
+    hernia_expert_step,
+    live_hernia_corrective,
     live_hernia_phase,
     run_unsafe_hernia_demo,
 )
 
 __all__ = [
+    'COMPLICATION_PRESETS',
+    'CORRECTIVE_TO_RIGHT_TOOL',
+    'FLUID_BILE',
+    'FLUID_BLOOD',
+    'FLUID_SALINE',
     'HERNIA_CORRECTIVE_COMMANDS',
     'HERNIA_DIRECT',
     'HERNIA_INDIRECT',
@@ -42,11 +56,15 @@ __all__ = [
     'TOOL_DISSECTOR',
     'TOOL_NAMES',
     'TOOL_SCISSORS',
+    'TOOL_SUCTION_IRRIGATOR',
     'TOOL_TACKER',
     'VALID_HERNIA_TYPES',
     'collect_hernia_demo',
+    'collect_hernia_hemorrhage_recovery_demo',
     'default_hernia_cameras',
     'hernia_expert_action',
+    'hernia_expert_step',
+    'live_hernia_corrective',
     'live_hernia_phase',
     'render_hernia_camera',
     'render_hernia_quad',

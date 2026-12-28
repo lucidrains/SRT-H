@@ -344,6 +344,12 @@ proc buildVisualSkin*(m: var FemMesh, maxGroupLevels: openArray[int] = []) =
   m.vis.restPos.setLen(allW.len)
   m.vis.bloodStain.setLen(allW.len); m.vis.bileStain.setLen(allW.len)
   m.vis.thermalDamage.setLen(allW.len); m.vis.temp.setLen(allW.len)
+  for k in 0 ..< m.vis.nVerts:
+    var rp = Vec3Zero
+    for j in m.vis.wOff[k] ..< m.vis.wOff[k + 1]:
+      let sw = m.vis.weights[j]
+      rp += m.restPos[sw.femIdx] * float64(sw.w)
+    m.vis.restPos[k] = rp
   m.vis.built = true
 
 proc updateVisualSkin*(m: var FemMesh) =
@@ -355,16 +361,16 @@ proc updateVisualSkin*(m: var FemMesh) =
   let hasBile = m.bileStain.len == m.pos.len
   let hasTherm = m.hasThermalDamage and m.thermalDamage.len == m.pos.len and m.temp.len == m.pos.len
   for k in 0 ..< m.vis.nVerts:
-    var p, rp = Vec3Zero
+    var p = Vec3Zero
     var bs, bi, td = 0.0'f32
     var tp = if hasTherm: 0.0'f32 else: FemBodyTempC
     for j in m.vis.wOff[k] ..< m.vis.wOff[k + 1]:
       let sw = m.vis.weights[j]; let fi = sw.femIdx; let w = float64(sw.w)
-      p += m.pos[fi] * w; rp += m.restPos[fi] * w
+      p += m.pos[fi] * w
       if hasBlood: bs += m.bloodStain[fi] * sw.w
       if hasBile: bi += m.bileStain[fi] * sw.w
       if hasTherm: (td += m.thermalDamage[fi] * sw.w; tp += m.temp[fi] * sw.w)
-    m.vis.pos[k] = p; m.vis.restPos[k] = rp
+    m.vis.pos[k] = p
     m.vis.bloodStain[k] = bs; m.vis.bileStain[k] = bi
     m.vis.thermalDamage[k] = td; m.vis.temp[k] = tp
 
@@ -378,6 +384,8 @@ template applyTetGradient(m: var FemMesh, i0, i1, i2, i3: int32, w0, w1, w2, w3:
     m.pos[i1] += (w1 * dl) * g1
     m.pos[i2] += (w2 * dl) * g2
     m.pos[i3] += (w3 * dl) * g3
+
+{.push boundChecks: off, overflowChecks: off, rangeChecks: off.}
 
 proc solveNeoHookean*(m: var FemMesh, invH2: float64, allowFracture = false) =
   ## Stable Neo-Hookean XPBD projection (deviatoric + hydrostatic) with stretch fracture.
@@ -409,6 +417,8 @@ proc solveNeoHookean*(m: var FemMesh, invH2: float64, allowFracture = false) =
       let F = mat3(m.pos[i1] - p0, m.pos[i2] - p0, m.pos[i3] - p0) * t.dmInv
       let G = mat3(cross(F.c1, F.c2), cross(F.c2, F.c0), cross(F.c0, F.c1)) * t.dmInvT
       applyTetGradient(m, i0, i1, i2, i3, w0, w1, w2, w3, G, F.det() - t.gamma, invH2 / (t.lam * t.restVol))
+
+{.pop.}
 
 proc refreshTopologyIfDirty*(m: var FemMesh) =
   ## Re-extracts exposed boundary faces & visual skin only when tets fracture or ablate.
@@ -501,3 +511,20 @@ proc depositFemStain*(
       if d2 < r2:
         let f = float32(1.0 - sqrt(d2) * invR)
         fem.bloodStain[i] = min(1.0'f32, fem.bloodStain[i] + amount * f * f)
+
+proc washFemStain*(fem: var FemMesh, p: Vec3, radius: float64, amount: float32) =
+  ## Washes wet blood & bile stains off nearby FEM vertices under saline lavage / suction.
+  if amount <= 0.0'f32 or fem.pos.len == 0 or radius <= 1e-6: return
+  let r2 = radius * radius
+  let invR = 1.0 / radius
+  let hasBlood = fem.bloodStain.len == fem.pos.len
+  let hasBile = fem.bileStain.len == fem.pos.len
+  for i in 0 ..< fem.pos.len:
+    let d2 = norm2(fem.pos[i] - p)
+    if d2 < r2:
+      let f = float32(1.0 - sqrt(d2) * invR)
+      let drop = amount * f * f
+      if hasBlood and fem.bloodStain[i] > 0.0'f32:
+        fem.bloodStain[i] = max(0.0'f32, fem.bloodStain[i] - drop)
+      if hasBile and fem.bileStain[i] > 0.0'f32:
+        fem.bileStain[i] = max(0.0'f32, fem.bileStain[i] - drop)

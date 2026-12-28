@@ -70,8 +70,11 @@ type
     dropsValid*: bool
     dropsSeed*: uint32
     drops*: array[MaxLensDrops, LensDrop]
+    dynDropsValid*: bool
+    dynDropsSeed*: uint32
+    dynDrops*: array[MaxLensDrops, LensDrop]
 
-{.push inline.}
+{.push inline, boundChecks: off, overflowChecks: off, rangeChecks: off.}
 
 func defaultOpticsParams*(): OpticsParams =
   ## Default `'clinical'` profile: crisp coaxial shadows, metric SSAO, subtle wet specular bloom,
@@ -107,6 +110,7 @@ proc resetOpticsRuntime*(sc: var OpticsScratch) =
   sc.frameCounter = 0'u32
   sc.aeGain = 0.0'f32
   sc.dropsValid = false
+  sc.dynDropsValid = false
 
 proc applyOpticsConfig*(p: var OpticsParams, enabled: bool, rngSeed: int, cfg: openArray[float64]) =
   p.enabled = enabled
@@ -154,14 +158,48 @@ proc nextU01(st: var uint32): float32 =
   st = st * 1664525'u32 + 1013904223'u32
   float32(st and 0x00FFFFFF'u32) * (1.0'f32 / 16777216.0'f32)
 
-func bayer4(x, y: int): float32 =
-  const mat = [
+const
+  BayerMat = [
     0.0625'f32, 0.5625'f32, 0.1875'f32, 0.6875'f32,
     0.8125'f32, 0.3125'f32, 0.9375'f32, 0.4375'f32,
     0.2500'f32, 0.7500'f32, 0.1250'f32, 0.6250'f32,
     1.0000'f32, 0.5000'f32, 0.8750'f32, 0.3750'f32,
   ]
-  mat[((y and 3) shl 2) or (x and 3)]
+  SsaoDirX = [1.0'f32, -0.7374'f32, 0.0875'f32, 0.6088'f32, -0.9781'f32, 0.8090'f32, -0.2079'f32, -0.5000'f32]
+  SsaoDirY = [0.0'f32, 0.6755'f32, -0.9962'f32, 0.7934'f32, -0.2079'f32, -0.5878'f32, 0.9781'f32, -0.8660'f32]
+  SsaoRadScale = [0.32'f32, 0.44'f32, 0.56'f32, 0.68'f32, 0.78'f32, 0.86'f32, 0.93'f32, 1.00'f32]
+
+proc buildSsaoLut(): tuple[ox, oy: array[16, array[8, float32]]] {.compileTime.} =
+  for b in 0..15:
+    let ang = BayerMat[b] * 6.2831853'f32
+    let ca = cos(ang); let sa = sin(ang)
+    for k in 0..7:
+      result.ox[b][k] = (SsaoDirX[k] * ca - SsaoDirY[k] * sa) * SsaoRadScale[k]
+      result.oy[b][k] = (SsaoDirX[k] * sa + SsaoDirY[k] * ca) * SsaoRadScale[k]
+
+const SsaoLut = buildSsaoLut()
+
+func bayer4Idx(x, y: int): int {.inline.} =
+  ((y and 3) shl 2) or (x and 3)
+
+func fastRoundIdx(x: float32): int {.inline.} =
+  if x >= 0.0'f32: int(x + 0.5'f32) else: int(x - 0.5'f32)
+
+func sampleChanBilinear(buf: openArray[byte], w, h: int, fx, fy: float32, ch: int): float32 =
+  let x = clamp(fx, 0.0'f32, float32(w - 1))
+  let y = clamp(fy, 0.0'f32, float32(h - 1))
+  let x0 = int(x); let y0 = int(y)
+  let x1 = min(w - 1, x0 + 1); let y1 = min(h - 1, y0 + 1)
+  let tx = x - float32(x0); let ty = y - float32(y0)
+  let w00 = (1.0'f32 - tx) * (1.0'f32 - ty)
+  let w10 = tx * (1.0'f32 - ty)
+  let w01 = (1.0'f32 - tx) * ty
+  let w11 = tx * ty
+  let i00 = (y0 * w + x0) * 3 + ch
+  let i10 = (y0 * w + x1) * 3 + ch
+  let i01 = (y1 * w + x0) * 3 + ch
+  let i11 = (y1 * w + x1) * 3 + ch
+  float32(buf[i00]) * w00 + float32(buf[i10]) * w10 + float32(buf[i01]) * w01 + float32(buf[i11]) * w11
 
 func sampleRgbBilinear(buf: openArray[byte], w, h: int, fx, fy: float32): tuple[r, g, b: float32] =
   let x = clamp(fx, 0.0'f32, float32(w - 1))
@@ -200,6 +238,51 @@ proc ensureDrops(sc: var OpticsScratch, seed: uint32, count: int32) =
   sc.dropsValid = true
   sc.dropsSeed = seed
 
+proc ensureDynSplatter(sc: var OpticsScratch, seed: uint32) =
+  if sc.dynDropsValid and sc.dynDropsSeed == seed: return
+  var rng = (seed xor 0x6A09E667'u32) + 17'u32
+  if rng == 0'u32: rng = 738192'u32
+  for i in 0 ..< MaxLensDrops:
+    # Arterial splatter lands right across central & mid endoscopic viewing field!
+    let ang = nextU01(rng) * 2.0'f32 * float32(PI)
+    let r = 0.06'f32 + 0.44'f32 * nextU01(rng)
+    sc.dynDrops[i] = LensDrop(
+      u: 0.5'f32 + 0.5'f32 * r * cos(ang),
+      v: 0.5'f32 + 0.5'f32 * r * sin(ang),
+      rad: 0.048'f32 + 0.068'f32 * nextU01(rng),
+      tintRed: 1.0'f32,
+    )
+  sc.dynDropsValid = true
+  sc.dynDropsSeed = seed
+
+{.push boundChecks: off, overflowChecks: off, rangeChecks: off.}
+
+proc applyDynSplatterPixel(
+  sc: OpticsScratch, w, h, px, py, dynSplCount: int,
+  sx, sy, dynSpl: float32,
+  rCol, gCol, bCol: var float32,
+) {.noinline.} =
+  let uf = (float32(px) + 0.5'f32) / float32(w)
+  let vf = (float32(py) + 0.5'f32) / float32(h)
+  let minWh = float32(min(w, h))
+  for di in 0 ..< dynSplCount:
+    let dr = sc.dynDrops[di]
+    let du = uf - dr.u; let dv = vf - dr.v
+    let d2 = du * du + dv * dv
+    if d2 < dr.rad * dr.rad:
+      let distF = sqrt(d2) / dr.rad
+      let t = 1.0'f32 - distF
+      let m = clamp(smoothf(0.0'f32, 0.32'f32, t) * dynSpl, 0.0'f32, 0.96'f32)
+      let rimDark = smoothf(0.0'f32, 0.16'f32, t) * (1.0'f32 - smoothf(0.16'f32, 0.38'f32, t)) * dynSpl
+      let blurR = dr.rad * minWh * 0.45'f32
+      let cb = sampleRgbBilinear(sc.rgbCopy, w, h, sx - du * blurR * 2.4'f32, sy - dv * blurR * 2.4'f32)
+      let glintDx = (du + dr.rad * 0.28'f32) / max(dr.rad * 0.28'f32, 1e-4'f32)
+      let glintDy = (dv + dr.rad * 0.28'f32) / max(dr.rad * 0.28'f32, 1e-4'f32)
+      let glint = exp(-(glintDx * glintDx + glintDy * glintDy) * 2.8'f32) * 85.0'f32 * dynSpl
+      rCol = (rCol * (1.0'f32 - 0.84'f32 * m) + (0.42'f32 * cb.r + 74.0'f32) * (0.84'f32 * m)) * (1.0'f32 - 0.35'f32 * rimDark) + glint
+      gCol = (gCol * (1.0'f32 - 0.94'f32 * m) + (0.10'f32 * cb.g + 4.0'f32) * (0.94'f32 * m)) * (1.0'f32 - 0.45'f32 * rimDark) + glint * 0.72'f32
+      bCol = (bCol * (1.0'f32 - 0.94'f32 * m) + (0.12'f32 * cb.b + 6.0'f32) * (0.94'f32 * m)) * (1.0'f32 - 0.45'f32 * rimDark) + glint * 0.70'f32
+
 proc applyEndoscopicOptics*(
   rgb: var seq[byte],
   depth: var seq[float32],
@@ -212,10 +295,12 @@ proc applyEndoscopicOptics*(
   smokeHazeBoost: float32 = 0.0'f32,
   warmCavity: bool = true,
   warpDepthSeg: bool = false,
+  dynSplatter: float32 = 0.0'f32,
 ) =
   ## Full physically-based endoscopic lighting & optics post-pass (zero per-frame heap allocs).
   if not params.enabled or w <= 4 or h <= 4: return
   let nPix = w * h
+  if rgb.len < nPix * 3 or depth.len < nPix or seg.len < nPix: return
   let isWrist = fovDeg >= 50.0
 
   # 1. Coaxial Headlamp Parallax Shadows + Multi-Scale Metric Depth SSAO
@@ -224,87 +309,85 @@ proc applyEndoscopicOptics*(
   if doShadow or doSsao:
     # Coaxial headlamp offset in camera coordinates (typically right=+5.5..8mm, up=+7.5..10mm, z=0)
     let relL = lightPos - eye
-    let lCamX = dot(relL, right)
-    let lCamY = dot(relL, camUp)
-    let lCamZ = dot(relL, fwd)
-    let maxDist = float64(params.shadowMaxDistM)
+    let lCamXf = float32(dot(relL, right))
+    let lCamYf = float32(dot(relL, camUp))
+    let lCamZf = float32(dot(relL, fwd))
+    let maxDistF = params.shadowMaxDistM
     let nShadowSteps = if w >= 180: 10 else: 7
-    let invShadowSteps = 1.0 / float64(nShadowSteps)
-
-    # 8-tap rotated golden-angle spiral directions (unit circle)
-    const dirX = [1.0'f32, -0.7374'f32, 0.0875'f32, 0.6088'f32, -0.9781'f32, 0.8090'f32, -0.2079'f32, -0.5000'f32]
-    const dirY = [0.0'f32, 0.6755'f32, -0.9962'f32, 0.7934'f32, -0.2079'f32, -0.5878'f32, 0.9781'f32, -0.8660'f32]
-    const radScale = [0.32'f32, 0.44'f32, 0.56'f32, 0.68'f32, 0.78'f32, 0.86'f32, 0.93'f32, 1.00'f32]
+    let invShadowStepsF = 1.0'f32 / float32(nShadowSteps)
 
     let ssaoR = params.ssaoRadiusM
     let focalF = float32(focal)
+    let invFocalF = float32(invFocal)
+    let cxF = float32(cx)
+    let cyF = float32(cy)
+    let maxPixRad = float32(min(w, h)) * 0.14'f32
+    let rangeZ = ssaoR * 2.1'f32
+    let invRangeZ = 1.0'f32 / max(rangeZ, 1e-6'f32)
+    let ssaoSmoothSpan = ssaoR * 0.55'f32
+    let invSsaoSpan = 1.0'f32 / max(ssaoSmoothSpan, 1e-6'f32)
     if sc.occBuf.len != nPix: sc.occBuf.setLen(nPix)
 
     for py in 0 ..< h:
       let rowBase = py * w
-      let ry = (cy - (float64(py) + 0.5)) * invFocal
+      let ryF = (cyF - (float32(py) + 0.5'f32)) * invFocalF
       for px in 0 ..< w:
         let idx = rowBase + px
         let z0f = depth[idx]
         if z0f >= FarDepthOpt or z0f <= 0.003'f32 or (seg[idx] == 0'u8 and z0f > 0.132'f32):
           sc.occBuf[idx] = 1.0'f32
           continue
-        let z0 = float64(z0f)
-        let dither = bayer4(px, py)
+        let bIdx = bayer4Idx(px, py)
+        let dither = BayerMat[bIdx]
 
         # 1a. Multi-scale metric depth SSAO (grounding crevices between organs, vessels, jaws, wound lips)
         var ao = 0.0'f32
         if doSsao:
-          let pixRad = clamp(ssaoR * focalF / z0f, 1.8'f32, float32(min(w, h)) * 0.14'f32)
-          let ang = dither * 6.2831853'f32
-          let ca = cos(ang); let sa = sin(ang)
+          let pixRad = clamp(ssaoR * focalF / z0f, 1.8'f32, maxPixRad)
           let biasZ = 0.00055'f32 + 0.004'f32 * z0f
-          let rangeZ = ssaoR * 2.1'f32
           var occ = 0.0'f32
           for k in 0..7:
-            let ox = (dirX[k] * ca - dirY[k] * sa) * pixRad * radScale[k]
-            let oy = (dirX[k] * sa + dirY[k] * ca) * pixRad * radScale[k]
-            let sx = clamp(px + int(round(ox)), 0, w - 1)
-            let sy = clamp(py + int(round(oy)), 0, h - 1)
-            let zs = depth[sy * w + sx]
-            let dz = z0f - zs # positive if neighbor is CLOSER than current pixel
+            let sx = clamp(px + fastRoundIdx(SsaoLut.ox[bIdx][k] * pixRad), 0, w - 1)
+            let sy = clamp(py + fastRoundIdx(SsaoLut.oy[bIdx][k] * pixRad), 0, h - 1)
+            let dz = z0f - depth[sy * w + sx] # positive if neighbor is CLOSER than current pixel
             if dz > biasZ and dz < rangeZ:
-              let fall = 1.0'f32 - dz / rangeZ
-              occ += smoothf(biasZ, biasZ + ssaoR * 0.55'f32, dz) * fall
+              let u = clamp((dz - biasZ) * invSsaoSpan, 0.0'f32, 1.0'f32)
+              occ += (u * u * (3.0'f32 - 2.0'f32 * u)) * (1.0'f32 - dz * invRangeZ)
           ao = clamp((occ * 0.24'f32) * params.ssaoStrength, 0.0'f32, 0.72'f32)
 
         # 1b. Screen-space coaxial headlamp parallax shadow marching
         var sh = 0.0'f32
         if doShadow:
-          let rx = (float64(px) + 0.5 - cx) * invFocal
-          # 3D point in camera space: (rx*z0, ry*z0, z0); vector toward coaxial light:
-          let dxL = lCamX - rx * z0
-          let dyL = lCamY - ry * z0
-          let dzL = lCamZ - z0
+          let rxF = (float32(px) + 0.5'f32 - cxF) * invFocalF
+          let x0F = rxF * z0f
+          let y0F = ryF * z0f
+          let dxL = lCamXf - x0F
+          let dyL = lCamYf - y0F
+          let dzL = lCamZf - z0f
           let lLen = sqrt(dxL * dxL + dyL * dyL + dzL * dzL)
-          if lLen > 1e-4:
-            let stepMax = min(maxDist, lLen * 0.85)
+          if lLen > 1e-4'f32:
+            let stepMax = min(maxDistF, lLen * 0.85'f32)
             let invLen = stepMax / lLen
             let vx = dxL * invLen
             let vy = dyL * invLen
             let vz = dzL * invLen
             var maxOcc = 0.0'f32
+            let fBase = (-0.5'f32 + dither * 0.5'f32) * invShadowStepsF
             for k in 1 .. nShadowSteps:
-              let f = (float64(k) - 0.5 + float64(dither) * 0.5) * invShadowSteps
-              let qz = z0 + vz * f
-              if qz <= 0.004: break
-              let invQz = focal / qz
-              let uq = int(round(cx + (rx * z0 + vx * f) * invQz))
-              let vq = int(round(cy - (ry * z0 + vy * f) * invQz))
+              let f = float32(k) * invShadowStepsF + fBase
+              let qz = z0f + vz * f
+              if qz <= 0.004'f32: break
+              let invQz = focalF / qz
+              let uq = fastRoundIdx(cxF + (x0F + vx * f) * invQz)
+              let vq = fastRoundIdx(cyF - (y0F + vy * f) * invQz)
               if uq < 0 or uq >= w or vq < 0 or vq >= h: break
-              let zBuf = depth[vq * w + uq]
-              let gap = float32(qz) - zBuf
-              let zBias = 0.00075'f32 + 0.006'f32 * float32(qz)
-              let maxThick = 0.017'f32 + 0.14'f32 * float32(f * stepMax)
+              let gap = qz - depth[vq * w + uq]
+              let zBias = 0.00075'f32 + 0.006'f32 * qz
+              let fStep = f * stepMax
+              let maxThick = 0.017'f32 + 0.14'f32 * fStep
               if gap > zBias and gap < maxThick:
-                # Soft penumbra proportional to occluder height above receiver + depth fade
-                let pen = smoothf(zBias, zBias + 0.0018'f32 + 0.04'f32 * float32(f * stepMax), gap)
-                let distFade = 1.0'f32 - float32(f) * 0.54'f32
+                let pen = smoothf(zBias, zBias + 0.0018'f32 + 0.04'f32 * fStep, gap)
+                let distFade = 1.0'f32 - f * 0.54'f32
                 let thickFade = 1.0'f32 - smoothf(maxThick * 0.65'f32, maxThick, gap)
                 let cand = pen * distFade * thickFade
                 if cand > maxOcc: maxOcc = cand
@@ -445,13 +528,16 @@ proc applyEndoscopicOptics*(
   let doWarp = abs(k1) > 1e-4'f32 or abs(params.barrelK2) > 1e-4'f32 or params.chromaAb > 1e-5'f32
   let doDof = params.dofStrength > 0.01'f32
   let doSmudge = params.smudgeStrength > 0.01'f32 and params.smudgeCount > 0'i32
+  let dynSpl = if isWrist: clamp(dynSplatter * 0.35'f32, 0.0'f32, 1.0'f32) else: clamp(dynSplatter, 0.0'f32, 1.0'f32)
+  let doDynSplatter = dynSpl > 0.015'f32
+  let dynSplCount = if doDynSplatter: clamp(int(ceil(dynSpl * float32(MaxLensDrops))), 1, MaxLensDrops) else: 0
   let totHaze = clamp(params.hazeStrength + smokeHazeBoost, 0.0'f32, 0.55'f32)
   let doSensor =
     params.scopeVignette > 0.005'f32 or params.aeStrength > 0.005'f32 or
     totHaze > 0.005'f32 or params.shotNoise > 1e-4'f32 or params.readNoise > 1e-4'f32 or
     abs(params.warmShift) > 1e-4'f32 or abs(params.gainBias) > 1e-4'f32
 
-  if not (doWarp or doDof or doSmudge or doSensor):
+  if not (doWarp or doDof or doSmudge or doDynSplatter or doSensor):
     return
 
   # Autofocus working distance: mean valid depth in central 40% ROI
@@ -498,8 +584,10 @@ proc applyEndoscopicOptics*(
 
   if doSmudge:
     sc.ensureDrops(params.seed, params.smudgeCount)
+  if doDynSplatter:
+    sc.ensureDynSplatter(params.seed)
 
-  let needCopy = doWarp or doDof or doSmudge
+  let needCopy = doWarp or doDof or doSmudge or doDynSplatter
   if needCopy:
     if sc.rgbCopy.len != nPix * 3: sc.rgbCopy.setLen(nPix * 3)
     copyMem(addr sc.rgbCopy[0], unsafeAddr rgb[0], nPix * 3)
@@ -559,12 +647,13 @@ proc applyEndoscopicOptics*(
           let minEdge = min(min(sx, float32(w - 1) - sx), min(sy, float32(h - 1) - sy))
           bezelFade = smoothf(0.0'f32, 2.5'f32, minEdge)
         if doWarp and params.chromaAb > 1e-5'f32:
-          # Lateral chromatic aberration: R shifts slightly outward, B slightly inward
+          # Lateral chromatic aberration: R shifts slightly outward, B slightly inward (1-channel bilinear per channel!)
           let ca = params.chromaAb * r2
-          let cG = sampleRgbBilinear(sc.rgbCopy, w, h, sx, sy)
-          let cR = sampleRgbBilinear(sc.rgbCopy, w, h, sx + nx * ca * halfW, sy + ny * ca * halfH)
-          let cB = sampleRgbBilinear(sc.rgbCopy, w, h, sx - nx * ca * halfW, sy - ny * ca * halfH)
-          rCol = cR.r; gCol = cG.g; bCol = cB.b
+          let dxCa = nx * ca * halfW
+          let dyCa = ny * ca * halfH
+          rCol = sampleChanBilinear(sc.rgbCopy, w, h, sx + dxCa, sy + dyCa, 0)
+          gCol = sampleChanBilinear(sc.rgbCopy, w, h, sx, sy, 1)
+          bCol = sampleChanBilinear(sc.rgbCopy, w, h, sx - dxCa, sy - dyCa, 2)
         elif doWarp:
           let c = sampleRgbBilinear(sc.rgbCopy, w, h, sx, sy)
           rCol = c.r; gCol = c.g; bCol = c.b
@@ -622,6 +711,10 @@ proc applyEndoscopicOptics*(
                 rCol = rCol * (1.0'f32 - 0.65'f32 * m) + (0.85'f32 * cb.r + 22.0'f32) * (0.65'f32 * m)
                 gCol = gCol * (1.0'f32 - 0.65'f32 * m) + (0.85'f32 * cb.g + 22.0'f32) * (0.65'f32 * m)
                 bCol = bCol * (1.0'f32 - 0.65'f32 * m) + (0.85'f32 * cb.b + 24.0'f32) * (0.65'f32 * m)
+
+        # Dynamic intraoperative arterial blood splatter on scope glass (cleared by saline lens-wash!)
+        if doDynSplatter:
+          applyDynSplatterPixel(sc, w, h, px, py, dynSplCount, sx, sy, dynSpl, rCol, gCol, bCol)
       else:
         rCol = float32(rgb[off + 0])
         gCol = float32(rgb[off + 1])
@@ -663,3 +756,5 @@ proc applyEndoscopicOptics*(
       rgb[off + 0] = clampByte(rCol)
       rgb[off + 1] = clampByte(gCol)
       rgb[off + 2] = clampByte(bCol)
+
+{.pop.}

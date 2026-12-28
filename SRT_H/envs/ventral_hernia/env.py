@@ -45,6 +45,7 @@ from SRT_H.envs.ventral_hernia.engine import (
     TOOL_DISSECTOR,
     TOOL_NEEDLE_DRIVER,
     TOOL_SCISSORS,
+    TOOL_SUCTION_IRRIGATOR,
     TOOL_TACKER,
     VentralConfig,
     VentralSim,
@@ -82,10 +83,29 @@ VENTRAL_PHASES: list[str] = [
 ]
 
 VENTRAL_CORRECTIVE_COMMANDS: list[str] = [
+    'aspirate pooled fluid and irrigate abdominal cavity',
+    'apply direct tip tamponade to active adhesiolysis bleeder',
+    'wash blood splatter from laparoscope lens',
     'stay close to the abdominal wall during adhesiolysis to avoid enterotomy',
     'keep inner and outer crown tacks clear of bilateral epigastric vessels',
     'ensure bowel is reduced safely inferiorly before suturing or tacking',
 ]
+
+CORRECTIVE_TO_RIGHT_TOOL: dict[int, int] = {
+    0: TOOL_SUCTION_IRRIGATOR,
+    1: TOOL_SUCTION_IRRIGATOR,
+    2: TOOL_SUCTION_IRRIGATOR,
+    3: TOOL_SCISSORS,
+    4: TOOL_TACKER,
+    5: TOOL_DISSECTOR,
+}
+
+COMPLICATION_PRESETS: dict[str, dict[str, Any] | None] = {
+    'none': None,
+    'adhesiolysis_bleed': dict(kind = 'adhesiolysis_bleed', trigger_step = 46, rate_ml_s = 2.4, initial_pool_ml = 4.2, splatter = 0.0),
+    'splatter_bleed': dict(kind = 'adhesiolysis_bleed', trigger_step = 46, rate_ml_s = 2.4, initial_pool_ml = 4.6, splatter = 0.65),
+    'enteric_spill': dict(kind = 'enteric_spill', trigger_step = 46, rate_ml_s = 0.0, initial_pool_ml = 4.0, splatter = 0.0),
+}
 
 PHASE_TO_RIGHT_TOOL: dict[int, int] = {
     0: TOOL_DISSECTOR,
@@ -131,11 +151,20 @@ class VentralHerniaEnv(gym.Env):
         physiology_config: str | PhysiologyConfig | None = None,
         ecm_config: str | EcmConfig | None = None,
         action_frame: str = 'world',
+        complication_config: str | dict[str, Any] | None = None,
+        cloth_backend: str | None = None,
     ):
         super().__init__()
         assert obs_mode in VALID_OBS_MODES, f'invalid obs_mode `{obs_mode}`, expected one of {VALID_OBS_MODES}'
         assert action_frame in VALID_ACTION_FRAMES, f'invalid action_frame `{action_frame}`, expected one of {VALID_ACTION_FRAMES}'
-        self.sim = VentralSim(default(config, VentralConfig()))
+        cfg = default(config, VentralConfig())
+        if exists(cloth_backend):
+            cfg = VentralConfig(
+                dt = cfg.dt, substeps = cfg.substeps, solver_iters = cfg.solver_iters,
+                gravity = cfg.gravity, bowel_tear_force = cfg.bowel_tear_force,
+                cloth_backend = cloth_backend, nedo_device = cfg.nedo_device,
+            )
+        self.sim = VentralSim(cfg)
         self.arm_config = resolve_arm_config(arm_config)
         self.optics_config = resolve_optics_config(optics_config, self.arm_config)
         self.appearance_config = resolve_appearance_config(appearance_config)
@@ -160,9 +189,9 @@ class VentralHerniaEnv(gym.Env):
         self.rng = np.random.default_rng(0)
 
         self.proprio_base_dim = 20
-        self.num_right_tools = 4
-        self.privileged_state_slice = slice(26, None)
-        self.joint_dim = self.proprio_base_dim + self.num_right_tools if obs_mode == 'pixels' else 71
+        self.num_right_tools = 5
+        self.privileged_state_slice = slice(27, None)
+        self.joint_dim = self.proprio_base_dim + self.num_right_tools if obs_mode == 'pixels' else 81
         self.tactile_dim = 18
         self.action_space = spaces.Box(-1.0, 1.0, shape = (20,), dtype = np.float32)
         self.observation_space = build_obs_space(
@@ -170,6 +199,19 @@ class VentralHerniaEnv(gym.Env):
             obs_mode = obs_mode, obs_image_size = self.obs_image_size,
             num_views = len(self.camera_names), include_depth = self.include_depth, include_seg = self.include_seg,
         )
+
+        if isinstance(complication_config, str):
+            key = complication_config.strip().lower()
+            if key not in COMPLICATION_PRESETS:
+                raise ValueError(f'unknown complication_config `{complication_config}`, expected one of {tuple(COMPLICATION_PRESETS)}')
+            self.complication_config = dict(COMPLICATION_PRESETS[key]) if COMPLICATION_PRESETS[key] is not None else None
+        elif isinstance(complication_config, dict):
+            self.complication_config = dict(complication_config)
+        else:
+            self.complication_config = None
+        self._complication_triggered = False
+        self._prev_hemostasis = 0
+        self._prev_lens_wash = 0
 
         self._step_count = 0
         self._inst_pos = [np.zeros(3), np.zeros(3)]
@@ -229,23 +271,30 @@ class VentralHerniaEnv(gym.Env):
             camera_rotmat = self._ecm_rig.frame_rotmat() if self.action_frame == 'camera' else None,
         )
 
-    def _all_cameras(self, width: int, height: int):
+    def _all_cameras(self, width: int, height: int, *, d0: dict | None = None, d1: dict | None = None):
         cams = default_ventral_cameras(self.sim, width = width, height = height, wrist_cam_jitters = self._wrist_cam_jitters, ecm_rig = self._ecm_rig)
-        cams.update(srt_ventral_cameras(self.sim, width = width, height = height, wrist_cam_jitters = self._wrist_cam_jitters, ecm_rig = self._ecm_rig))
+        cams.update(srt_ventral_cameras(self.sim, width = width, height = height, wrist_cam_jitters = self._wrist_cam_jitters, ecm_rig = self._ecm_rig, d0 = d0, d1 = d1))
         return cams
 
-    def _render_obs_views(self) -> dict[str, np.ndarray]:
+    def _render_obs_views(self, *, d0: dict | None = None, d1: dict | None = None) -> dict[str, np.ndarray]:
         w, h = self.obs_image_size
+        if all(c in ('endo_left', 'endo_right', 'wrist_left', 'wrist_right') for c in self.camera_names):
+            cams = srt_ventral_cameras(
+                self.sim, width = w, height = h,
+                wrist_cam_jitters = self._wrist_cam_jitters, ecm_rig = self._ecm_rig, d0 = d0, d1 = d1,
+            )
+        else:
+            cams = self._all_cameras(w, h, d0 = d0, d1 = d1)
         return render_obs_views(
-            self.sim, self._all_cameras(w, h), self.camera_names,
+            self.sim, cams, self.camera_names,
             include_depth = self.include_depth, include_seg = self.include_seg,
         )
 
     def _get_obs(self, d0: dict | None = None, d1: dict | None = None, tel: dict | None = None) -> dict[str, np.ndarray]:
         d0 = d0 if exists(d0) else self.sim.instrument_state(0)
         d1 = d1 if exists(d1) else self.sim.instrument_state(1)
-        tool_oh = np.zeros(4, dtype = np.float64)
-        tool_oh[min(3, max(0, self._right_tool))] = 1.0
+        tool_oh = np.zeros(self.num_right_tools, dtype = np.float64)
+        tool_oh[min(self.num_right_tools - 1, max(0, self._right_tool))] = 1.0
 
         if self.obs_mode == 'pixels':
             joint = build_proprio_joint(
@@ -258,7 +307,7 @@ class VentralHerniaEnv(gym.Env):
                 sensor_model = self._tactile_sensor,
             )
             obs = {'joint_state': joint, 'tactile': tactile}
-            obs.update(self._render_obs_views())
+            obs.update(self._render_obs_views(d0 = d0, d1 = d1))
             return obs
 
         tel = tel if exists(tel) else self.sim.telemetry()
@@ -317,6 +366,15 @@ class VentralHerniaEnv(gym.Env):
             float(tel['tack_outer_inf_r']),
         ], dtype = np.float64)
 
+        fl = self.sim.fluid_state()
+        pool_rel = (fl['pool_pos'] - d1['tip']) if fl['has_pool'] else np.zeros(3, dtype = np.float64)
+        bleeder_rel = (fl['bleeder_pos'] - d1['tip']) if fl['has_bleeder'] else np.zeros(3, dtype = np.float64)
+        fluid_flags = np.array([
+            np.clip((tel['blood_pool_ml'] + tel['enteric_pool_ml']) / 5.0, 0.0, 2.5),
+            float(tel['active_bleeders'] > 0),
+            tel['lens_splatter'],
+        ], dtype = np.float64)
+
         joint = np.concatenate([
             d0['pos'], quat_to_rot6d(d0['quat']), [self._inst_jaw[0], float(tel['left_grasp_target']) / 2.0],
             d1['pos'], quat_to_rot6d(d1['quat']), [self._inst_jaw[1]], tool_oh, [float(tel['right_grasp_target']) / 2.0],
@@ -331,6 +389,7 @@ class VentralHerniaEnv(gym.Env):
             lm['stitch_1'] - needle_r,
             lm['stitch_2'] - needle_r,
             progress,
+            pool_rel, bleeder_rel, fluid_flags,
         ]).astype(np.float32)
 
         any_inj = float(tel['bowel_injured'] or tel['epigastric_injured'])
@@ -344,7 +403,7 @@ class VentralHerniaEnv(gym.Env):
 
         obs = {'joint_state': joint, 'tactile': tactile}
         if self.obs_mode == 'state_pixels':
-            obs.update(self._render_obs_views())
+            obs.update(self._render_obs_views(d0 = d0, d1 = d1))
         return obs
 
     def reset(self, *, seed: int | None = None, options: dict | None = None):
@@ -352,6 +411,9 @@ class VentralHerniaEnv(gym.Env):
         if exists(seed):
             self.rng = np.random.default_rng(seed)
         self._step_count = 0
+        self._complication_triggered = False
+        self._prev_hemostasis = 0
+        self._prev_lens_wash = 0
         self._reset_scene()
         d0, d1 = self.sim.instrument_state(0), self.sim.instrument_state(1)
         tel = self.sim.telemetry()
@@ -379,20 +441,39 @@ class VentralHerniaEnv(gym.Env):
             self.sim.set_instrument_target(arm, new_p, new_q, jaw, 0 if arm == 0 else self._right_tool)
 
         self.sim.step(1)
+        self._step_count += 1
+        if self.complication_config is not None and not self._complication_triggered:
+            trig = int(self.complication_config.get('trigger_step', 46))
+            if self._step_count >= trig:
+                self._complication_triggered = True
+                self.sim.inject_complication(
+                    self.complication_config.get('kind', 'adhesiolysis_bleed'),
+                    rate_ml_s = float(self.complication_config.get('rate_ml_s', 2.4)),
+                    initial_pool_ml = float(self.complication_config.get('initial_pool_ml', 4.2)),
+                    splatter = float(self.complication_config.get('splatter', 0.0)),
+                    pos = self.complication_config.get('pos', None),
+                )
         d0, d1 = self.sim.instrument_state(0), self.sim.instrument_state(1)
         self._inst_pos, self._inst_quat = sync_commanded_poses(self._inst_pos, self._inst_quat, (d0, d1), self.arm_config)
-        self._step_count += 1
         tel = self.sim.telemetry()
         self._ecm_rig.step(tel['time'], focus_point = 0.5 * (d0['tip'] + d1['tip']))
         obs = self._get_obs(d0, d1, tel)
+
+        d_hemo = max(0, tel['hemostasis_count'] - self._prev_hemostasis)
+        d_wash = max(0, tel['lens_wash_count'] - self._prev_lens_wash)
+        self._prev_hemostasis = tel['hemostasis_count']
+        self._prev_lens_wash = tel['lens_wash_count']
 
         is_success = bool(tel['procedure_complete'])
         any_inj = tel['bowel_injured'] or tel['epigastric_injured']
         reward = (
             10.0 * float(is_success)
+            + 0.8 * float(d_hemo)
+            + 0.3 * float(d_wash)
             - 2.5 * float(any_inj)
             - 0.5 * (tel['blood_loss_ml'] + tel['enteric_leak_ml'])
             - 0.2 * tel['tissue_tears']
+            - 0.02 * float(tel['active_bleeders'])
         )
         info: dict[str, Any] = {
             'is_success': is_success,

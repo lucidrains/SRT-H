@@ -13,6 +13,7 @@ from SRT_H.envs.appendectomy.engine import (
     TOOL_DISSECTOR,
     TOOL_ENDOLOOP,
     TOOL_SCISSORS,
+    TOOL_SUCTION_IRRIGATOR,
     VALID_APPEND_VARIANTS,
 )
 from SRT_H.envs.appendectomy.render import default_append_cameras, render_append_camera, render_append_quad, srt_append_cameras
@@ -77,10 +78,29 @@ APPEND_PHASES: list[str] = [
 ]
 
 APPEND_CORRECTIVE_COMMANDS: list[str] = [
+    'aspirate pooled blood and irrigate surgical field',
+    'coagulate active mesoappendix bleeder with bipolar cautery',
+    'wash blood splatter from laparoscope lens',
     'keep bipolar cautery away from cecal wall',
     'center endoloop cleanly around appendiceal base',
     'guide detached appendix straight into endobag mouth',
 ]
+
+CORRECTIVE_TO_RIGHT_TOOL: dict[int, int] = {
+    0: TOOL_SUCTION_IRRIGATOR,
+    1: TOOL_CAUTERY,
+    2: TOOL_SUCTION_IRRIGATOR,
+    3: TOOL_CAUTERY,
+    4: TOOL_ENDOLOOP,
+    5: TOOL_DISSECTOR,
+}
+
+COMPLICATION_PRESETS: dict[str, dict[str, Any] | None] = {
+    'none': None,
+    'meso_bleed': dict(kind = 'meso_bleed', trigger_step = 70, rate_ml_s = 2.6, initial_pool_ml = 4.2, splatter = 0.0),
+    'splatter_bleed': dict(kind = 'meso_bleed', trigger_step = 70, rate_ml_s = 2.6, initial_pool_ml = 4.6, splatter = 0.65),
+    'enteric_spill': dict(kind = 'enteric_spill', trigger_step = 70, rate_ml_s = 0.0, initial_pool_ml = 4.0, splatter = 0.0),
+}
 
 PHASE_TO_RIGHT_TOOL: dict[int, int] = {
     0: TOOL_DISSECTOR, 1: TOOL_DISSECTOR,
@@ -121,6 +141,7 @@ class AppendectomyEnv(gym.Env):
         physiology_config: str | PhysiologyConfig | None = None,
         ecm_config: str | EcmConfig | None = None,
         action_frame: str = 'world',
+        complication_config: str | dict[str, Any] | None = None,
     ):
         super().__init__()
         assert obs_mode in VALID_OBS_MODES, f'invalid obs_mode `{obs_mode}`, expected one of {VALID_OBS_MODES}'
@@ -153,9 +174,9 @@ class AppendectomyEnv(gym.Env):
         self.rng = np.random.default_rng(0)
 
         self.proprio_base_dim = 20
-        self.num_right_tools = 4
-        self.privileged_state_slice = slice(25, None)
-        self.joint_dim = self.proprio_base_dim + self.num_right_tools if obs_mode == 'pixels' else 81
+        self.num_right_tools = 5
+        self.privileged_state_slice = slice(26, None)
+        self.joint_dim = self.proprio_base_dim + self.num_right_tools if obs_mode == 'pixels' else 91
         self.tactile_dim = 18
         self.action_space = spaces.Box(-1.0, 1.0, shape = (20,), dtype = np.float32)
         self.observation_space = build_obs_space(
@@ -163,6 +184,19 @@ class AppendectomyEnv(gym.Env):
             obs_mode = obs_mode, obs_image_size = self.obs_image_size,
             num_views = len(self.camera_names), include_depth = self.include_depth, include_seg = self.include_seg,
         )
+
+        if isinstance(complication_config, str):
+            key = complication_config.strip().lower()
+            if key not in COMPLICATION_PRESETS:
+                raise ValueError(f'unknown complication_config `{complication_config}`, expected one of {tuple(COMPLICATION_PRESETS)}')
+            self.complication_config = dict(COMPLICATION_PRESETS[key]) if COMPLICATION_PRESETS[key] is not None else None
+        elif isinstance(complication_config, dict):
+            self.complication_config = dict(complication_config)
+        else:
+            self.complication_config = None
+        self._complication_triggered = False
+        self._prev_hemostasis = 0
+        self._prev_lens_wash = 0
 
         self._step_count = 0
         self._inst_pos = [np.zeros(3), np.zeros(3)]
@@ -237,23 +271,30 @@ class AppendectomyEnv(gym.Env):
             camera_rotmat = self._ecm_rig.frame_rotmat() if self.action_frame == 'camera' else None,
         )
 
-    def _all_cameras(self, width: int, height: int):
+    def _all_cameras(self, width: int, height: int, *, d0: dict | None = None, d1: dict | None = None):
         cams = default_append_cameras(self.sim, width = width, height = height, wrist_cam_jitters = self._wrist_cam_jitters, ecm_rig = self._ecm_rig)
-        cams.update(srt_append_cameras(self.sim, width = width, height = height, wrist_cam_jitters = self._wrist_cam_jitters, ecm_rig = self._ecm_rig))
+        cams.update(srt_append_cameras(self.sim, width = width, height = height, wrist_cam_jitters = self._wrist_cam_jitters, ecm_rig = self._ecm_rig, d0 = d0, d1 = d1))
         return cams
 
-    def _render_obs_views(self) -> dict[str, np.ndarray]:
+    def _render_obs_views(self, *, d0: dict | None = None, d1: dict | None = None) -> dict[str, np.ndarray]:
         w, h = self.obs_image_size
+        if all(c in ('endo_left', 'endo_right', 'wrist_left', 'wrist_right') for c in self.camera_names):
+            cams = srt_append_cameras(
+                self.sim, width = w, height = h,
+                wrist_cam_jitters = self._wrist_cam_jitters, ecm_rig = self._ecm_rig, d0 = d0, d1 = d1,
+            )
+        else:
+            cams = self._all_cameras(w, h, d0 = d0, d1 = d1)
         return render_obs_views(
-            self.sim, self._all_cameras(w, h), self.camera_names,
+            self.sim, cams, self.camera_names,
             include_depth = self.include_depth, include_seg = self.include_seg,
         )
 
     def _get_obs(self, d0: dict | None = None, d1: dict | None = None, tel: dict | None = None) -> dict[str, np.ndarray]:
         d0 = self.sim.instrument_state(0) if d0 is None else d0
         d1 = self.sim.instrument_state(1) if d1 is None else d1
-        tool_oh = np.zeros(4, dtype = np.float64)
-        tool_oh[min(3, max(0, self._right_tool))] = 1.0
+        tool_oh = np.zeros(self.num_right_tools, dtype = np.float64)
+        tool_oh[min(self.num_right_tools - 1, max(0, self._right_tool))] = 1.0
 
         if self.obs_mode == 'pixels':
             joint = build_proprio_joint(
@@ -266,7 +307,7 @@ class AppendectomyEnv(gym.Env):
                 sensor_model = self._tactile_sensor,
             )
             obs = {'joint_state': joint, 'tactile': tactile}
-            obs.update(self._render_obs_views())
+            obs.update(self._render_obs_views(d0 = d0, d1 = d1))
             return obs
 
         tel = self.sim.telemetry() if tel is None else tel
@@ -306,6 +347,15 @@ class AppendectomyEnv(gym.Env):
             np.clip(tel['bag_extraction_mm'] / 12.0, 0.0, 2.0),
         ], dtype = np.float64)
 
+        fl = self.sim.fluid_state()
+        pool_rel = (fl['pool_pos'] - d1['tip']) if fl['has_pool'] else np.zeros(3, dtype = np.float64)
+        bleeder_rel = (fl['bleeder_pos'] - d1['tip']) if fl['has_bleeder'] else np.zeros(3, dtype = np.float64)
+        fluid_flags = np.array([
+            np.clip((tel['blood_pool_ml'] + tel['enteric_pool_ml']) / 5.0, 0.0, 2.5),
+            float(tel['active_bleeders'] > 0),
+            tel['lens_splatter'],
+        ], dtype = np.float64)
+
         joint = np.concatenate([
             d0['pos'], quat_to_rot6d(d0['quat']), [self._inst_jaw[0], float(tel['left_grasping'])],
             d1['pos'], quat_to_rot6d(d1['quat']), [self._inst_jaw[1]], tool_oh, [float(tel['right_grasping_bag'])],
@@ -316,6 +366,7 @@ class AppendectomyEnv(gym.Env):
             (base_pts[[4, 7, 10, 12]] - d1['tip'][None, :]).reshape(-1),
             (art_pts[[5, 8, 9, 11]] - d1['tip'][None, :]).reshape(-1),
             progress,
+            pool_rel, bleeder_rel, fluid_flags,
         ]).astype(np.float32)
 
         tactile = np.concatenate([
@@ -330,7 +381,7 @@ class AppendectomyEnv(gym.Env):
 
         obs = {'joint_state': joint, 'tactile': tactile}
         if self.obs_mode == 'state_pixels':
-            obs.update(self._render_obs_views())
+            obs.update(self._render_obs_views(d0 = d0, d1 = d1))
         return obs
 
     def reset(self, *, seed: int | None = None, options: dict | None = None):
@@ -338,6 +389,9 @@ class AppendectomyEnv(gym.Env):
         if exists(seed):
             self.rng = np.random.default_rng(seed)
         self._step_count = 0
+        self._complication_triggered = False
+        self._prev_hemostasis = 0
+        self._prev_lens_wash = 0
         self._reset_scene()
         d0, d1 = self.sim.instrument_state(0), self.sim.instrument_state(1)
         tel = self.sim.telemetry()
@@ -366,20 +420,40 @@ class AppendectomyEnv(gym.Env):
             self.sim.set_instrument_target(arm, new_p, new_q, jaw, 0 if arm == 0 else self._right_tool)
 
         self.sim.step(1)
+        self._step_count += 1
+        if self.complication_config is not None and not self._complication_triggered:
+            trig = int(self.complication_config.get('trigger_step', 70))
+            if self._step_count >= trig:
+                self._complication_triggered = True
+                self.sim.inject_complication(
+                    self.complication_config.get('kind', 'meso_bleed'),
+                    rate_ml_s = float(self.complication_config.get('rate_ml_s', 2.6)),
+                    initial_pool_ml = float(self.complication_config.get('initial_pool_ml', 4.2)),
+                    splatter = float(self.complication_config.get('splatter', 0.0)),
+                    pos = self.complication_config.get('pos', None),
+                )
         d0, d1 = self.sim.instrument_state(0), self.sim.instrument_state(1)
         self._inst_pos, self._inst_quat = sync_commanded_poses(self._inst_pos, self._inst_quat, (d0, d1), self.arm_config)
-        self._step_count += 1
         tel = self.sim.telemetry()
         self._ecm_rig.step(tel['time'], focus_point = 0.5 * (d0['tip'] + d1['tip']))
         obs = self._get_obs(d0, d1, tel)
 
+        d_hemo = max(0, tel['hemostasis_count'] - self._prev_hemostasis)
+        d_wash = max(0, tel['lens_wash_count'] - self._prev_lens_wash)
+        self._prev_hemostasis = tel['hemostasis_count']
+        self._prev_lens_wash = tel['lens_wash_count']
+
         is_success = bool(tel['procedure_complete'])
         reward = (
             10.0 * float(is_success)
+            + 0.8 * float(d_hemo)
+            + 0.3 * float(d_wash)
             - 2.0 * float(tel['cecum_injured'] or tel['ileocolic_injured'])
             - 0.5 * tel['blood_loss_ml']
             - 0.4 * tel['enteric_leak_ml']
             - 0.2 * tel['tissue_tears']
+            - 0.5 * tel['thermal_injuries']
+            - 0.02 * float(tel['active_bleeders'])
         )
         info: dict[str, Any] = {
             'is_success': is_success,

@@ -111,6 +111,10 @@ func profileTacker*(jawLen = 0.011, shaftLen = 0.085): JawProfile =
   ## 5 mm laparoscopic helical tacker (ProTack / AbsorbaTack cylindrical barrel + distal coil tip).
   makeProfile(jawLen, shaftLen, 0.0025, 0.0014, 0.0022, 0.0005, 0.01, 0.05, 0.32, 0.24, 14.0, 0.20, 0.0010, jawLen + 0.0015)
 
+func profileSuctionIrrigator*(jawLen = 0.014, shaftLen = 0.085): JawProfile =
+  ## 5 mm laparoscopic atraumatic fenestrated suction-irrigator cannula (trumpet-valve lavage/aspiration).
+  makeProfile(jawLen, shaftLen, 0.0025, 0.0011, 0.0018, 0.0004, 0.01, 0.04, 0.24, 0.18, 4.5, 0.20, 0.0010, jawLen + 0.0015)
+
 # inline math, aabb & friction primitives
 
 {.push inline.}
